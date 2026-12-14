@@ -1,0 +1,13 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+html,body,#root{height:100%;margin:0}
+body{font-family:"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;font-size:13px;background:#F8F9FF;color:#0B1C30;-webkit-font-smoothing:antialiased}
+.mono{font-family:"Cascadia Code",Consolas,"Source Code Pro",monospace;font-variant-numeric:tabular-nums}
+*::-webkit-scrollbar{width:9px;height:9px}
+*::-webkit-scrollbar-thumb{background:#C3C6D7;border-radius:5px;border:2px solid transparent;background-clip:padding-box}
+button{transition:background-color .1s,color .1s}
+@keyframes slidein{from{transform:translateX(24px);opacity:0}to{transform:none;opacity:1}}
+.drawer{animation:slidein .2s cubic-bezier(.2,0,0,1)}
+@keyframes fadein{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.modal{animation:fadein .18s ease-out}
