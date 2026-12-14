@@ -1,0 +1,78 @@
+# PilotDock 领航台
+
+你的系统驾驶舱：已安装程序、开发环境、环境变量，一切尽在掌握。
+Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
+
+## 功能（v0.1）
+
+### 已安装程序
+- 注册表枚举 HKLM / HKCU 的 Uninstall 键 + WOW6432Node：名称、版本、发布者、安装日期、预估大小、安装位置、卸载命令、图标路径、官网 URL；去重；系统组件/更新包默认隐藏，可在设置中显示。
+- 分类启发式（开发工具 / 运行时 / 系统工具 / 媒体娱乐 / 办公通讯 / 游戏 / 其他）、搜索、分类筛选、按名称/大小/安装日期排序。
+- 详情抽屉：基本信息 + 关联文件夹图谱。启发式扫描 `%APPDATA%`、`%LOCALAPPDATA%`、`%PROGRAMDATA%` 与用户目录，标注类型（安装目录/配置/缓存/数据/日志）、匹配置信度、匹配原因、大小；共享发布者目录（Google、Microsoft、JetBrains 等）降置信、警告、默认不勾选。
+- 版本检测：经 `winget upgrade` 官方源比对，带来源与检测时间；不在 winget 源中的应用诚实显示「无更新记录」，不编造最新版。
+- 安全卸载：确认对话框预览（原生卸载命令 + 逐项勾选关联文件夹 + 预估释放空间）→ 执行原生卸载（正确解析带引号路径与 msiexec `/I{GUID}`→`/X{GUID}`）→ 残留逐项勾选后移入回收站。操作写本地历史日志。
+
+### 开发环境
+- 检测 Java / Python / Node.js / Go / Rust / .NET / Git：PATH 命令版本解析、安装路径、JAVA_HOME 等关键变量；多版本共存尽量列出（多 JDK 目录、`py -0p`、dotnet SDK 列表）。
+- 官方最新版检测：Adoptium API（Temurin LTS）、nodejs.org dist index（LTS）、endoflife.date（Python）、go.dev、static.rust-lang.org channel、Microsoft .NET releases index、Git for Windows GitHub Releases。标注来源；网络失败诚实报错。
+- 一键安装：经 winget 官方包 ID（`EclipseAdoptium.Temurin.21.JDK`、`Python.Python.3.13`、`OpenJS.NodeJS.LTS`、`GoLang.Go`、`Rustlang.Rustup`、`Microsoft.DotNet.SDK.9`、`Git.Git`），仅内置清单可装，用户点击才执行，展示输出，装完自动复检。winget 不可用时明确提示。
+
+### 环境变量
+- 用户级（`HKCU\Environment`）与系统级（`HKLM\SYSTEM\...\Session Manager\Environment`）分组列表，增删查改；含 `%VAR%` 的值写为可展开字符串。
+- PATH 专项编辑器：逐行拆分、排序、重复检测、失效路径标记、`%VAR%` 展开显示。
+- 每次写入前自动备份 JSON 快照（应用数据目录 `env-backups/`），可查看与一键恢复（恢复前再备份当前状态）；写入后广播 `WM_SETTINGCHANGE`。系统级无管理员权限时明确报错，并提供「以管理员身份重启 PilotDock」（ShellExecute runas）。
+
+### 系统设置与日志
+- 安全策略开关（删除进回收站默认开、卸载前确认、显示系统组件）、操作历史日志、关于。
+
+## 安全模型
+- **看得清楚、动得可逆**：所有删除必须用户逐项勾选确认，绝不自动删；默认移入回收站。
+- **硬性黑名单永不删除**：`C:\Windows` 及其子树、`Program Files` 根、`Program Files (x86)` 根、`ProgramData` 根、`C:\Users`、用户主目录根、AppData 根、桌面/文档等系统文件夹根、盘符根。
+- 共享发布者目录低置信、默认不勾选；每个关联文件夹都给出「为什么认为属于它」。
+- 一键安装只允许内置官方 winget 包 ID，防任意命令注入；卸载命令按解析后的程序+参数执行，不经 shell 拼接。
+- 环境变量每次写入前自动备份；恢复操作本身也可回滚。
+
+## 构建
+
+### 前端 + 核心测试
+```bash
+pnpm install
+pnpm test                                    # vitest 前端纯逻辑
+cargo test --manifest-path crates/pilotdock-core/Cargo.toml   # Rust 核心单测
+pnpm build                                   # tsc + vite build
+```
+
+### Windows NSIS 安装包（推荐走 CI）
+推送到 GitHub 后 `.github/workflows/build-windows.yml` 在 windows-latest 上跑前端测试、Rust 测试并 `pnpm tauri build --bundles nsis`，产物为 workflow artifact `PilotDock-windows-nsis`。
+
+本机（Windows）构建：
+```bash
+pnpm tauri build --bundles nsis
+```
+
+### Linux 本机交叉编译 portable exe
+```bash
+export PATH=$HOME/.cargo/bin:$PATH
+pnpm build
+cd src-tauri && cargo xwin build --release --target x86_64-pc-windows-msvc
+# 产物：src-tauri/target/x86_64-pc-windows-msvc/release/PilotDock.exe
+```
+注：portable exe 依赖系统 WebView2 Runtime（Windows 11 自带；Windows 10 多数已随 Edge 安装）。
+
+### 浏览器预览（演示数据）
+```bash
+pnpm dev   # 非 Tauri 环境自动进入演示数据模式，界面有明确标注
+```
+
+## 已知限制
+- 关联文件夹为**启发式**匹配（命名/发布者/可执行名），不是安装监控；共享目录与同名目录可能误判，因此必须逐项确认，默认只勾选高置信项。
+- 应用版本检测覆盖范围 = winget 官方源；绿色软件/自定义安装不在源内时无法检测，不编造。
+- Java 官方最新版以 Adoptium LTS 主版本判定（如本机 17 → 提示升级到 21 LTS），不逐小版本比对。
+- 仅枚举注册表 Uninstall 条目；UWP/Store 应用与绿色软件不在 v0.1 范围。
+- 未做代码签名，首次运行可能触发 SmartScreen 提示。
+- 关联文件夹大小统计有条目预算上限，超大目录大小为估算下限。
+
+## 结构
+- `crates/pilotdock-core/` — 平台无关核心（分类/版本/黑名单/解析/打分/PATH 分析，含单测）+ Windows 平台实现（注册表/winget/卸载/环境变量）
+- `src-tauri/` — Tauri 外壳与命令层
+- `src/` — React 前端（四页面 + 详情抽屉 + 卸载确认 + PATH 编辑器 + 演示模式）
