@@ -1,0 +1,552 @@
+//! 平台实现：Windows 注册表/环境变量/winget/卸载；非 Windows 返回明确错误（不造假）。
+use crate::core::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub fn app_data_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("APPDATA") {
+        return PathBuf::from(d).join("PilotDock");
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        return PathBuf::from(h).join(".local/share/PilotDock");
+    }
+    PathBuf::from(".pilotdock")
+}
+
+pub fn now_str() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub fn log_history(action: &str, detail: &str) {
+    let dir = app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("history.json");
+    let mut items: Vec<serde_json::Value> = std::fs::read_to_string(&file)
+        .ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    items.insert(0, serde_json::json!({"time": now_str(), "action": action, "detail": detail}));
+    items.truncate(500);
+    let _ = std::fs::write(&file, serde_json::to_string_pretty(&items).unwrap_or_default());
+}
+
+pub fn read_history() -> Vec<serde_json::Value> {
+    std::fs::read_to_string(app_data_dir().join("history.json"))
+        .ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(program).args(args).output()
+        .map_err(|e| format!("无法运行 {program}：{e}"))?;
+    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok(s)
+}
+
+fn which(cmd: &str) -> String {
+    let finder = if cfg!(windows) { "where" } else { "which" };
+    run_capture(finder, &[cmd]).ok()
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+        .unwrap_or_default()
+}
+
+// ---------------- 已安装程序 ----------------
+#[cfg(windows)]
+pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+    let roots: Vec<(RegKey, &str, &str)> = vec![
+        (RegKey::predef(HKEY_LOCAL_MACHINE), "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "HKLM"),
+        (RegKey::predef(HKEY_LOCAL_MACHINE), "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "HKLM-WOW6432"),
+        (RegKey::predef(HKEY_CURRENT_USER), "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "HKCU"),
+    ];
+    let mut apps = Vec::new();
+    for (root, path, source) in roots {
+        let Ok(key) = root.open_subkey(path) else { continue };
+        for sub_name in key.enum_keys().filter_map(|r| r.ok()) {
+            let Ok(sub) = key.open_subkey(&sub_name) else { continue };
+            let get = |n: &str| sub.get_value::<String, _>(n).unwrap_or_default();
+            let name = get("DisplayName");
+            if name.trim().is_empty() { continue; }
+            let system_component = sub.get_value::<u32, _>("SystemComponent").unwrap_or(0) == 1;
+            let parent = get("ParentKeyName");
+            let release_type = get("ReleaseType");
+            let is_update = !parent.is_empty()
+                || release_type.to_lowercase().contains("update")
+                || release_type.to_lowercase().contains("hotfix");
+            let raw_date = get("InstallDate");
+            let install_date = if raw_date.len() == 8 && raw_date.chars().all(|c| c.is_ascii_digit()) {
+                format!("{}-{}-{}", &raw_date[0..4], &raw_date[4..6], &raw_date[6..8])
+            } else { String::new() };
+            let publisher = get("Publisher");
+            apps.push(InstalledApp {
+                id: format!("{source}:{sub_name}"),
+                category: classify(&name, &publisher).to_string(),
+                name,
+                version: get("DisplayVersion"),
+                publisher,
+                install_date,
+                estimated_size_kb: sub.get_value::<u32, _>("EstimatedSize").unwrap_or(0) as u64,
+                install_location: get("InstallLocation"),
+                uninstall_command: get("UninstallString"),
+                quiet_uninstall_command: get("QuietUninstallString"),
+                display_icon: get("DisplayIcon"),
+                url: {
+                    let u = get("URLInfoAbout");
+                    if u.is_empty() { get("HelpLink") } else { u }
+                },
+                source: source.to_string(),
+                system_component: system_component || is_update,
+            });
+        }
+    }
+    Ok(dedupe_apps(apps))
+}
+
+#[cfg(not(windows))]
+pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
+    Err("已安装程序枚举仅支持 Windows（读取注册表 Uninstall 键）。当前为非 Windows 环境。".into())
+}
+
+// ---------------- 关联文件夹 ----------------
+fn dir_size(path: &Path, budget: &mut u64) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+    for e in entries.filter_map(|r| r.ok()) {
+        if *budget == 0 { break; }
+        *budget -= 1;
+        let p = e.path();
+        if p.is_dir() {
+            if e.file_type().map(|t| t.is_symlink()).unwrap_or(false) { continue; }
+            total += dir_size(&p, budget);
+        } else if let Ok(m) = e.metadata() {
+            total += m.len();
+        }
+    }
+    total
+}
+
+pub fn scan_assoc(app: &InstalledApp) -> Vec<AssocPath> {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let exe_stem = {
+        let icon = app.display_icon.trim_matches('"');
+        let base = icon.rsplit(['\\', '/']).next().unwrap_or("");
+        base.trim_end_matches(".exe").trim_end_matches(",0").to_string()
+    };
+    let mut out: Vec<AssocPath> = Vec::new();
+    let mut push = |path: String, kind: &str, conf: f64, reason: String, shared: bool, out: &mut Vec<AssocPath>| {
+        if out.iter().any(|a: &AssocPath| normalize_win_path(&a.path) == normalize_win_path(&path)) { return; }
+        let deletable = is_deletable(&path, &home);
+        let mut budget = 20000u64;
+        let size = if Path::new(&path).exists() { dir_size(Path::new(&path), &mut budget) } else { 0 };
+        out.push(AssocPath {
+            default_checked: deletable && !shared && conf >= 0.8,
+            path, kind: kind.to_string(), confidence: conf, reason,
+            size_bytes: size, shared, deletable,
+        });
+    };
+
+    if !app.install_location.trim().is_empty() && Path::new(app.install_location.trim()).exists() {
+        push(app.install_location.trim().to_string(), "安装目录", 0.98,
+             "注册表 InstallLocation 记录的安装位置".into(), false, &mut out);
+    }
+
+    let roots: Vec<(String, &str)> = vec![
+        (std::env::var("APPDATA").unwrap_or_default(), "roaming"),
+        (std::env::var("LOCALAPPDATA").unwrap_or_default(), "local"),
+        (std::env::var("PROGRAMDATA").unwrap_or_default(), "programdata"),
+        (home.clone(), "home"),
+    ];
+    for (root, root_kind) in roots {
+        if root.is_empty() { continue; }
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for e in entries.filter_map(|r| r.ok()) {
+            let p = e.path();
+            if !p.is_dir() { continue; }
+            let dir_name = e.file_name().to_string_lossy().to_string();
+            if root_kind == "home" && !dir_name.starts_with('.') && score_assoc_dir(&app.name, &app.publisher, &exe_stem, &dir_name).map(|(c, _, _)| c < 0.8).unwrap_or(true) {
+                continue; // 用户目录只收高置信或隐藏目录，避免误报 Documents 等
+            }
+            if let Some((conf, reason, shared)) = score_assoc_dir(&app.name, &app.publisher, &exe_stem, &dir_name) {
+                let kind = guess_dir_kind(&p.to_string_lossy(), root_kind);
+                push(p.to_string_lossy().to_string(), kind, conf, reason.clone(), shared, &mut out);
+                // 共享发布者目录下再找应用子目录（高置信）
+                if shared {
+                    if let Ok(children) = std::fs::read_dir(&p) {
+                        for c in children.filter_map(|r| r.ok()) {
+                            if !c.path().is_dir() { continue; }
+                            let cn = c.file_name().to_string_lossy().to_string();
+                            if let Some((cconf, creason, _)) = score_assoc_dir(&app.name, "", &exe_stem, &cn) {
+                                if cconf >= 0.7 {
+                                    let kind2 = guess_dir_kind(&c.path().to_string_lossy(), root_kind);
+                                    push(c.path().to_string_lossy().to_string(), kind2, cconf,
+                                         format!("位于发布者目录下；{creason}"), false, &mut out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+// ---------------- winget ----------------
+pub fn winget_available() -> bool {
+    run_capture("winget", &["--version"]).map(|s| s.contains('v') || s.contains('.')).unwrap_or(false)
+}
+
+pub fn winget_upgrades() -> Result<Vec<WingetUpgrade>, String> {
+    if !winget_available() {
+        return Err("未检测到 winget。请从 Microsoft Store 安装「应用安装程序」(App Installer) 后重试。".into());
+    }
+    let out = run_capture("winget", &["upgrade", "--include-unknown", "--accept-source-agreements"])?;
+    Ok(parse_winget_table(&out))
+}
+
+pub fn winget_install(id: &str) -> Result<String, String> {
+    if !winget_available() {
+        return Err("未检测到 winget。请从 Microsoft Store 安装「应用安装程序」(App Installer) 后重试。".into());
+    }
+    let out = Command::new("winget")
+        .args(["install", "--id", id, "-e", "--accept-source-agreements", "--accept-package-agreements"])
+        .output().map_err(|e| format!("启动 winget 失败：{e}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    if out.status.success() {
+        log_history("一键安装", &format!("winget install {id} 成功"));
+        Ok(text)
+    } else {
+        log_history("一键安装失败", &format!("winget install {id} 退出码 {:?}", out.status.code()));
+        Err(format!("winget 安装失败（退出码 {:?}）：\n{}", out.status.code(), text.trim()))
+    }
+}
+
+// ---------------- 卸载与删除 ----------------
+pub fn run_uninstall(command: &str) -> Result<String, String> {
+    let (program, args) = parse_uninstall_command(command)
+        .ok_or_else(|| "卸载命令为空或无法解析".to_string())?;
+    let status = Command::new(&program).args(&args).status()
+        .map_err(|e| format!("启动卸载程序失败（{program}）：{e}"))?;
+    log_history("原生卸载", &format!("{command} 退出码 {:?}", status.code()));
+    if status.success() {
+        Ok(format!("卸载程序已完成（退出码 0）：{program}"))
+    } else {
+        Err(format!("卸载程序退出码 {:?}（可能已取消或需要管理员权限）：{program}", status.code()))
+    }
+}
+
+pub fn delete_paths(paths: &[String], use_trash: bool) -> Result<Vec<String>, String> {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let mut done = Vec::new();
+    for p in paths {
+        if !is_deletable(p, &home) {
+            return Err(format!("安全黑名单拒绝删除：{p}"));
+        }
+        if !Path::new(p).exists() { continue; }
+        if use_trash {
+            trash::delete(p).map_err(|e| format!("移入回收站失败 {p}：{e}"))?;
+        } else if Path::new(p).is_dir() {
+            std::fs::remove_dir_all(p).map_err(|e| format!("删除失败 {p}：{e}"))?;
+        } else {
+            std::fs::remove_file(p).map_err(|e| format!("删除失败 {p}：{e}"))?;
+        }
+        done.push(p.clone());
+    }
+    log_history(if use_trash { "残留移入回收站" } else { "残留直接删除" }, &done.join("；"));
+    Ok(done)
+}
+
+// ---------------- 开发环境 ----------------
+pub struct RuntimeDef {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub cmd: &'static str,
+    pub args: &'static [&'static str],
+    pub env_var: &'static str,
+    pub winget_id: &'static str,
+    pub latest_url: &'static str,
+    pub latest_source: &'static str,
+}
+
+pub const RUNTIMES: &[RuntimeDef] = &[
+    RuntimeDef { key: "java", label: "Java (Temurin JDK)", cmd: "java", args: &["-version"], env_var: "JAVA_HOME",
+        winget_id: "EclipseAdoptium.Temurin.21.JDK",
+        latest_url: "https://api.adoptium.net/v3/info/available_releases", latest_source: "Adoptium 官方 API" },
+    RuntimeDef { key: "python", label: "Python", cmd: "python", args: &["--version"], env_var: "",
+        winget_id: "Python.Python.3.13",
+        latest_url: "https://endoflife.date/api/python.json", latest_source: "endoflife.date（Python 官方生命周期数据）" },
+    RuntimeDef { key: "node", label: "Node.js", cmd: "node", args: &["--version"], env_var: "",
+        winget_id: "OpenJS.NodeJS.LTS",
+        latest_url: "https://nodejs.org/dist/index.json", latest_source: "nodejs.org 官方 dist index（LTS）" },
+    RuntimeDef { key: "go", label: "Go", cmd: "go", args: &["version"], env_var: "GOROOT",
+        winget_id: "GoLang.Go",
+        latest_url: "https://go.dev/dl/?mode=json", latest_source: "go.dev 官方下载清单" },
+    RuntimeDef { key: "rust", label: "Rust", cmd: "rustc", args: &["--version"], env_var: "RUSTUP_HOME",
+        winget_id: "Rustlang.Rustup",
+        latest_url: "https://static.rust-lang.org/dist/channel-rust-stable.toml", latest_source: "static.rust-lang.org 官方 channel" },
+    RuntimeDef { key: "dotnet", label: ".NET SDK", cmd: "dotnet", args: &["--version"], env_var: "DOTNET_ROOT",
+        winget_id: "Microsoft.DotNet.SDK.9",
+        latest_url: "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/releases-index.json", latest_source: "Microsoft .NET 官方 releases index" },
+    RuntimeDef { key: "git", label: "Git", cmd: "git", args: &["--version"], env_var: "",
+        winget_id: "Git.Git",
+        latest_url: "https://api.github.com/repos/git-for-windows/git/releases/latest", latest_source: "Git for Windows 官方 GitHub Releases" },
+];
+
+pub fn detect_runtimes() -> Vec<RuntimeInfo> {
+    RUNTIMES.iter().map(|def| {
+        let output = run_capture(def.cmd, def.args).unwrap_or_default();
+        let version = parse_runtime_version(def.key, &output);
+        let mut extra = Vec::new();
+        match def.key {
+            "python" => {
+                if let Ok(s) = run_capture("py", &["-0p"]) {
+                    extra = s.lines().map(|l| l.trim().to_string()).filter(|l| l.contains("python")).collect();
+                }
+            }
+            "dotnet" => {
+                if let Ok(s) = run_capture("dotnet", &["--list-sdks"]) {
+                    extra = s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                }
+            }
+            "java" => {
+                for root in ["C:\\Program Files\\Eclipse Adoptium", "C:\\Program Files\\Java"] {
+                    if let Ok(entries) = std::fs::read_dir(root) {
+                        for e in entries.filter_map(|r| r.ok()) {
+                            if e.path().is_dir() { extra.push(e.path().to_string_lossy().to_string()); }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let env_hint = if def.env_var.is_empty() { String::new() } else {
+            match std::env::var(def.env_var) {
+                Ok(v) if !v.is_empty() => format!("{}={}", def.env_var, v),
+                _ => format!("{} 未设置", def.env_var),
+            }
+        };
+        RuntimeInfo {
+            key: def.key.into(), label: def.label.into(),
+            installed: !version.is_empty(), version,
+            path: which(def.cmd), env_hint, extra_versions: extra,
+            winget_id: def.winget_id.into(),
+            latest: String::new(), latest_source: def.latest_source.into(),
+            latest_error: String::new(), status: "unknown".into(),
+        }
+    }).collect()
+}
+
+fn http_get(url: &str) -> Result<String, String> {
+    let mut resp = ureq::get(url)
+        .header("User-Agent", "PilotDock/0.1.0")
+        .call().map_err(|e| format!("请求官方源失败：{e}"))?;
+    resp.body_mut().read_to_string().map_err(|e| format!("读取官方源响应失败：{e}"))
+}
+
+pub fn check_runtime_latest() -> Vec<RuntimeInfo> {
+    let mut infos = detect_runtimes();
+    for (info, def) in infos.iter_mut().zip(RUNTIMES.iter()) {
+        match http_get(def.latest_url) {
+            Ok(body) => {
+                let latest = match def.key {
+                    "java" => parse_adoptium_lts(&body),
+                    "python" => parse_python_latest(&body),
+                    "node" => parse_node_latest(&body),
+                    "go" => parse_go_latest(&body),
+                    "rust" => parse_rust_latest(&body),
+                    "dotnet" => parse_dotnet_latest(&body),
+                    "git" => parse_git_latest(&body),
+                    _ => None,
+                };
+                match latest {
+                    Some(v) => info.latest = v,
+                    None => info.latest_error = "官方源响应无法解析，未编造版本号".into(),
+                }
+            }
+            Err(e) => info.latest_error = e,
+        }
+        info.status = runtime_status(&info.version, &info.latest).to_string();
+    }
+    infos
+}
+
+// ---------------- 环境变量 ----------------
+#[cfg(windows)]
+mod win_env {
+    use super::*;
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    pub fn key_for(scope: &str, write: bool) -> Result<RegKey, String> {
+        let (root, path) = if scope == "system" {
+            (RegKey::predef(HKEY_LOCAL_MACHINE),
+             "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+        } else {
+            (RegKey::predef(HKEY_CURRENT_USER), "Environment")
+        };
+        if write {
+            root.open_subkey_with_flags(path, KEY_READ | KEY_WRITE)
+                .map_err(|e| if scope == "system" {
+                    format!("系统变量写入需要管理员权限（{e}）。请使用「以管理员身份重启 PilotDock」后重试。")
+                } else { format!("打开用户变量注册表失败：{e}") })
+        } else {
+            root.open_subkey(path).map_err(|e| format!("打开环境变量注册表失败：{e}"))
+        }
+    }
+
+    pub fn read_scope(scope: &str) -> Vec<EnvVar> {
+        let Ok(key) = key_for(scope, false) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (name, value) in key.enum_values().filter_map(|r| r.ok()) {
+            let expandable = value.vtype == REG_EXPAND_SZ;
+            let text = match value.vtype {
+                REG_SZ | REG_EXPAND_SZ => {
+                    let bytes: Vec<u16> = value.bytes.chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    String::from_utf16_lossy(&bytes).trim_end_matches('\0').to_string()
+                }
+                _ => continue,
+            };
+            out.push(EnvVar { name, value: text, scope: scope.into(), expandable });
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out
+    }
+
+    pub fn broadcast_change() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let wide: Vec<u16> = "Environment\0".encode_utf16().collect();
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                wide.as_ptr() as isize, SMTO_ABORTIFHUNG, 5000, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn get_env_vars() -> Result<Vec<EnvVar>, String> {
+    let mut v = win_env::read_scope("user");
+    v.extend(win_env::read_scope("system"));
+    Ok(v)
+}
+
+#[cfg(not(windows))]
+pub fn get_env_vars() -> Result<Vec<EnvVar>, String> {
+    Err("环境变量编辑仅支持 Windows（HKCU\\Environment 与系统 Environment 注册表键）。".into())
+}
+
+pub fn backup_env_vars() -> Result<String, String> {
+    let vars = get_env_vars()?;
+    let dir = app_data_dir().join("env-backups");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let file = dir.join(format!("env-{stamp}.json"));
+    let payload = serde_json::json!({"time": now_str(), "vars": vars});
+    std::fs::write(&file, serde_json::to_string_pretty(&payload).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    Ok(file.to_string_lossy().to_string())
+}
+
+pub fn list_env_backups() -> Vec<serde_json::Value> {
+    let dir = app_data_dir().join("env-backups");
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.filter_map(|r| r.ok()) {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".json") {
+                out.push(serde_json::json!({"id": name, "path": e.path().to_string_lossy()}));
+            }
+        }
+    }
+    out.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+    out
+}
+
+#[cfg(windows)]
+pub fn set_env_var(scope: &str, name: &str, value: Option<&str>) -> Result<(), String> {
+    if name.trim().is_empty() || name.contains('=') {
+        return Err("变量名不能为空且不能包含 =".into());
+    }
+    backup_env_vars()?;
+    let key = win_env::key_for(scope, true)?;
+    match value {
+        Some(v) => {
+            // 含 %VAR% 引用时写 REG_EXPAND_SZ，否则 REG_SZ
+            if v.contains('%') {
+                use winreg::enums::REG_EXPAND_SZ;
+                let wide: Vec<u16> = v.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+                key.set_raw_value(name, &winreg::RegValue { bytes, vtype: REG_EXPAND_SZ })
+                    .map_err(|e| format!("写入失败：{e}"))?;
+            } else {
+                key.set_value(name, &v).map_err(|e| format!("写入失败：{e}"))?;
+            }
+            log_history("修改环境变量", &format!("{scope} {name}={v}"));
+        }
+        None => {
+            key.delete_value(name).map_err(|e| format!("删除失败：{e}"))?;
+            log_history("删除环境变量", &format!("{scope} {name}"));
+        }
+    }
+    win_env::broadcast_change();
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_env_var(_scope: &str, _name: &str, _value: Option<&str>) -> Result<(), String> {
+    Err("环境变量编辑仅支持 Windows。".into())
+}
+
+pub fn restore_env_backup(id: &str) -> Result<String, String> {
+    // 防路径穿越
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("备份文件名不合法".into());
+    }
+    let file = app_data_dir().join("env-backups").join(id);
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("读取备份失败：{e}"))?;
+    let payload: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let vars: Vec<EnvVar> = serde_json::from_value(payload["vars"].clone()).map_err(|e| e.to_string())?;
+    backup_env_vars()?; // 恢复前再备份当前状态
+    let mut errors = Vec::new();
+    for v in &vars {
+        if let Err(e) = set_env_var(&v.scope, &v.name, Some(&v.value)) {
+            errors.push(format!("{} {}: {e}", v.scope, v.name));
+        }
+    }
+    log_history("恢复环境变量备份", id);
+    if errors.is_empty() {
+        Ok(format!("已恢复 {} 个变量（来自 {id}）", vars.len()))
+    } else {
+        Err(format!("部分变量恢复失败：{}", errors.join("；")))
+    }
+}
+
+#[cfg(windows)]
+pub fn restart_as_admin() -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let verb = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let ret = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(),
+                      std::ptr::null(), std::ptr::null(), 1) // SW_SHOWNORMAL
+    };
+    if ret as isize > 32 { Ok(()) } else { Err(format!("以管理员身份重启失败（代码 {}）", ret as isize)) }
+}
+
+#[cfg(not(windows))]
+pub fn restart_as_admin() -> Result<(), String> {
+    Err("仅 Windows 支持以管理员身份重启。".into())
+}
+
+pub fn path_analysis(scope: &str) -> Result<Vec<PathEntry>, String> {
+    let vars = get_env_vars()?;
+    let map: HashMap<String, String> = vars.iter().map(|v| (v.name.clone(), v.value.clone())).collect();
+    let path_var = vars.iter()
+        .find(|v| v.scope == scope && v.name.eq_ignore_ascii_case("Path"))
+        .ok_or_else(|| format!("{scope} 范围没有 Path 变量"))?;
+    Ok(analyze_path(&path_var.value, &map, &|p| Path::new(p).exists()))
+}

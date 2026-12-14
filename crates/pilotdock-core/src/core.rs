@@ -1,0 +1,662 @@
+//! 平台无关核心逻辑：分类、版本比较、路径安全、命令/winget 解析、
+//! 关联目录匹配打分、PATH 分析、运行时版本解析。全部可单测。
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InstalledApp {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub publisher: String,
+    pub install_date: String, // YYYY-MM-DD or ""
+    pub estimated_size_kb: u64,
+    pub install_location: String,
+    pub uninstall_command: String,
+    pub quiet_uninstall_command: String,
+    pub display_icon: String,
+    pub url: String,
+    pub source: String, // HKLM / HKLM-WOW6432 / HKCU
+    pub system_component: bool,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssocPath {
+    pub path: String,
+    pub kind: String, // 安装目录/配置/缓存/数据/日志
+    pub confidence: f64,
+    pub reason: String,
+    pub size_bytes: u64,
+    pub shared: bool,
+    pub deletable: bool,
+    pub default_checked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WingetUpgrade {
+    pub name: String,
+    pub id: String,
+    pub current: String,
+    pub available: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeInfo {
+    pub key: String,
+    pub label: String,
+    pub installed: bool,
+    pub version: String,
+    pub path: String,
+    pub env_hint: String,       // JAVA_HOME=... 等
+    pub extra_versions: Vec<String>,
+    pub winget_id: String,
+    pub latest: String,
+    pub latest_source: String,
+    pub latest_error: String,
+    pub status: String, // latest / update / unknown / missing
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: String,
+    pub scope: String, // user / system
+    pub expandable: bool,
+}
+
+// ---------- 分类 ----------
+pub fn classify(name: &str, publisher: &str) -> &'static str {
+    let n = name.to_lowercase();
+    let p = publisher.to_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| n.contains(k) || p.contains(k));
+    if has(&["steam", "epic games", "battle.net", "riot", "minecraft", "roblox", "gog galaxy", "ea app", "ubisoft", "游戏"]) {
+        return "游戏";
+    }
+    if has(&["jdk", "jre", "java", "python", "node.js", "nodejs", "golang", " go ", "rustup", "rust ", ".net", "dotnet", "ruby", "php", "perl", "conda", "anaconda", "miniconda", "temurin", "adoptium", "openjdk", "microsoft visual c++", "vcredist", "webview2 runtime", "directx"]) {
+        return "运行时";
+    }
+    if has(&["visual studio", "vs code", "vscode", "intellij", "jetbrains", "pycharm", "webstorm", "goland", "rider", "android studio", "docker", "git", "github", "gitlab", "postman", "insomnia", "dbeaver", "datagrip", "navicat", "mysql workbench", "sourcetree", "sublime", "notepad++", "cursor", "terminal", "powershell", "wsl", "ubuntu", "putty", "winscp", "filezilla", "cmake", "ninja", "maven", "gradle", "sdk", "developer", "xcode", "eclipse", "netbeans", "vim", "neovim", "emacs", "unity hub", "godot", "sourcetree", "tortoisegit", "api"]) {
+        return "开发工具";
+    }
+    if has(&["office", "word", "excel", "powerpoint", "outlook", "teams", "zoom", "slack", "discord", "telegram", "微信", "wechat", "钉钉", "飞书", "lark", "qq", "wps", "notion", "obsidian", "evernote", "有道", "thunderbird", "foxmail", "skype", "webex", "adobe acrobat", "pdf"]) {
+        return "办公通讯";
+    }
+    if has(&["spotify", "vlc", "potplayer", "网易云", "qq音乐", "foobar", "mpv", "kodi", "plex", "obs studio", "photoshop", "premiere", "illustrator", "after effects", "figma", "sketch", "blender", "gimp", "paint.net", "irfanview", "chrome", "firefox", "edge", "opera", "brave", "arc", "浏览器", "bilibili", "爱奇艺", "优酷", "腾讯视频", "youtube", "netflix", "itunes", "apple music"]) {
+        return "媒体娱乐";
+    }
+    if has(&["driver", "驱动", "nvidia", "amd software", "intel", "realtek", "7-zip", "winrar", "bandizip", "everything", "listary", "powertoys", "ccleaner", "geek uninstaller", "revo", "火绒", "安全", "antivirus", "defender", "vpn", "clash", "proxy", "backup", "同步", "onedrive", "dropbox", "坚果云", "百度网盘", "阿里云盘", "迅雷", "idm", "download", "工具", "utility", "system", "windows"]) {
+        return "系统工具";
+    }
+    "其他"
+}
+
+// ---------- 版本 ----------
+pub fn version_parts(v: &str) -> Vec<u64> {
+    let v = v.trim().trim_start_matches(['v', 'V']);
+    let mut parts = Vec::new();
+    for seg in v.split(|c: char| !c.is_ascii_digit()) {
+        if seg.is_empty() { continue; }
+        if let Ok(n) = seg.parse::<u64>() { parts.push(n); }
+        if parts.len() >= 6 { break; }
+    }
+    parts
+}
+
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let (pa, pb) = (version_parts(a), version_parts(b));
+    if pa.is_empty() || pb.is_empty() { return Ordering::Equal; }
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (pa.get(i).copied().unwrap_or(0), pb.get(i).copied().unwrap_or(0));
+        match x.cmp(&y) { Ordering::Equal => continue, o => return o }
+    }
+    Ordering::Equal
+}
+
+/// 从任意输出中提取第一个形如 1.2.3 的版本号
+pub fn extract_version(text: &str) -> String {
+    let bytes: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut dots = 0;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == '.' || bytes[i] == '_' || bytes[i] == '+') {
+                if bytes[i] == '.' { dots += 1; }
+                i += 1;
+            }
+            let cand: String = bytes[start..i].iter().collect();
+            let cand = cand.trim_end_matches(['.', '_', '+']).replace('_', ".");
+            if dots >= 1 && cand.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                return cand.split('+').next().unwrap_or("").to_string();
+            }
+        } else { i += 1; }
+    }
+    String::new()
+}
+
+pub fn parse_runtime_version(key: &str, output: &str) -> String {
+    match key {
+        // openjdk version "21.0.5" / java version "1.8.0_422"
+        "java" => {
+            if let Some(pos) = output.find('"') {
+                if let Some(end) = output[pos + 1..].find('"') {
+                    let raw = &output[pos + 1..pos + 1 + end];
+                    return raw.replace('_', ".").trim_start_matches("1.").to_string();
+                }
+            }
+            extract_version(output)
+        }
+        _ => extract_version(output),
+    }
+}
+
+// ---------- 路径安全黑名单 ----------
+pub fn normalize_win_path(p: &str) -> String {
+    let mut s = p.trim().trim_matches('"').replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') { s.pop(); }
+    s.to_lowercase()
+}
+
+/// 是否允许删除（进回收站）。硬性黑名单永不删除。
+pub fn is_deletable(path: &str, user_profile: &str) -> bool {
+    let p = normalize_win_path(path);
+    if p.is_empty() { return false; }
+    // 盘符根 / UNC 根
+    if p.len() <= 3 && p.chars().nth(1) == Some(':') { return false; }
+    if p.starts_with("\\\\") && p.matches('\\').count() <= 3 { return false; }
+    let depth = p.matches('\\').count();
+    // 顶层目录本身 (C:\Windows, C:\Program Files, C:\Users ...) 不删
+    if depth <= 1 { return false; }
+    let banned_exact = [
+        "c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata",
+        "c:\\users", "c:\\users\\public", "c:\\users\\default", "c:\\system volume information",
+        "c:\\recovery", "c:\\boot", "c:\\efi",
+    ];
+    if banned_exact.contains(&p.as_str()) { return false; }
+    // Windows 系统子树永不删
+    if p.starts_with("c:\\windows\\") { return false; }
+    // 用户主目录根及其一级系统文件夹根不删（其子目录可删）
+    let home = normalize_win_path(user_profile);
+    if !home.is_empty() {
+        if p == home { return false; }
+        for sub in ["appdata", "appdata\\local", "appdata\\roaming", "appdata\\locallow",
+                    "desktop", "documents", "downloads", "pictures", "music", "videos", ".ssh", ".gnupg"] {
+            if p == format!("{home}\\{sub}") { return false; }
+        }
+    }
+    // Program Files 下只允许删具体应用目录（深度>=2 已保证），但根已排除
+    true
+}
+
+// ---------- 卸载命令解析 ----------
+/// 解析卸载命令为 (program, args)。处理带引号路径、msiexec /I{GUID}、无引号带空格路径启发式。
+pub fn parse_uninstall_command(cmd: &str) -> Option<(String, Vec<String>)> {
+    let cmd = cmd.trim();
+    if cmd.is_empty() { return None; }
+    let (program, rest) = if let Some(stripped) = cmd.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        (stripped[..end].to_string(), stripped[end + 1..].trim().to_string())
+    } else {
+        // 找 .exe / .msi 结尾作为程序边界（处理无引号空格路径）
+        let lower = cmd.to_lowercase();
+        let mut boundary = None;
+        for ext in [".exe", ".msi", ".bat", ".cmd"] {
+            if let Some(pos) = lower.find(ext) {
+                let end = pos + ext.len();
+                if boundary.map(|b| end < b).unwrap_or(true) { boundary = Some(end); }
+            }
+        }
+        match boundary {
+            Some(end) => (cmd[..end].to_string(), cmd[end..].trim().to_string()),
+            None => {
+                let mut it = cmd.splitn(2, char::is_whitespace);
+                (it.next()?.to_string(), it.next().unwrap_or("").trim().to_string())
+            }
+        }
+    };
+    if program.trim().is_empty() { return None; }
+    // msiexec /I{GUID} -> /X{GUID}（卸载语义）
+    let prog_lower = program.to_lowercase();
+    let mut args = split_args(&rest);
+    if prog_lower.ends_with("msiexec.exe") || prog_lower == "msiexec" {
+        for a in args.iter_mut() {
+            let l = a.to_lowercase();
+            if l.starts_with("/i{") || l.starts_with("/i") && l.contains('{') {
+                *a = format!("/X{}", &a[2..]);
+            }
+        }
+    }
+    Some((program, args))
+}
+
+pub fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    for c in s.chars() {
+        match c {
+            '"' => in_q = !in_q,
+            c if c.is_whitespace() && !in_q => {
+                if !cur.is_empty() { out.push(std::mem::take(&mut cur)); }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
+}
+
+// ---------- winget 输出解析 ----------
+/// 解析 winget upgrade / list 的定宽表格（按表头列起始位置切分，兼容中英文表头）
+pub fn parse_winget_table(output: &str) -> Vec<WingetUpgrade> {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut header_idx = None;
+    let mut cols: Vec<usize> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let l = line.to_lowercase();
+        if (l.contains("id") && (l.contains("version") || l.contains("版本"))) && (l.contains("name") || l.contains("名称")) {
+            // 列起点：按连续空格后的非空段切分表头（字符索引）
+            let chars: Vec<char> = line.chars().collect();
+            let mut starts = Vec::new();
+            let mut in_word = false;
+            for (j, c) in chars.iter().enumerate() {
+                if !c.is_whitespace() && !in_word { starts.push(j); in_word = true; }
+                if c.is_whitespace() { in_word = false; }
+            }
+            if starts.len() >= 3 { header_idx = Some(i); cols = starts; break; }
+        }
+    }
+    let Some(h) = header_idx else { return Vec::new() };
+    let mut result = Vec::new();
+    for line in &lines[h + 1..] {
+        let t = line.trim();
+        if t.is_empty() || t.chars().all(|c| c == '-') { continue; }
+        if t.contains("upgrades available") || t.contains("个可用升级") || t.starts_with("No installed") || t.contains("没有已安装") { continue; }
+        let chars: Vec<char> = line.chars().collect();
+        let cell = |idx: usize| -> String {
+            if idx >= cols.len() { return String::new(); }
+            let start = cols[idx];
+            let end = cols.get(idx + 1).copied().unwrap_or(chars.len());
+            if start >= chars.len() { return String::new(); }
+            chars[start..end.min(chars.len())].iter().collect::<String>().trim().to_string()
+        };
+        let name = cell(0);
+        let id = cell(1);
+        if name.is_empty() || id.is_empty() { continue; }
+        result.push(WingetUpgrade {
+            name, id,
+            current: cell(2),
+            available: cell(3),
+            source: cell(4),
+        });
+    }
+    result
+}
+
+/// winget 条目与已装应用按名称归一化匹配
+pub fn normalize_name(s: &str) -> String {
+    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+pub fn winget_match<'a>(app_name: &str, upgrades: &'a [WingetUpgrade]) -> Option<&'a WingetUpgrade> {
+    let target = normalize_name(app_name);
+    if target.is_empty() { return None; }
+    upgrades.iter().find(|u| {
+        let un = normalize_name(&u.name);
+        un == target || (un.len() >= 4 && target.starts_with(&un)) || (target.len() >= 4 && un.starts_with(&target))
+    })
+}
+
+// ---------- 关联目录匹配 ----------
+pub const SHARED_PUBLISHERS: &[&str] = &[
+    "google", "microsoft", "jetbrains", "adobe", "mozilla", "apple", "amazon", "meta",
+    "tencent", "alibaba", "bytedance", "oracle", "ibm", "samsung", "intel", "nvidia",
+];
+
+pub fn name_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 3 && !["the", "for", "and", "app", "inc", "ltd", "llc", "corp", "software", "technologies", "version", "x64", "x86", "64bit"].contains(t))
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// 对一个候选目录名打分。返回 (confidence, reason, shared)
+pub fn score_assoc_dir(app_name: &str, publisher: &str, exe_stem: &str, dir_name: &str) -> Option<(f64, String, bool)> {
+    let dir_norm = normalize_name(dir_name);
+    let app_norm = normalize_name(app_name);
+    let pub_norm = normalize_name(publisher);
+    let exe_norm = normalize_name(exe_stem);
+    if dir_norm.is_empty() { return None; }
+
+    // 共享发布者目录：目录名 == 发布者且发布者是大型共享厂商
+    let shared = SHARED_PUBLISHERS.iter().any(|s| normalize_name(s) == dir_norm)
+        || (!pub_norm.is_empty() && dir_norm == pub_norm && SHARED_PUBLISHERS.iter().any(|s| pub_norm.contains(&normalize_name(s))));
+
+    if !app_norm.is_empty() && dir_norm == app_norm {
+        return Some((0.92, format!("目录名与应用名「{app_name}」完全一致"), shared));
+    }
+    if !exe_norm.is_empty() && exe_norm.len() >= 3 && dir_norm == exe_norm {
+        return Some((0.88, format!("目录名与可执行文件名「{exe_stem}」一致"), shared));
+    }
+    // 共享发布者目录本身（如 Google/Microsoft）优先降置信，不被关键词匹配抬高
+    if shared && SHARED_PUBLISHERS.iter().any(|x| normalize_name(x) == dir_norm) {
+        return Some((0.35, format!("目录名与发布者「{publisher}」一致，但该发布者旗下有多个产品，可能是共享目录"), true));
+    }
+    // 应用名 token 全部出现在目录名中
+    let tokens = name_tokens(app_name);
+    if !tokens.is_empty() && tokens.iter().all(|t| dir_norm.contains(&normalize_name(t))) {
+        let conf = if tokens.len() >= 2 { 0.82 } else { 0.7 };
+        return Some((conf, format!("目录名包含应用名关键词「{}」", tokens.join(" ")), shared));
+    }
+    if tokens.len() >= 2 && tokens.iter().any(|t| normalize_name(t) == dir_norm && t.len() >= 4) {
+        return Some((0.75, format!("目录名与应用名首要关键词「{dir_name}」一致"), shared));
+    }
+    if !app_norm.is_empty() && app_norm.len() >= 5 && dir_norm.contains(&app_norm) {
+        return Some((0.78, "目录名包含完整应用名".into(), shared));
+    }
+    if !pub_norm.is_empty() && dir_norm == pub_norm {
+        // 仅发布者匹配：低置信，共享厂商再降
+        let conf = if shared { 0.35 } else { 0.55 };
+        return Some((conf, format!("目录名与发布者「{publisher}」一致{}",
+            if shared { "，但该发布者旗下有多个产品，可能是共享目录" } else { "" }), shared));
+    }
+    None
+}
+
+pub fn guess_dir_kind(path: &str, root_kind: &str) -> &'static str {
+    let p = path.to_lowercase();
+    if p.contains("cache") || p.contains("\\temp") || p.contains("crashpad") { return "缓存"; }
+    if p.contains("\\log") || p.contains("logs") { return "日志"; }
+    match root_kind {
+        "roaming" => "配置",
+        "local" => "数据",
+        "programdata" => "数据",
+        "home" => "配置",
+        _ => "数据",
+    }
+}
+
+// ---------- PATH / 环境变量分析 ----------
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathEntry {
+    pub raw: String,
+    pub expanded: String,
+    pub exists: bool,
+    pub duplicate: bool,
+}
+
+pub fn expand_vars(value: &str, vars: &HashMap<String, String>) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let key = &after[..end];
+            let found = vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone());
+            match found {
+                Some(v) => out.push_str(&v),
+                None => { out.push('%'); out.push_str(key); out.push('%'); }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn analyze_path(value: &str, vars: &HashMap<String, String>, exists: &dyn Fn(&str) -> bool) -> Vec<PathEntry> {
+    let mut seen: Vec<String> = Vec::new();
+    value.split(';').filter(|s| !s.trim().is_empty()).map(|raw| {
+        let raw = raw.trim().to_string();
+        let expanded = expand_vars(&raw, vars);
+        let key = normalize_win_path(&expanded);
+        let duplicate = seen.contains(&key);
+        if !duplicate { seen.push(key); }
+        let exists_flag = exists(&expanded);
+        PathEntry { raw, expanded, exists: exists_flag, duplicate }
+    }).collect()
+}
+
+// ---------- 官方最新版解析（纯函数，输入响应文本） ----------
+pub fn parse_node_latest(json_text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    for item in v.as_array()? {
+        let lts = &item["lts"];
+        if lts.is_string() || lts.as_bool() == Some(true) {
+            return item["version"].as_str().map(|s| s.trim_start_matches('v').to_string());
+        }
+    }
+    None
+}
+
+pub fn parse_python_latest(json_text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    v.as_array()?.first()?["latest"].as_str().map(|s| s.to_string())
+}
+
+pub fn parse_go_latest(json_text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    let ver = v.as_array()?.first()?["version"].as_str()?;
+    Some(ver.trim_start_matches("go").to_string())
+}
+
+pub fn parse_dotnet_latest(json_text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    for ch in v["releases-index"].as_array()? {
+        if ch["support-phase"].as_str() == Some("active") || ch["support-phase"].as_str() == Some("maintenance") {
+            if let Some(sdk) = ch["latest-sdk"].as_str() { return Some(sdk.to_string()); }
+        }
+    }
+    None
+}
+
+pub fn parse_adoptium_lts(json_text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    v["most_recent_lts"].as_u64().map(|n| format!("{n} LTS"))
+}
+
+pub fn parse_rust_latest(toml_text: &str) -> Option<String> {
+    // channel-rust-stable.toml: [pkg.rustc] version = "1.83.0 (hash date)"
+    let mut in_rustc = false;
+    for line in toml_text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') { in_rustc = t == "[pkg.rustc]"; continue; }
+        if in_rustc && t.starts_with("version") {
+            if let Some(q) = t.find('"') {
+                let rest = &t[q + 1..];
+                if let Some(end) = rest.find(|c: char| c == '"' || c == ' ' || c == '(') {
+                    return Some(rest[..end].to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_git_latest(json_text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    let tag = v["tag_name"].as_str()?;
+    // v2.47.1.windows.1 -> 2.47.1
+    let clean = tag.trim_start_matches('v');
+    let ver = extract_version(clean);
+    if ver.is_empty() { None } else { Some(ver) }
+}
+
+/// 运行时状态判定
+pub fn runtime_status(installed_version: &str, latest: &str) -> &'static str {
+    if installed_version.is_empty() { return "missing"; }
+    if latest.is_empty() { return "unknown"; }
+    // Java: latest 形如 "21 LTS"，只比主版本
+    if latest.ends_with("LTS") {
+        let lts_major = version_parts(latest).first().copied().unwrap_or(0);
+        let cur_major = version_parts(installed_version).first().copied().unwrap_or(0);
+        return if cur_major < lts_major { "update" } else { "latest" };
+    }
+    match compare_versions(installed_version, latest) {
+        Ordering::Less => "update",
+        _ => "latest",
+    }
+}
+
+pub fn dedupe_apps(apps: Vec<InstalledApp>) -> Vec<InstalledApp> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for app in apps {
+        if app.name.trim().is_empty() { continue; }
+        let key = format!("{}|{}|{}", normalize_name(&app.name), app.version.to_lowercase(),
+            normalize_win_path(&app.install_location));
+        // 同名同版本但安装位置一空一非空视为重复，保留信息更全者：简化为同名同版本去重
+        let key2 = format!("{}|{}", normalize_name(&app.name), app.version.to_lowercase());
+        if seen.contains(&key) || (app.install_location.is_empty() && seen.iter().any(|k| k.starts_with(&key2))) {
+            continue;
+        }
+        seen.push(key);
+        out.push(app);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_categories() {
+        assert_eq!(classify("Visual Studio Code", "Microsoft"), "开发工具");
+        assert_eq!(classify("Eclipse Temurin JDK 21", "Eclipse Adoptium"), "运行时");
+        assert_eq!(classify("Python 3.13.1", "Python Software Foundation"), "运行时");
+        assert_eq!(classify("Microsoft Office 专业增强版", "Microsoft"), "办公通讯");
+        assert_eq!(classify("微信", "腾讯"), "办公通讯");
+        assert_eq!(classify("Spotify", "Spotify AB"), "媒体娱乐");
+        assert_eq!(classify("Steam", "Valve"), "游戏");
+        assert_eq!(classify("7-Zip 24.09", "Igor Pavlov"), "系统工具");
+        assert_eq!(classify("Some Random Tool", "ACME"), "其他");
+    }
+
+    #[test]
+    fn version_compare() {
+        assert_eq!(compare_versions("1.2.3", "1.2.4"), Ordering::Less);
+        assert_eq!(compare_versions("v2.0", "2.0.0"), Ordering::Equal);
+        assert_eq!(compare_versions("21.0.5", "17.0.9"), Ordering::Greater);
+        assert_eq!(compare_versions("4.36.0", "4.34.2"), Ordering::Greater);
+        assert_eq!(extract_version("git version 2.47.1.windows.1"), "2.47.1");
+        assert_eq!(extract_version("v22.11.0"), "22.11.0");
+        assert_eq!(parse_runtime_version("java", "openjdk version \"21.0.5\" 2024-10-15"), "21.0.5");
+        assert_eq!(parse_runtime_version("java", "java version \"1.8.0_422\""), "8.0.422");
+        assert_eq!(parse_runtime_version("go", "go version go1.23.4 windows/amd64"), "1.23.4");
+    }
+
+    #[test]
+    fn blacklist_blocks_dangerous() {
+        let home = "C:\\Users\\Maxx";
+        for p in ["C:\\", "C:\\Windows", "C:\\Windows\\System32", "C:\\Program Files",
+                  "C:\\Program Files (x86)", "C:\\ProgramData", "C:\\Users", "C:\\Users\\Maxx",
+                  "C:\\Users\\Maxx\\AppData", "C:\\Users\\Maxx\\AppData\\Roaming",
+                  "C:\\Users\\Maxx\\Desktop", "D:\\", ""] {
+            assert!(!is_deletable(p, home), "should block {p}");
+        }
+        for p in ["C:\\Users\\Maxx\\AppData\\Roaming\\Code",
+                  "C:\\Program Files\\Docker\\Docker",
+                  "C:\\Users\\Maxx\\.vscode",
+                  "D:\\Games\\Steam"] {
+            assert!(is_deletable(p, home), "should allow {p}");
+        }
+    }
+
+    #[test]
+    fn uninstall_command_parsing() {
+        let (p, a) = parse_uninstall_command("\"C:\\Program Files\\App\\unins000.exe\" /SILENT").unwrap();
+        assert_eq!(p, "C:\\Program Files\\App\\unins000.exe");
+        assert_eq!(a, vec!["/SILENT"]);
+        let (p, a) = parse_uninstall_command("MsiExec.exe /I{12345678-1234-1234-1234-1234567890AB}").unwrap();
+        assert_eq!(p, "MsiExec.exe");
+        assert_eq!(a, vec!["/X{12345678-1234-1234-1234-1234567890AB}"]);
+        let (p, a) = parse_uninstall_command("C:\\Program Files\\My App\\uninstall.exe --flag \"a b\"").unwrap();
+        assert_eq!(p, "C:\\Program Files\\My App\\uninstall.exe");
+        assert_eq!(a, vec!["--flag", "a b"]);
+        assert!(parse_uninstall_command("").is_none());
+        assert!(parse_uninstall_command("   ").is_none());
+    }
+
+    #[test]
+    fn winget_table_parsing() {
+        let out = "Name                    Id                       Version    Available  Source\n\
+                   ------------------------------------------------------------------------------------\n\
+                   Docker Desktop          Docker.DockerDesktop     4.34.2     4.36.0     winget\n\
+                   Git                     Git.Git                  2.47.0     2.47.1     winget\n\
+                   2 upgrades available.\n";
+        let rows = parse_winget_table(out);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "Docker Desktop");
+        assert_eq!(rows[0].id, "Docker.DockerDesktop");
+        assert_eq!(rows[0].current, "4.34.2");
+        assert_eq!(rows[0].available, "4.36.0");
+        assert!(winget_match("Docker Desktop", &rows).is_some());
+        assert!(winget_match("Not Installed App", &rows).is_none());
+        assert!(parse_winget_table("no table here").is_empty());
+    }
+
+    #[test]
+    fn assoc_scoring() {
+        let (c, _, shared) = score_assoc_dir("Visual Studio Code", "Microsoft", "Code", "Code").unwrap();
+        assert!(c > 0.85 && !shared);
+        let (c, reason, shared) = score_assoc_dir("Google Chrome", "Google LLC", "chrome", "Google").unwrap();
+        assert!(shared && c < 0.5, "shared publisher must be low confidence: {c}");
+        assert!(reason.contains("共享"));
+        assert!(score_assoc_dir("Docker Desktop", "Docker Inc.", "Docker Desktop", "RandomFolder").is_none());
+        let (c, _, _) = score_assoc_dir("Docker Desktop", "Docker Inc.", "", "Docker").unwrap();
+        assert!(c >= 0.7);
+    }
+
+    #[test]
+    fn path_analysis() {
+        let mut vars = HashMap::new();
+        vars.insert("JAVA_HOME".to_string(), "C:\\jdk21".to_string());
+        assert_eq!(expand_vars("%JAVA_HOME%\\bin", &vars), "C:\\jdk21\\bin");
+        assert_eq!(expand_vars("%UNKNOWN%\\bin", &vars), "%UNKNOWN%\\bin");
+        let entries = analyze_path("C:\\Windows;C:\\jdk21\\bin;c:\\windows\\;D:\\gone", &vars,
+            &|p| !p.contains("gone"));
+        assert_eq!(entries.len(), 4);
+        assert!(!entries[0].duplicate);
+        assert!(entries[2].duplicate, "case/trailing-slash duplicate");
+        assert!(!entries[3].exists);
+        assert!(entries[1].exists);
+    }
+
+    #[test]
+    fn latest_parsers() {
+        assert_eq!(parse_node_latest(r#"[{"version":"v23.0.0","lts":false},{"version":"v22.11.0","lts":"Jod"}]"#).unwrap(), "22.11.0");
+        assert_eq!(parse_python_latest(r#"[{"cycle":"3.13","latest":"3.13.1"}]"#).unwrap(), "3.13.1");
+        assert_eq!(parse_go_latest(r#"[{"version":"go1.23.4"}]"#).unwrap(), "1.23.4");
+        assert_eq!(parse_dotnet_latest(r#"{"releases-index":[{"support-phase":"eol","latest-sdk":"6.0.0"},{"support-phase":"active","latest-sdk":"9.0.100"}]}"#).unwrap(), "9.0.100");
+        assert_eq!(parse_adoptium_lts(r#"{"most_recent_lts":21}"#).unwrap(), "21 LTS");
+        assert_eq!(parse_rust_latest("[pkg.cargo]\nversion = \"0.1\"\n[pkg.rustc]\nversion = \"1.83.0 (abc 2024)\"\n").unwrap(), "1.83.0");
+        assert_eq!(parse_git_latest(r#"{"tag_name":"v2.47.1.windows.1"}"#).unwrap(), "2.47.1");
+        assert_eq!(runtime_status("17.0.9", "21 LTS"), "update");
+        assert_eq!(runtime_status("21.0.5", "21 LTS"), "latest");
+        assert_eq!(runtime_status("", "21 LTS"), "missing");
+        assert_eq!(runtime_status("1.0", ""), "unknown");
+    }
+
+    #[test]
+    fn dedupe_and_kind() {
+        let mk = |name: &str, loc: &str| InstalledApp {
+            id: name.into(), name: name.into(), version: "1.0".into(), publisher: "".into(),
+            install_date: "".into(), estimated_size_kb: 0, install_location: loc.into(),
+            uninstall_command: "".into(), quiet_uninstall_command: "".into(), display_icon: "".into(),
+            url: "".into(), source: "HKLM".into(), system_component: false, category: "其他".into(),
+        };
+        let out = dedupe_apps(vec![mk("App", "C:\\App"), mk("App", "C:\\App"), mk("", "C:\\X"), mk("Other", "")]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(guess_dir_kind("C:\\Users\\a\\AppData\\Local\\App\\Cache", "local"), "缓存");
+        assert_eq!(guess_dir_kind("C:\\Users\\a\\AppData\\Roaming\\Code", "roaming"), "配置");
+    }
+}
