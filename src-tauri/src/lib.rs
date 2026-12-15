@@ -1,91 +1,137 @@
 use pilotdock_core::{core, platform};
 use core::{AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeInfo, WingetUpgrade};
 
-#[tauri::command]
-fn list_apps() -> Result<Vec<InstalledApp>, String> { platform::list_installed_apps() }
-
-#[tauri::command]
-fn app_assoc(app: InstalledApp) -> Vec<AssocPath> { platform::scan_assoc(&app) }
-
-#[tauri::command]
-fn check_app_updates() -> Result<serde_json::Value, String> {
-    let upgrades: Vec<WingetUpgrade> = platform::winget_upgrades()?;
-    Ok(serde_json::json!({"checked_at": platform::now_str(), "source": "winget upgrade", "upgrades": upgrades}))
+// 所有命令一律 async + spawn_blocking：同步命令在 Tauri 2 主线程执行，
+// 注册表枚举/winget/网络/目录遍历会阻塞 UI 事件循环（扫描时菜单卡死、
+// 检测版本无响应）。重活全部丢到阻塞线程池，主线程永不阻塞。
+async fn blocking<T, F>(f: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .expect("PilotDock 后台任务异常终止")
 }
 
 #[tauri::command]
-fn run_uninstall(command: String) -> Result<String, String> { platform::run_uninstall(&command) }
-
-#[tauri::command]
-fn delete_paths(paths: Vec<String>, use_trash: bool) -> Result<Vec<String>, String> {
-    platform::delete_paths(&paths, use_trash)
+async fn list_apps() -> Result<Vec<InstalledApp>, String> {
+    blocking(platform::list_installed_apps).await
 }
 
 #[tauri::command]
-fn detect_runtimes() -> Vec<RuntimeInfo> { platform::detect_runtimes() }
-
-#[tauri::command]
-fn check_runtime_latest() -> serde_json::Value {
-    serde_json::json!({"checked_at": platform::now_str(), "runtimes": platform::check_runtime_latest()})
+async fn app_assoc(app: InstalledApp) -> Vec<AssocPath> {
+    blocking(move || platform::scan_assoc(&app)).await
 }
 
 #[tauri::command]
-fn install_runtime(winget_id: String) -> Result<String, String> {
+async fn check_app_updates() -> Result<serde_json::Value, String> {
+    blocking(|| {
+        let upgrades: Vec<WingetUpgrade> = platform::winget_upgrades()?;
+        Ok(serde_json::json!({"checked_at": platform::now_str(), "source": "winget upgrade", "upgrades": upgrades}))
+    }).await
+}
+
+#[tauri::command]
+async fn run_uninstall(command: String) -> Result<String, String> {
+    blocking(move || platform::run_uninstall(&command)).await
+}
+
+#[tauri::command]
+async fn delete_paths(paths: Vec<String>, use_trash: bool) -> Result<Vec<String>, String> {
+    blocking(move || platform::delete_paths(&paths, use_trash)).await
+}
+
+#[tauri::command]
+async fn detect_runtimes() -> Vec<RuntimeInfo> {
+    blocking(platform::detect_runtimes).await
+}
+
+#[tauri::command]
+async fn check_runtime_latest() -> serde_json::Value {
+    blocking(|| serde_json::json!({
+        "checked_at": platform::now_str(),
+        "runtimes": platform::check_runtime_latest()
+    })).await
+}
+
+#[tauri::command]
+async fn install_runtime(winget_id: String) -> Result<String, String> {
     // 只允许内置清单的官方包 ID，防任意命令注入
     if !platform::RUNTIMES.iter().any(|r| r.winget_id == winget_id) {
         return Err(format!("不在内置官方包清单内，拒绝安装：{winget_id}"));
     }
-    platform::winget_install(&winget_id)
+    blocking(move || platform::winget_install(&winget_id)).await
 }
 
 #[tauri::command]
-fn winget_status() -> bool { platform::winget_available() }
-
-#[tauri::command]
-fn get_env_vars() -> Result<Vec<EnvVar>, String> { platform::get_env_vars() }
-
-#[tauri::command]
-fn set_env_var(scope: String, name: String, value: String) -> Result<(), String> {
-    platform::set_env_var(&scope, &name, Some(&value))
+async fn winget_status() -> bool {
+    blocking(platform::winget_available).await
 }
 
 #[tauri::command]
-fn delete_env_var(scope: String, name: String) -> Result<(), String> {
-    platform::set_env_var(&scope, &name, None)
+async fn get_env_vars() -> Result<Vec<EnvVar>, String> {
+    blocking(platform::get_env_vars).await
 }
 
 #[tauri::command]
-fn path_analysis(scope: String) -> Result<Vec<PathEntry>, String> { platform::path_analysis(&scope) }
-
-#[tauri::command]
-fn list_env_backups() -> Vec<serde_json::Value> { platform::list_env_backups() }
-
-#[tauri::command]
-fn backup_env_now() -> Result<String, String> { platform::backup_env_vars() }
-
-#[tauri::command]
-fn restore_env_backup(id: String) -> Result<String, String> { platform::restore_env_backup(&id) }
-
-#[tauri::command]
-fn restart_as_admin() -> Result<(), String> { platform::restart_as_admin() }
-
-#[tauri::command]
-fn get_history() -> Vec<serde_json::Value> { platform::read_history() }
-
-#[tauri::command]
-fn get_settings() -> serde_json::Value {
-    let file = platform::app_data_dir().join("settings.json");
-    std::fs::read_to_string(file).ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({"use_trash": true, "confirm_uninstall": true, "show_system": false}))
+async fn set_env_var(scope: String, name: String, value: String) -> Result<(), String> {
+    blocking(move || platform::set_env_var(&scope, &name, Some(&value))).await
 }
 
 #[tauri::command]
-fn save_settings(settings: serde_json::Value) -> Result<(), String> {
-    let dir = platform::app_data_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("settings.json"), serde_json::to_string_pretty(&settings).unwrap_or_default())
-        .map_err(|e| e.to_string())
+async fn delete_env_var(scope: String, name: String) -> Result<(), String> {
+    blocking(move || platform::set_env_var(&scope, &name, None)).await
+}
+
+#[tauri::command]
+async fn path_analysis(scope: String) -> Result<Vec<PathEntry>, String> {
+    blocking(move || platform::path_analysis(&scope)).await
+}
+
+#[tauri::command]
+async fn list_env_backups() -> Vec<serde_json::Value> {
+    blocking(platform::list_env_backups).await
+}
+
+#[tauri::command]
+async fn backup_env_now() -> Result<String, String> {
+    blocking(platform::backup_env_vars).await
+}
+
+#[tauri::command]
+async fn restore_env_backup(id: String) -> Result<String, String> {
+    blocking(move || platform::restore_env_backup(&id)).await
+}
+
+#[tauri::command]
+async fn restart_as_admin() -> Result<(), String> {
+    blocking(platform::restart_as_admin).await
+}
+
+#[tauri::command]
+async fn get_history() -> Vec<serde_json::Value> {
+    blocking(platform::read_history).await
+}
+
+#[tauri::command]
+async fn get_settings() -> serde_json::Value {
+    blocking(|| {
+        let file = platform::app_data_dir().join("settings.json");
+        std::fs::read_to_string(file).ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({"use_trash": true, "confirm_uninstall": true, "show_system": false}))
+    }).await
+}
+
+#[tauri::command]
+async fn save_settings(settings: serde_json::Value) -> Result<(), String> {
+    blocking(move || {
+        let dir = platform::app_data_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("settings.json"), serde_json::to_string_pretty(&settings).unwrap_or_default())
+            .map_err(|e| e.to_string())
+    }).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

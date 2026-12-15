@@ -153,7 +153,7 @@ pub fn scan_assoc(app: &InstalledApp) -> Vec<AssocPath> {
         base.trim_end_matches(".exe").trim_end_matches(",0").to_string()
     };
     let mut out: Vec<AssocPath> = Vec::new();
-    let mut push = |path: String, kind: &str, conf: f64, reason: String, shared: bool, out: &mut Vec<AssocPath>| {
+    let push = |path: String, kind: &str, conf: f64, reason: String, shared: bool, out: &mut Vec<AssocPath>| {
         if out.iter().any(|a: &AssocPath| normalize_win_path(&a.path) == normalize_win_path(&path)) { return; }
         let deletable = is_deletable(&path, &home);
         // 大小稍后并行计算（见函数末尾），先收集候选避免串行遍历拖慢抽屉打开
