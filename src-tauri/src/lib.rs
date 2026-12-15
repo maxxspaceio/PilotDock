@@ -134,6 +134,16 @@ async fn save_settings(settings: serde_json::Value) -> Result<(), String> {
     }).await
 }
 
+#[tauri::command]
+async fn read_cache(name: String) -> Option<serde_json::Value> {
+    blocking(move || platform::read_cache(&name)).await
+}
+
+#[tauri::command]
+async fn write_cache(name: String, value: serde_json::Value) -> Result<(), String> {
+    blocking(move || platform::write_cache(&name, &value)).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -142,7 +152,8 @@ pub fn run() {
             detect_runtimes, check_runtime_latest, install_runtime, winget_status,
             get_env_vars, set_env_var, delete_env_var, path_analysis,
             list_env_backups, backup_env_now, restore_env_backup,
-            restart_as_admin, get_history, get_settings, save_settings
+            restart_as_admin, get_history, get_settings, save_settings,
+            read_cache, write_cache
         ])
         .run(tauri::generate_context!())
         .expect("error while running PilotDock");

@@ -643,3 +643,86 @@ mod tests {
         assert!(LATEST_TIMEOUT_SECS >= 3 && LATEST_TIMEOUT_SECS <= 10);
     }
 }
+
+// ---------------- 扫描结果磁盘缓存 ----------------
+// 前端把上次扫描结果（程序列表/环境检测/版本检测/环境变量）以
+// {v, saved_at, data} 信封存到应用数据目录 cache/ 下；重启后先显示
+// 缓存、手动或过期（>24h）才后台刷新。后端只做文件 IO 与名称白名单，
+// 信封校验（损坏/版本不兼容降级）在前端 cache.ts。
+const CACHE_NAMES: &[&str] = &["apps", "upgrades", "runtimes", "runtime-latest", "env-vars"];
+
+fn cache_file_in(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    if !CACHE_NAMES.contains(&name) {
+        return Err(format!("缓存名不在白名单内：{name}"));
+    }
+    Ok(dir.join("cache").join(format!("{name}.json")))
+}
+
+fn read_cache_in(dir: &Path, name: &str) -> Option<serde_json::Value> {
+    let file = cache_file_in(dir, name).ok()?;
+    let text = std::fs::read_to_string(file).ok()?;
+    // 损坏 JSON 直接降级为无缓存（前端走首次扫描），绝不把脏数据交上去
+    serde_json::from_str(&text).ok()
+}
+
+fn write_cache_in(dir: &Path, name: &str, value: &serde_json::Value) -> Result<(), String> {
+    let file = cache_file_in(dir, name)?;
+    let parent = file.parent().ok_or("缓存路径异常")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // 原子写：先写临时文件再 rename，崩溃/断电不留半截 JSON
+    let tmp = parent.join(format!("{name}.json.tmp"));
+    std::fs::write(&tmp, serde_json::to_string(value).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())
+}
+
+pub fn read_cache(name: &str) -> Option<serde_json::Value> {
+    read_cache_in(&app_data_dir(), name)
+}
+
+pub fn write_cache(name: &str, value: &serde_json::Value) -> Result<(), String> {
+    write_cache_in(&app_data_dir(), name, value)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pilotdock-cache-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cache_roundtrip_and_atomic_write() {
+        let dir = temp_dir("roundtrip");
+        let value = serde_json::json!({"v": 1, "saved_at": 123, "data": [1, 2, 3]});
+        write_cache_in(&dir, "apps", &value).unwrap();
+        assert_eq!(read_cache_in(&dir, "apps"), Some(value));
+        // 原子写不残留临时文件
+        assert!(!dir.join("cache").join("apps.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_corrupt_file_degrades_to_none() {
+        let dir = temp_dir("corrupt");
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        std::fs::write(dir.join("cache").join("apps.json"), "{not json!!").unwrap();
+        assert_eq!(read_cache_in(&dir, "apps"), None);
+        // 不存在同样降级为无缓存
+        assert_eq!(read_cache_in(&dir, "runtimes"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_name_whitelist_blocks_traversal() {
+        let dir = temp_dir("whitelist");
+        assert!(write_cache_in(&dir, "../evil", &serde_json::json!({})).is_err());
+        assert!(write_cache_in(&dir, "settings", &serde_json::json!({})).is_err());
+        assert_eq!(read_cache_in(&dir, "../../etc/passwd"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
