@@ -34,8 +34,28 @@ pub fn read_history() -> Vec<serde_json::Value> {
         .ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+/// Windows CREATE_NO_WINDOW：子进程不分配控制台，杜绝闪现终端黑框。
+/// 只抑制控制台窗口，GUI 程序（如卸载器界面）仍正常显示。
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 本平台子进程应使用的 creation flags（非 Windows 为 0）。
+pub fn subprocess_creation_flags() -> u32 {
+    if cfg!(windows) { CREATE_NO_WINDOW } else { 0 }
+}
+
+/// 全仓唯一的子进程构造入口：所有 spawn 必须走这里，保证无感（不闪窗）。
+fn quiet_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(subprocess_creation_flags());
+    }
+    cmd
+}
+
 fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program).args(args).output()
+    let out = quiet_command(program).args(args).output()
         .map_err(|e| format!("无法运行 {program}：{e}"))?;
     let mut s = String::from_utf8_lossy(&out.stdout).to_string();
     s.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -136,12 +156,11 @@ pub fn scan_assoc(app: &InstalledApp) -> Vec<AssocPath> {
     let mut push = |path: String, kind: &str, conf: f64, reason: String, shared: bool, out: &mut Vec<AssocPath>| {
         if out.iter().any(|a: &AssocPath| normalize_win_path(&a.path) == normalize_win_path(&path)) { return; }
         let deletable = is_deletable(&path, &home);
-        let mut budget = 20000u64;
-        let size = if Path::new(&path).exists() { dir_size(Path::new(&path), &mut budget) } else { 0 };
+        // 大小稍后并行计算（见函数末尾），先收集候选避免串行遍历拖慢抽屉打开
         out.push(AssocPath {
             default_checked: deletable && !shared && conf >= 0.8,
             path, kind: kind.to_string(), confidence: conf, reason,
-            size_bytes: size, shared, deletable,
+            size_bytes: 0, shared, deletable,
         });
     };
 
@@ -188,6 +207,17 @@ pub fn scan_assoc(app: &InstalledApp) -> Vec<AssocPath> {
             }
         }
     }
+    // 目录大小并行计算：每个目录独立线程 + 条目预算上限，互不拖累
+    std::thread::scope(|scope| {
+        for item in out.iter_mut() {
+            scope.spawn(move || {
+                let mut budget = 20000u64;
+                if Path::new(&item.path).exists() {
+                    item.size_bytes = dir_size(Path::new(&item.path), &mut budget);
+                }
+            });
+        }
+    });
     out.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
     out
 }
@@ -209,7 +239,7 @@ pub fn winget_install(id: &str) -> Result<String, String> {
     if !winget_available() {
         return Err("未检测到 winget。请从 Microsoft Store 安装「应用安装程序」(App Installer) 后重试。".into());
     }
-    let out = Command::new("winget")
+    let out = quiet_command("winget")
         .args(["install", "--id", id, "-e", "--accept-source-agreements", "--accept-package-agreements"])
         .output().map_err(|e| format!("启动 winget 失败：{e}"))?;
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -227,7 +257,7 @@ pub fn winget_install(id: &str) -> Result<String, String> {
 pub fn run_uninstall(command: &str) -> Result<String, String> {
     let (program, args) = parse_uninstall_command(command)
         .ok_or_else(|| "卸载命令为空或无法解析".to_string())?;
-    let status = Command::new(&program).args(&args).status()
+    let status = quiet_command(&program).args(&args).status()
         .map_err(|e| format!("启动卸载程序失败（{program}）：{e}"))?;
     log_history("原生卸载", &format!("{command} 退出码 {:?}", status.code()));
     if status.success() {
@@ -295,7 +325,25 @@ pub const RUNTIMES: &[RuntimeDef] = &[
 ];
 
 pub fn detect_runtimes() -> Vec<RuntimeInfo> {
-    RUNTIMES.iter().map(|def| {
+    // 7 个运行时并行探测：每个 spawn 子进程查版本，串行会逐个等待
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = RUNTIMES.iter()
+            .map(|def| scope.spawn(move || detect_one_runtime(def)))
+            .collect();
+        handles.into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| RuntimeInfo {
+                key: String::new(), label: String::new(), installed: false,
+                version: String::new(), path: String::new(), env_hint: String::new(),
+                extra_versions: Vec::new(), winget_id: String::new(), latest: String::new(),
+                latest_source: String::new(), latest_error: "探测线程异常".into(),
+                status: "unknown".into(),
+            }))
+            .collect()
+    })
+}
+
+fn detect_one_runtime(def: &RuntimeDef) -> RuntimeInfo {
+    {
         let output = run_capture(def.cmd, def.args).unwrap_or_default();
         let version = parse_runtime_version(def.key, &output);
         let mut extra = Vec::new();
@@ -335,20 +383,36 @@ pub fn detect_runtimes() -> Vec<RuntimeInfo> {
             latest: String::new(), latest_source: def.latest_source.into(),
             latest_error: String::new(), status: "unknown".into(),
         }
-    }).collect()
+    }
 }
 
+/// 官方源单请求超时：慢源 8 秒内必须返回，失败诚实报错，不拖死整批检测。
+pub const LATEST_TIMEOUT_SECS: u64 = 8;
+
 fn http_get(url: &str) -> Result<String, String> {
-    let mut resp = ureq::get(url)
-        .header("User-Agent", "PilotDock/0.1.0")
-        .call().map_err(|e| format!("请求官方源失败：{e}"))?;
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(LATEST_TIMEOUT_SECS)))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut resp = agent.get(url)
+        .header("User-Agent", "PilotDock/0.1.1")
+        .call().map_err(|e| format!("请求官方源失败（{LATEST_TIMEOUT_SECS}s 超时上限）：{e}"))?;
     resp.body_mut().read_to_string().map_err(|e| format!("读取官方源响应失败：{e}"))
 }
 
 pub fn check_runtime_latest() -> Vec<RuntimeInfo> {
     let mut infos = detect_runtimes();
-    for (info, def) in infos.iter_mut().zip(RUNTIMES.iter()) {
-        match http_get(def.latest_url) {
+    // 7 个官方源并行请求：总耗时 ≈ 最慢一个（≤8s），而非逐个串行累加
+    let bodies: Vec<Result<String, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = RUNTIMES.iter()
+            .map(|def| scope.spawn(move || http_get(def.latest_url)))
+            .collect();
+        handles.into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("官方源请求线程异常".to_string())))
+            .collect()
+    });
+    for ((info, def), body) in infos.iter_mut().zip(RUNTIMES.iter()).zip(bodies) {
+        match body {
             Ok(body) => {
                 let latest = match def.key {
                     "java" => parse_adoptium_lts(&body),
@@ -549,4 +613,33 @@ pub fn path_analysis(scope: &str) -> Result<Vec<PathEntry>, String> {
         .find(|v| v.scope == scope && v.name.eq_ignore_ascii_case("Path"))
         .ok_or_else(|| format!("{scope} 范围没有 Path 变量"))?;
     Ok(analyze_path(&path_var.value, &map, &|p| Path::new(p).exists()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subprocess_flags_hide_console_on_windows() {
+        // CREATE_NO_WINDOW 的 Win32 值必须精确，否则闪框问题复发
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        if cfg!(windows) {
+            assert_eq!(subprocess_creation_flags(), CREATE_NO_WINDOW);
+        } else {
+            assert_eq!(subprocess_creation_flags(), 0);
+        }
+    }
+
+    #[test]
+    fn quiet_command_builds_without_spawning() {
+        // helper 构造的 Command 程序名正确（不实际 spawn，避免测试副作用）
+        let cmd = quiet_command("winget");
+        assert_eq!(cmd.get_program(), "winget");
+    }
+
+    #[test]
+    fn latest_timeout_is_bounded() {
+        // 官方源超时必须有限且不太长：一个慢源不能拖死整批检测
+        assert!(LATEST_TIMEOUT_SECS >= 3 && LATEST_TIMEOUT_SECS <= 10);
+    }
 }
