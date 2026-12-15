@@ -1,16 +1,37 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
-  CATEGORIES, confidenceLabel, filterApps, formatBytes, formatKb, matchUpgrade,
+  CATEGORIES, analyzePathEntries, confidenceLabel, filterApps, formatBytes, formatKb, matchUpgrade,
   runtimeStatusLabel, sortApps,
   type AssocPath, type EnvVar, type InstalledApp, type PathEntry, type RuntimeInfo,
   type SortKey, type WingetUpgrade,
 } from "./lib";
-import { DEMO_APPS, DEMO_ENV, DEMO_HISTORY, DEMO_RUNTIMES, DEMO_UPGRADES, demoAssoc } from "./demo";
+import { DEMO_APPS } from "./demo";
+import { busy, formatScanTime, type CachedSlice } from "./cache";
+import {
+  appsSlice, assocSlice, envVarsSlice, historySlice, invalidateAfterEnvChange,
+  invalidateAfterInstall, invalidateAfterUninstall, invoke, isTauri, latestSlice,
+  runtimesSlice, upgradesSlice,
+} from "./store";
 
-const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const { invoke: inv } = await import("@tauri-apps/api/core");
-  return inv<T>(cmd, args);
+/** 订阅缓存切片：切页回来直接拿到上次数据，不重扫 */
+function useSlice<T>(slice: CachedSlice<T>) {
+  const state = useSyncExternalStore(slice.subscribe, slice.getSnapshot);
+  useEffect(() => { void slice.ensure().catch(() => {}); }, [slice]);
+  return state;
+}
+
+/** 搜索防抖：输入即时响应，过滤计算等 120ms，避免每次按键重算大列表 */
+function useDebounced(value: string, ms = 120): string {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebounced(value), ms);
+    return () => window.clearTimeout(t);
+  }, [value, ms]);
+  return debounced;
+}
+
+function Spinner() {
+  return <span className="spinner" aria-hidden="true" />;
 }
 
 type Page = "apps" | "envs" | "vars" | "settings";
@@ -44,6 +65,9 @@ export default function App() {
   const [toast, setToast] = useState("");
   const [settings, setSettings] = useState<Settings>({ use_trash: true, confirm_uninstall: true, show_system: false });
   const [maximized, setMaximized] = useState(false);
+  const busyState = useSyncExternalStore(busy.subscribe, busy.getSnapshot);
+  // 截图演示：#apps&busy=1 静态展示扫描进度条
+  const demoBusy = !isTauri && location.hash.includes("busy=1");
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -101,6 +125,18 @@ export default function App() {
         </div>
       </header>
 
+      {/* 非阻塞进度指示：扫描/检测进行中显示不定进度条 + 阶段文案，菜单始终可点 */}
+      {(busyState.busy || demoBusy) && (
+        <div className="relative h-[26px] shrink-0 border-b border-[#C3C6D7]/60 bg-[#EFF4FF]" role="status" aria-live="polite">
+          <div className="progress-track"><div className="progress-bar" /></div>
+          <div className="flex h-full items-center gap-2 px-4 text-[12px] font-medium text-[#0045B9]">
+            <Spinner />
+            <span>{demoBusy ? "正在通过 winget 检测全部官方版本…（演示）" : busyState.stage}</span>
+            <span className="font-normal text-[#434655]">后台进行中，可切换页面，不影响操作</span>
+          </div>
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1">
         {/* 220px 左栏 */}
         <aside className="flex w-[220px] shrink-0 flex-col border-r border-[#C3C6D7]/60 bg-[#EFF4FF] px-3 py-4">
@@ -108,7 +144,7 @@ export default function App() {
             <img src="/logo.png" alt="PilotDock" className="h-10 w-10 rounded-[10px]" />
             <div>
               <div className="text-[15px] font-bold leading-tight">PilotDock</div>
-              <div className="text-[12px] text-[#434655]">领航台 · v0.1.0</div>
+              <div className="text-[12px] text-[#434655]">领航台 · v0.1.1</div>
             </div>
           </div>
           <nav className="mt-6 flex flex-col gap-1">
@@ -146,29 +182,29 @@ const inputCls = "rounded-lg border border-[#C3C6D7] bg-white px-3 py-2 text-[13
 
 // ---------------- 已安装程序 ----------------
 function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) => void }) {
-  const [apps, setApps] = useState<InstalledApp[]>(isTauri ? [] : DEMO_APPS);
-  const [loading, setLoading] = useState(isTauri);
-  const [error, setError] = useState("");
+  // 缓存切片：切页/重启直接显示上次扫描，手动重新扫描才全量刷新
+  const appsState = useSlice(appsSlice);
+  const upgradesState = useSlice(upgradesSlice);
+  const apps = appsState.data ?? [];
+  const upgrades = upgradesState.data?.upgrades ?? null;
+  const checkedAt = upgradesState.data?.checked_at ?? "";
   const [query, setQuery] = useState("");
+  const debouncedQuery = useDebounced(query);
   const [category, setCategory] = useState("全部");
   const [sort, setSort] = useState<SortKey>("name");
   const [onlyUpdates, setOnlyUpdates] = useState(false);
-  const [upgrades, setUpgrades] = useState<WingetUpgrade[] | null>(isTauri ? null : DEMO_UPGRADES);
-  const [checkedAt, setCheckedAt] = useState(isTauri ? "" : "演示检测");
-  const [checking, setChecking] = useState(false);
   const [selected, setSelected] = useState<InstalledApp | null>(null);
-  const [assoc, setAssoc] = useState<AssocPath[]>([]);
-  const [assocLoading, setAssocLoading] = useState(false);
   const [uninstallOpen, setUninstallOpen] = useState(false);
+  const assocState = useSyncExternalStore(
+    selected ? assocSlice(selected).subscribe : () => () => {},
+    selected ? assocSlice(selected).getSnapshot : () => null,
+  );
+  const assoc = assocState?.data ?? [];
 
-  const load = useCallback(async () => {
-    if (!isTauri) { setApps(DEMO_APPS); return; }
-    setLoading(true); setError("");
-    try { setApps(await invoke<InstalledApp[]>("list_apps")); }
-    catch (e) { setError(String(e)); }
-    finally { setLoading(false); }
-  }, []);
-  useEffect(() => { void load(); }, [load]);
+  const rescan = async () => {
+    try { await appsSlice.refresh(); toast("已重新扫描已安装程序"); }
+    catch (e) { toast(String(e)); }
+  };
 
   // 截图/预览：#apps&open=Docker 自动打开抽屉；&uninstall=1 打开卸载确认
   useEffect(() => {
@@ -183,29 +219,25 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
   }, []);
 
   const openApp = async (app: InstalledApp) => {
-    setSelected(app); setAssoc([]); setAssocLoading(true);
-    try {
-      setAssoc(isTauri ? await invoke<AssocPath[]>("app_assoc", { app }) : demoAssoc(app));
-    } catch (e) { toast(`扫描关联文件夹失败：${String(e)}`); }
-    finally { setAssocLoading(false); }
+    setSelected(app);
+    // 关联文件夹按应用缓存：重复打开不重扫
+    try { await assocSlice(app).ensure(); }
+    catch (e) { toast(`扫描关联文件夹失败：${String(e)}`); }
   };
 
   const checkUpdates = async () => {
-    if (!isTauri) { setUpgrades(DEMO_UPGRADES); setCheckedAt("演示检测"); toast("演示模式：已显示示例检测结果"); return; }
-    setChecking(true);
     try {
-      const r = await invoke<{ checked_at: string; upgrades: WingetUpgrade[] }>("check_app_updates");
-      setUpgrades(r.upgrades); setCheckedAt(r.checked_at);
-      toast(`官方版本检测完成：winget 报告 ${r.upgrades.length} 项可升级`);
+      await upgradesSlice.refresh();
+      const n = upgradesSlice.getSnapshot().data?.upgrades.length ?? 0;
+      toast(isTauri ? `官方版本检测完成：winget 报告 ${n} 项可升级` : "演示模式：已显示示例检测结果");
     } catch (e) { toast(String(e)); }
-    finally { setChecking(false); }
   };
 
   const visible = useMemo(() => {
-    let list = sortApps(filterApps(apps, query, category, settings.show_system), sort);
+    let list = sortApps(filterApps(apps, debouncedQuery, category, settings.show_system), sort);
     if (onlyUpdates && upgrades) list = list.filter((a) => matchUpgrade(a, upgrades));
     return list;
-  }, [apps, query, category, settings.show_system, sort, onlyUpdates, upgrades]);
+  }, [apps, debouncedQuery, category, settings.show_system, sort, onlyUpdates, upgrades]);
 
   const counts = useMemo(() => {
     const m = new Map<string, number>();
@@ -221,12 +253,15 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
         <div>
           <h1 className="text-[22px] font-bold">已安装程序</h1>
           <p className="text-[12px] text-[#434655]">注册表枚举 · 共 {visible.length} 个 · 预估总占用 <span className="mono">{formatKb(totalKb)}</span>
+            {" · "}{formatScanTime(appsState.savedAt)}{appsState.loading && appsState.data ? "（后台刷新中…）" : ""}
             {checkedAt && <> · 版本检测来源 winget（{checkedAt}）</>}</p>
         </div>
         <div className="ml-auto flex gap-2">
-          <button className={btnGhost} onClick={() => void load()}>重新扫描</button>
-          <button className={btnPrimary} disabled={checking} onClick={() => void checkUpdates()}>
-            {checking ? "正在检测官方版本…" : "检测全部官方版本"}
+          <button className={btnGhost} disabled={appsState.loading} onClick={() => void rescan()}>
+            {appsState.loading ? <><Spinner /> 正在扫描…</> : "重新扫描"}
+          </button>
+          <button className={btnPrimary} disabled={upgradesState.loading} onClick={() => void checkUpdates()}>
+            {upgradesState.loading ? <><Spinner /> 正在检测官方版本…</> : "检测全部官方版本"}
           </button>
         </div>
       </div>
@@ -250,10 +285,22 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
         </select>
       </div>
 
-      {error && <div className="mt-4 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">{error}</div>}
-      {loading && <div className="mt-10 text-center text-[#434655]">正在枚举已安装程序…</div>}
+      {appsState.error && <div className="mt-4 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">{appsState.error}</div>}
+      {upgradesState.error && <div className="mt-4 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">官方版本检测失败：{upgradesState.error}</div>}
+      {/* 首次扫描（无缓存）：阶段文案 + 骨架屏，菜单可点、界面不锁死 */}
+      {appsState.data === null && (
+        <div className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70" role="status">
+          <div className="flex items-center gap-2 text-[13px] font-medium text-[#0045B9]">
+            <Spinner /> {appsState.stage || "正在枚举注册表中的已安装程序…"}
+          </div>
+          <p className="mt-1 text-[12px] text-[#434655]">首次扫描需要枚举注册表，之后切页与重启都会直接显示缓存。扫描在后台进行，可先切换到其他页面。</p>
+          <div className="mt-4 flex flex-col gap-2">
+            {[0, 1, 2, 3, 4].map((i) => <div key={i} className="skeleton h-11" />)}
+          </div>
+        </div>
+      )}
 
-      {!loading && (
+      {appsState.data !== null && (
         <div className="mt-4 overflow-hidden rounded-xl bg-white ring-1 ring-[#C3C6D7]/70">
           <table className="w-full text-left text-[13px]">
             <thead>
@@ -306,7 +353,10 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
       <p className="mt-3 text-[12px] text-[#434655]">版本检测经 winget 官方源比对；不在 winget 源中的应用显示「无更新记录」，不代表厂商官网没有新版。</p>
 
       {selected && (
-        <AppDrawer app={selected} assoc={assoc} loading={assocLoading}
+        <AppDrawer app={selected} assoc={assoc}
+          loading={assocState?.loading ?? false}
+          savedAt={assocState?.savedAt ?? null}
+          onRescan={() => void assocSlice(selected).refresh().catch((e) => toast(String(e)))}
           upgrade={upgrades ? matchUpgrade(selected, upgrades) : undefined}
           onClose={() => setSelected(null)}
           onUninstall={() => setUninstallOpen(true)} />
@@ -314,14 +364,22 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
       {selected && uninstallOpen && (
         <UninstallDialog app={selected} assoc={assoc} settings={settings} toast={toast}
           onClose={() => setUninstallOpen(false)}
-          onDone={() => { setUninstallOpen(false); setSelected(null); void load(); }} />
+          onDone={() => {
+            setUninstallOpen(false);
+            const id = selected.id;
+            setSelected(null);
+            // 只失效相关缓存并局部刷新程序列表，其余页面缓存不动
+            invalidateAfterUninstall(id);
+            void appsSlice.refresh().catch(() => {});
+          }} />
       )}
     </div>
   );
 }
 
-function AppDrawer({ app, assoc, loading, upgrade, onClose, onUninstall }: {
-  app: InstalledApp; assoc: AssocPath[]; loading: boolean; upgrade?: WingetUpgrade;
+function AppDrawer({ app, assoc, loading, savedAt, onRescan, upgrade, onClose, onUninstall }: {
+  app: InstalledApp; assoc: AssocPath[]; loading: boolean; savedAt: number | null;
+  onRescan: () => void; upgrade?: WingetUpgrade;
   onClose: () => void; onUninstall: () => void;
 }) {
   const total = assoc.reduce((s, a) => s + a.size_bytes, 0);
@@ -347,9 +405,16 @@ function AppDrawer({ app, assoc, loading, upgrade, onClose, onUninstall }: {
             {app.url && (<><dt className="text-[#434655]">官网</dt><dd className="mono break-all text-[#185CE5]">{app.url}</dd></>)}
           </dl>
 
-          <h3 className="mt-6 text-[14px] font-bold">关联文件夹图谱</h3>
+          <div className="mt-6 flex items-center gap-2">
+            <h3 className="text-[14px] font-bold">关联文件夹图谱</h3>
+            <span className="text-[12px] text-[#434655]">{formatScanTime(savedAt)}</span>
+            <button className="ml-auto rounded-lg border border-[#C3C6D7] bg-white px-2.5 py-1 text-[12px] font-medium hover:bg-[#EFF4FF] disabled:opacity-50"
+              disabled={loading} onClick={onRescan}>
+              {loading ? <><Spinner /> 扫描中…</> : "重新扫描关联"}
+            </button>
+          </div>
           <p className="mt-1 text-[12px] text-[#434655]">启发式匹配 AppData / ProgramData / 用户目录，共 {assoc.length} 个 · 合计 <span className="mono">{formatBytes(total)}</span>。共享发布者目录已降置信并默认不勾选。</p>
-          {loading && <p className="mt-4 text-[13px] text-[#434655]">正在扫描关联文件夹并计算大小…</p>}
+          {loading && assoc.length === 0 && <p className="mt-4 flex items-center gap-2 text-[13px] text-[#434655]"><Spinner /> 正在扫描关联文件夹并计算大小…</p>}
           <div className="mt-3 flex flex-col gap-2">
             {assoc.map((a) => (
               <div key={a.path} className={`rounded-xl border p-3 ${a.shared ? "border-[#FEF3C7] bg-[#FFFBEB]" : "border-[#C3C6D7]/60 bg-[#F8F9FF]"}`}>
@@ -401,21 +466,25 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone }: {
   const doUninstall = async () => {
     if (!isTauri) { setStage("residual"); setMessage("演示模式：未真正执行卸载。真实模式将先运行原生卸载命令，再重扫残留。"); return; }
     setStage("running");
+    busy.begin("uninstall", `正在运行 ${app.name} 的原生卸载程序…`);
     try {
       const msg = await invoke<string>("run_uninstall", { command: app.uninstall_command });
       setMessage(msg); setStage("residual");
     } catch (e) { setMessage(String(e)); setStage("residual"); }
+    finally { busy.end("uninstall"); }
   };
 
   const doDelete = async () => {
     const paths = chosen.map((a) => a.path);
     if (!isTauri) { toast(`演示模式：将 ${paths.length} 个文件夹移入回收站（未真正删除）`); onDone(); return; }
     setStage("running");
+    busy.begin("delete-paths", settings.use_trash ? "正在将残留文件夹移入回收站…" : "正在删除残留文件夹…");
     try {
       const done = await invoke<string[]>("delete_paths", { paths, useTrash: settings.use_trash });
       toast(settings.use_trash ? `已将 ${done.length} 个残留文件夹移入回收站` : `已删除 ${done.length} 个残留文件夹`);
       onDone();
     } catch (e) { toast(String(e)); setStage("residual"); }
+    finally { busy.end("delete-paths"); }
   };
 
   return (
@@ -485,46 +554,40 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone }: {
 
 // ---------------- 开发环境 ----------------
 function EnvsPage({ toast }: { toast: (m: string) => void }) {
-  const [runtimes, setRuntimes] = useState<RuntimeInfo[]>(isTauri ? [] : DEMO_RUNTIMES);
-  const [loading, setLoading] = useState(isTauri);
-  const [checking, setChecking] = useState(false);
-  const [checkedAt, setCheckedAt] = useState(isTauri ? "" : "演示检测");
+  const runtimesState = useSlice(runtimesSlice);
+  const latestState = useSlice(latestSlice);
+  // 官方检测结果（含本机版本）优先展示；没有时展示本机检测缓存
+  const runtimes = latestState.data?.runtimes ?? runtimesState.data?.runtimes ?? [];
+  const wingetOk = runtimesState.data?.wingetOk ?? null;
+  const checkedAt = latestState.data?.checked_at ?? "";
   const [installing, setInstalling] = useState("");
   const [output, setOutput] = useState("");
-  const [wingetOk, setWingetOk] = useState<boolean | null>(isTauri ? null : true);
 
-  const detect = useCallback(async () => {
-    if (!isTauri) { setRuntimes(DEMO_RUNTIMES); return; }
-    setLoading(true);
-    try {
-      setRuntimes(await invoke<RuntimeInfo[]>("detect_runtimes"));
-      setWingetOk(await invoke<boolean>("winget_status"));
-    } catch (e) { toast(String(e)); }
-    finally { setLoading(false); }
-  }, [toast]);
-  useEffect(() => { void detect(); }, [detect]);
+  const detect = async () => {
+    try { await runtimesSlice.refresh(); toast("已重新检测本机运行时"); }
+    catch (e) { toast(String(e)); }
+  };
 
   const checkLatest = async () => {
-    if (!isTauri) { toast("演示模式：已显示示例官方版本"); return; }
-    setChecking(true);
     try {
-      const r = await invoke<{ checked_at: string; runtimes: RuntimeInfo[] }>("check_runtime_latest");
-      setRuntimes(r.runtimes); setCheckedAt(r.checked_at);
-      toast("官方版本检测完成（来源见每张卡片）");
+      await latestSlice.refresh();
+      toast(isTauri ? "官方版本检测完成（来源见每张卡片）" : "演示模式：已显示示例官方版本");
     } catch (e) { toast(String(e)); }
-    finally { setChecking(false); }
   };
 
   const install = async (r: RuntimeInfo) => {
     if (!isTauri) { setOutput(`演示模式：将执行 winget install --id ${r.winget_id} -e（未真正安装）`); return; }
     setInstalling(r.key); setOutput(`正在通过 winget 安装 ${r.label}（${r.winget_id}），可能需要几分钟并弹出 UAC…`);
+    busy.begin("install", `正在通过 winget 安装 ${r.label}…`);
     try {
       const out = await invoke<string>("install_runtime", { wingetId: r.winget_id });
       setOutput(out.trim() || "安装完成，正在复检…");
       toast(`${r.label} 安装完成，正在自动复检`);
-      await checkLatest();
+      invalidateAfterInstall();
+      await latestSlice.refresh().catch(() => {});
+      void runtimesSlice.refresh().catch(() => {});
     } catch (e) { setOutput(String(e)); }
-    finally { setInstalling(""); }
+    finally { setInstalling(""); busy.end("install"); }
   };
 
   const installedCount = runtimes.filter((r) => r.installed).length;
@@ -535,12 +598,15 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
       <div className="flex flex-wrap items-center gap-3">
         <div>
           <h1 className="text-[22px] font-bold">开发环境</h1>
-          <p className="text-[12px] text-[#434655]">已安装 {installedCount} / {runtimes.length} · 可升级 {updateCount} 项{checkedAt && ` · 官方检测 ${checkedAt}`}</p>
+          <p className="text-[12px] text-[#434655]">已安装 {installedCount} / {runtimes.length} · 可升级 {updateCount} 项 · {formatScanTime(runtimesState.savedAt)}
+            {checkedAt && ` · 官方检测 ${checkedAt}`}</p>
         </div>
         <div className="ml-auto flex gap-2">
-          <button className={btnGhost} onClick={() => void detect()}>重新检测本机</button>
-          <button className={btnPrimary} disabled={checking} onClick={() => void checkLatest()}>
-            {checking ? "正在检测官方版本…" : "检测全部官方版本"}
+          <button className={btnGhost} disabled={runtimesState.loading} onClick={() => void detect()}>
+            {runtimesState.loading ? <><Spinner /> 正在检测本机…</> : "重新检测本机"}
+          </button>
+          <button className={btnPrimary} disabled={latestState.loading} onClick={() => void checkLatest()}>
+            {latestState.loading ? <><Spinner /> 正在检测官方版本…</> : "检测全部官方版本"}
           </button>
         </div>
       </div>
@@ -549,7 +615,18 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
           未检测到 winget，一键安装不可用。请从 Microsoft Store 安装「应用安装程序」(App Installer) 后重试。
         </div>
       )}
-      {loading && <div className="mt-10 text-center text-[#434655]">正在检测本机运行时…</div>}
+      {runtimesState.error && <div className="mt-4 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">{runtimesState.error}</div>}
+      {runtimesState.data === null && latestState.data === null && (
+        <div className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70" role="status">
+          <div className="flex items-center gap-2 text-[13px] font-medium text-[#0045B9]">
+            <Spinner /> {runtimesState.stage || "正在并行探测本机运行时（无窗口）…"}
+          </div>
+          <p className="mt-1 text-[12px] text-[#434655]">首次检测并行探测 Java/Python/Node/Go/Rust/.NET/Git，不会闪现终端窗口；之后切页与重启直接显示缓存。</p>
+          <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
+            {[0, 1, 2, 3].map((i) => <div key={i} className="skeleton h-36" />)}
+          </div>
+        </div>
+      )}
       <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
         {runtimes.map((r) => (
           <section key={r.key} className="rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
@@ -602,34 +679,27 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
 
 // ---------------- 环境变量 ----------------
 function VarsPage({ toast }: { toast: (m: string) => void }) {
-  const [vars, setVars] = useState<EnvVar[]>(isTauri ? [] : DEMO_ENV);
+  const varsState = useSlice(envVarsSlice);
+  const vars = varsState.data?.vars ?? [];
+  const backups = varsState.data?.backups ?? [];
   const [scope, setScope] = useState<"user" | "system">("user");
   const [query, setQuery] = useState("");
-  const [error, setError] = useState("");
+  const debouncedQuery = useDebounced(query);
   const [editing, setEditing] = useState<EnvVar | null>(null);
   const [creating, setCreating] = useState(false);
   const [pathScope, setPathScope] = useState<"user" | "system" | null>(null);
-  const [backups, setBackups] = useState<{ id: string; path: string }[]>([]);
 
   const load = useCallback(async () => {
-    if (!isTauri) { setVars(DEMO_ENV); return; }
-    try {
-      setVars(await invoke<EnvVar[]>("get_env_vars"));
-      setBackups(await invoke<{ id: string; path: string }[]>("list_env_backups"));
-      setError("");
-    } catch (e) { setError(String(e)); }
-  }, []);
-  useEffect(() => { void load(); }, [load]);
+    try { await envVarsSlice.refresh(); } catch (e) { toast(String(e)); }
+  }, [toast]);
 
   const scoped = vars.filter((v) => v.scope === scope)
-    .filter((v) => !query || `${v.name} ${v.value}`.toLowerCase().includes(query.toLowerCase()));
+    .filter((v) => !debouncedQuery || `${v.name} ${v.value}`.toLowerCase().includes(debouncedQuery.toLowerCase()));
 
   const saveVar = async (name: string, value: string) => {
     if (!isTauri) {
-      setVars((prev) => {
-        const rest = prev.filter((v) => !(v.scope === scope && v.name.toLowerCase() === name.toLowerCase()));
-        return [...rest, { name, value, scope, expandable: value.includes("%") }];
-      });
+      const rest = vars.filter((v) => !(v.scope === scope && v.name.toLowerCase() === name.toLowerCase()));
+      envVarsSlice.seed({ vars: [...rest, { name, value, scope, expandable: value.includes("%") }], backups });
       toast("演示模式：变量已更新（未写入注册表）");
       setEditing(null); setCreating(false); return;
     }
@@ -637,15 +707,23 @@ function VarsPage({ toast }: { toast: (m: string) => void }) {
       await invoke("set_env_var", { scope, name, value });
       toast(`已保存 ${name}（写入前已自动备份，并已广播 WM_SETTINGCHANGE）`);
       setEditing(null); setCreating(false);
-      await load();
+      invalidateAfterEnvChange();
+      await load(); // 只局部刷新变量列表
     } catch (e) { toast(String(e)); }
   };
 
   const deleteVar = async (v: EnvVar) => {
     if (!window.confirm(`删除${v.scope === "user" ? "用户" : "系统"}变量 ${v.name}？写入前会自动备份，可恢复。`)) return;
-    if (!isTauri) { setVars((p) => p.filter((x) => x !== v)); toast("演示模式：已删除"); return; }
-    try { await invoke("delete_env_var", { scope: v.scope, name: v.name }); toast(`已删除 ${v.name}`); await load(); }
-    catch (e) { toast(String(e)); }
+    if (!isTauri) {
+      envVarsSlice.seed({ vars: vars.filter((x) => x !== v), backups });
+      toast("演示模式：已删除"); return;
+    }
+    try {
+      await invoke("delete_env_var", { scope: v.scope, name: v.name });
+      toast(`已删除 ${v.name}`);
+      invalidateAfterEnvChange();
+      await load();
+    } catch (e) { toast(String(e)); }
   };
 
   return (
@@ -653,9 +731,12 @@ function VarsPage({ toast }: { toast: (m: string) => void }) {
       <div className="flex flex-wrap items-center gap-3">
         <div>
           <h1 className="text-[22px] font-bold">环境变量</h1>
-          <p className="text-[12px] text-[#434655]">用户级 HKCU\Environment · 系统级 Session Manager\Environment · 每次写入前自动备份 JSON 快照</p>
+          <p className="text-[12px] text-[#434655]">用户级 HKCU\Environment · 系统级 Session Manager\Environment · 每次写入前自动备份 JSON 快照 · {formatScanTime(varsState.savedAt)}</p>
         </div>
         <div className="ml-auto flex gap-2">
+          <button className={btnGhost} disabled={varsState.loading} onClick={() => void load()}>
+            {varsState.loading ? <><Spinner /> 正在读取…</> : "重新读取"}
+          </button>
           <button className={btnGhost} onClick={async () => {
             if (!isTauri) { toast("演示模式：快照将保存到应用数据目录 env-backups/"); return; }
             try { toast(`快照已导出：${await invoke<string>("backup_env_now")}`); await load(); }
@@ -665,7 +746,17 @@ function VarsPage({ toast }: { toast: (m: string) => void }) {
         </div>
       </div>
 
-      {error && <div className="mt-4 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">{error}</div>}
+      {varsState.error && <div className="mt-4 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">{varsState.error}</div>}
+      {varsState.data === null && (
+        <div className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70" role="status">
+          <div className="flex items-center gap-2 text-[13px] font-medium text-[#0045B9]">
+            <Spinner /> {varsState.stage || "正在读取环境变量注册表…"}
+          </div>
+          <div className="mt-4 flex flex-col gap-2">
+            {[0, 1, 2, 3].map((i) => <div key={i} className="skeleton h-10" />)}
+          </div>
+        </div>
+      )}
 
       <div className="mt-4 flex flex-wrap items-center gap-2">
         {(["user", "system"] as const).map((s) => (
@@ -722,8 +813,11 @@ function VarsPage({ toast }: { toast: (m: string) => void }) {
               <div key={b.id} className="flex items-center gap-3 rounded-lg bg-[#F8F9FF] px-3 py-2">
                 <span className="mono text-[12px]">{b.id}</span>
                 <button className="ml-auto font-medium text-[#185CE5]" onClick={async () => {
-                  try { toast(await invoke<string>("restore_env_backup", { id: b.id })); await load(); }
-                  catch (e) { toast(String(e)); }
+                  try {
+                    toast(await invoke<string>("restore_env_backup", { id: b.id }));
+                    invalidateAfterEnvChange();
+                    await load();
+                  } catch (e) { toast(String(e)); }
                 }}>一键恢复此备份</button>
               </div>))}</div>}
       </section>
@@ -771,25 +865,25 @@ function PathEditor({ scope, vars, toast, onClose, onSaved }: {
 }) {
   const pathVar = vars.find((v) => v.scope === scope && v.name.toLowerCase() === "path");
   const [entries, setEntries] = useState<string[]>(() => (pathVar?.value || "").split(";").filter((s) => s.trim()));
-  const [analysis, setAnalysis] = useState<PathEntry[]>([]);
   const [newEntry, setNewEntry] = useState("");
-
-  const refreshAnalysis = useCallback(async (list: string[]) => {
-    if (isTauri) {
-      // 用后端对当前已保存值做存在性判定；编辑中的列表先本地标重复
-      try { setAnalysis(await invoke<PathEntry[]>("path_analysis", { scope })); return; } catch { /* fallthrough */ }
-    }
+  // 后端存在性判定只在打开时取一次（旧版每次按键都调后端，是卡顿源之一）；
+  // 编辑期间重复/展开本地即时计算，失效标记沿用打开时的判定结果。
+  const [existsMap, setExistsMap] = useState<Map<string, boolean>>(new Map());
+  useEffect(() => {
+    if (!isTauri) return;
+    invoke<PathEntry[]>("path_analysis", { scope })
+      .then((list) => setExistsMap(new Map(list.map((e) => [e.expanded.replace(/\\+$/, "").toLowerCase(), e.exists]))))
+      .catch(() => {});
+  }, [scope]);
+  const analysis = useMemo<PathEntry[]>(() => {
     const map: Record<string, string> = {};
     for (const v of vars) map[v.name] = v.value;
-    const seen = new Set<string>();
-    setAnalysis(list.map((raw) => {
-      const expanded = raw.replace(/%([^%]+)%/g, (m, k) => map[String(k)] || map[Object.keys(map).find((x) => x.toLowerCase() === String(k).toLowerCase()) || ""] || m);
-      const key = expanded.replace(/\\+$/, "").toLowerCase();
-      const duplicate = seen.has(key); seen.add(key);
-      return { raw, expanded, exists: !expanded.includes("gone"), duplicate };
-    }));
-  }, [scope, vars]);
-  useEffect(() => { void refreshAnalysis(entries); }, [entries, refreshAnalysis]);
+    return analyzePathEntries(entries.join(";"), map, (expanded) => {
+      const known = existsMap.get(expanded.replace(/\\+$/, "").toLowerCase());
+      if (known !== undefined) return known;
+      return isTauri ? true : !expanded.includes("gone"); // 未判定过的新路径不误报失效
+    });
+  }, [entries, vars, existsMap]);
 
   const move = (i: number, dir: number) => setEntries((prev) => {
     const next = [...prev]; const j = i + dir;
@@ -803,7 +897,9 @@ function PathEditor({ scope, vars, toast, onClose, onSaved }: {
     if (!isTauri) { toast("演示模式：PATH 已更新（未写入注册表）"); onSaved(); return; }
     try {
       await invoke("set_env_var", { scope, name: pathVar?.name || "Path", value });
-      toast("PATH 已保存（写入前已自动备份）"); onSaved();
+      toast("PATH 已保存（写入前已自动备份）");
+      invalidateAfterEnvChange();
+      onSaved();
     } catch (e) { toast(String(e)); }
   };
 
@@ -857,10 +953,8 @@ function PathEditor({ scope, vars, toast, onClose, onSaved }: {
 function SettingsPage({ settings, onSave, toast }: {
   settings: Settings; onSave: (s: Settings) => void; toast: (m: string) => void;
 }) {
-  const [history, setHistory] = useState<{ time: string; action: string; detail: string }[]>(isTauri ? [] : DEMO_HISTORY);
-  useEffect(() => {
-    if (isTauri) invoke<typeof history>("get_history").then(setHistory).catch(() => {});
-  }, []);
+  const historyState = useSlice(historySlice);
+  const history = historyState.data ?? [];
   const toggle = (key: keyof Settings) => {
     const next = { ...settings, [key]: !settings[key] };
     onSave(next);
@@ -898,7 +992,15 @@ function SettingsPage({ settings, onSave, toast }: {
       </section>
 
       <section className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
-        <h2 className="text-[15px] font-bold">操作历史日志</h2>
+        <div className="flex items-center gap-2">
+          <h2 className="text-[15px] font-bold">操作历史日志</h2>
+          <span className="text-[12px] text-[#434655]">{formatScanTime(historyState.savedAt)}</span>
+          <button className="ml-auto rounded-lg border border-[#C3C6D7] bg-white px-2.5 py-1 text-[12px] font-medium hover:bg-[#EFF4FF] disabled:opacity-50"
+            disabled={historyState.loading}
+            onClick={() => void historySlice.refresh().catch((e) => toast(String(e)))}>
+            {historyState.loading ? <><Spinner /> 读取中…</> : "刷新日志"}
+          </button>
+        </div>
         {history.length === 0
           ? <p className="mt-3 text-[12px] text-[#434655]">暂无操作记录。卸载、删除残留、安装环境、修改变量都会记录在这里。</p>
           : <div className="mt-3 flex flex-col gap-2">{history.map((h, i) => (
@@ -913,7 +1015,7 @@ function SettingsPage({ settings, onSave, toast }: {
         <img src="/logo.png" alt="PilotDock" className="h-14 w-14 rounded-[14px]" />
         <div>
           <div className="text-[15px] font-bold">PilotDock 领航台</div>
-          <div className="text-[12px] text-[#434655]">版本 v0.1.0 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
+          <div className="text-[12px] text-[#434655]">版本 v0.1.1 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
           <div className="mono mt-1 text-[12px] text-[#434655]">Tauri 2 + React + Rust · Windows 优先</div>
         </div>
       </section>

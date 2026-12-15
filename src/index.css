@@ -11,3 +11,11 @@ button{transition:background-color .1s,color .1s}
 .drawer{animation:slidein .2s cubic-bezier(.2,0,0,1)}
 @keyframes fadein{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .modal{animation:fadein .18s ease-out}
+/* 非阻塞进度：顶部不定进度条 + 按钮 spinner */
+.progress-track{position:absolute;left:0;right:0;top:0;height:3px;overflow:hidden;background:#DCE9FF}
+.progress-bar{height:100%;width:38%;background:linear-gradient(90deg,#185CE5,#2BBBF0);border-radius:2px;animation:progress-slide 1.15s ease-in-out infinite}
+@keyframes progress-slide{0%{transform:translateX(-110%)}55%{transform:translateX(120%)}100%{transform:translateX(280%)}}
+.spinner{display:inline-block;width:13px;height:13px;flex-shrink:0;border-radius:50%;border:2px solid #B4C5FF;border-top-color:#185CE5;animation:spin .7s linear infinite;vertical-align:-2px}
+@keyframes spin{to{transform:rotate(360deg)}}
+.skeleton{border-radius:8px;background:linear-gradient(90deg,#E5EEFF 25%,#F8F9FF 50%,#E5EEFF 75%);background-size:200% 100%;animation:skeleton-pulse 1.4s ease-in-out infinite}
+@keyframes skeleton-pulse{0%{background-position:200% 0}100%{background-position:-200% 0}}
