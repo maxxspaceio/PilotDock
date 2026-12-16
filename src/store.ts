@@ -3,7 +3,7 @@
  * 切页不卸载数据；写操作只失效相关切片。
  */
 import { CachedSlice, type PersistAdapter } from "./cache";
-import type { AssocPath, EnvVar, InstalledApp, RuntimeInfo, WingetUpgrade } from "./lib";
+import type { AppMetaMap, AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeInfo, WingetUpgrade } from "./lib";
 import { DEMO_APPS, DEMO_ENV, DEMO_HISTORY, DEMO_RUNTIMES, DEMO_UPGRADES, demoAssoc } from "./demo";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -31,7 +31,7 @@ export interface UpgradesData { checked_at: string; upgrades: WingetUpgrade[] }
 export interface RuntimesData { runtimes: RuntimeInfo[]; wingetOk: boolean }
 export interface LatestData { checked_at: string; runtimes: RuntimeInfo[] }
 export interface EnvVarsData { vars: EnvVar[]; backups: { id: string; path: string }[] }
-export interface HistoryItem { time: string; action: string; detail: string }
+export interface HistoryItem { time: string; action: string; detail: string; backup?: string }
 
 export const appsSlice = new CachedSlice<InstalledApp[]>({
   key: "apps",
@@ -104,6 +104,40 @@ export const historySlice = new CachedSlice<HistoryItem[]>({
   },
 });
 
+/** 用户自定义标签/分类：落盘持久化，重扫不丢（loader 仅在无缓存时给空表） */
+export const appMetaSlice = new CachedSlice<AppMetaMap>({
+  key: "app-meta",
+  stage: "正在读取自定义标签…",
+  persist,
+  loader: async () => ({}),
+});
+
+/** PATH 健康（失效/重复）：独立缓存切片，总览与变量页共用，不触发全量扫描 */
+export const pathHealthSlice = new CachedSlice<PathEntry[]>({
+  key: "path-health",
+  stage: "正在检查 PATH 健康…",
+  persist,
+  loader: async () => {
+    if (!isTauri) {
+      const { analyzePathEntries } = await import("./lib");
+      const { DEMO_ENV } = await import("./demo");
+      const vars: Record<string, string> = {};
+      for (const v of DEMO_ENV) vars[v.name] = v.value;
+      const user = DEMO_ENV.find((v) => v.scope === "user" && v.name === "Path");
+      const system = DEMO_ENV.find((v) => v.scope === "system" && v.name === "Path");
+      return [
+        ...analyzePathEntries(user?.value || "", vars, (p) => !p.includes("gone")),
+        ...analyzePathEntries(system?.value || "", vars, () => true),
+      ];
+    }
+    const [user, system] = await Promise.all([
+      invoke<PathEntry[]>("path_analysis", { scope: "user" }).catch(() => [] as PathEntry[]),
+      invoke<PathEntry[]>("path_analysis", { scope: "system" }).catch(() => [] as PathEntry[]),
+    ]);
+    return [...user, ...system];
+  },
+});
+
 /** 关联文件夹按应用缓存（内存）：重复打开抽屉不重扫，抽屉内可手动重扫 */
 const assocSlices = new Map<string, CachedSlice<AssocPath[]>>();
 export function assocSlice(app: InstalledApp): CachedSlice<AssocPath[]> {
@@ -141,5 +175,6 @@ export function invalidateAfterInstall() {
 /** 改环境变量后：只失效变量列表与历史 */
 export function invalidateAfterEnvChange() {
   envVarsSlice.invalidate();
+  pathHealthSlice.invalidate();
   historySlice.invalidate();
 }

@@ -125,3 +125,129 @@ export function analyzePathEntries(value: string, vars: Record<string, string>, 
 export function runtimeStatusLabel(status: string): string {
   return { latest: "已是最新", update: "可升级", missing: "未安装", unknown: "未检测" }[status] || status;
 }
+
+
+// ---------- 环境变量导入/导出 ----------
+export interface EnvEntry { name: string; value: string }
+
+/** 解析 .env 文本：KEY=VALUE、export KEY=VALUE、# 注释、引号值；非法行跳过并计数 */
+export function parseEnvText(text: string): { entries: EnvEntry[]; skipped: number } {
+  const entries: EnvEntry[] = [];
+  let skipped = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const body = line.replace(/^export\s+/, "");
+    const eq = body.indexOf("=");
+    if (eq <= 0) { skipped++; continue; }
+    const name = body.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) { skipped++; continue; }
+    let value = body.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"') && value.length >= 2)
+      || (value.startsWith("'") && value.endsWith("'") && value.length >= 2)) {
+      value = value.slice(1, -1);
+    }
+    entries.push({ name, value });
+  }
+  return { entries, skipped };
+}
+
+/** 解析 PilotDock 导出的 JSON（{vars:[...]} 或纯数组），可按 scope 过滤 */
+export function parseEnvJson(text: string, scope?: string): { entries: EnvEntry[]; skipped: number } {
+  try {
+    const v = JSON.parse(text) as { vars?: unknown } | unknown[];
+    const list = Array.isArray(v) ? v : Array.isArray(v.vars) ? v.vars : [];
+    const entries: EnvEntry[] = [];
+    let skipped = 0;
+    for (const item of list) {
+      const o = item as { name?: unknown; value?: unknown; scope?: unknown };
+      if (typeof o.name !== "string" || typeof o.value !== "string") { skipped++; continue; }
+      if (scope && typeof o.scope === "string" && o.scope !== scope) { skipped++; continue; }
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(o.name)) { skipped++; continue; }
+      entries.push({ name: o.name, value: o.value });
+    }
+    return { entries, skipped };
+  } catch {
+    return { entries: [], skipped: 1 };
+  }
+}
+
+export function serializeEnvText(vars: EnvVar[]): string {
+  let text = "# PilotDock 环境变量导出\n";
+  for (const scope of ["user", "system"]) {
+    text += `\n# [${scope}]\n`;
+    for (const v of vars.filter((x) => x.scope === scope)) text += `${v.name}=${v.value}\n`;
+  }
+  return text;
+}
+
+export interface EnvDiffItem extends EnvEntry { kind: "新增" | "修改" | "相同"; oldValue: string }
+/** 导入预览差异：与当前同 scope 变量比对 */
+export function diffEnvImport(entries: EnvEntry[], current: EnvVar[], scope: string): EnvDiffItem[] {
+  const map = new Map(current.filter((v) => v.scope === scope)
+    .map((v) => [v.name.toLowerCase(), v.value]));
+  return entries.map((e) => {
+    const old = map.get(e.name.toLowerCase());
+    if (old === undefined) return { ...e, kind: "新增" as const, oldValue: "" };
+    return { ...e, kind: old === e.value ? "相同" as const : "修改" as const, oldValue: old };
+  });
+}
+
+// ---------- 应用自定义标签/分类 ----------
+export interface AppMeta { category?: string; tags?: string[] }
+export type AppMetaMap = Record<string, AppMeta>;
+
+export function effectiveCategory(app: InstalledApp, meta: AppMetaMap): string {
+  return meta[app.id]?.category || app.category;
+}
+export function withMeta(app: InstalledApp, meta: AppMetaMap): InstalledApp {
+  const m = meta[app.id];
+  if (!m) return app;
+  return { ...app, category: m.category || app.category, tags: m.tags || [] };
+}
+
+// ---------- 总览聚合（全部来自已有缓存，零新增扫描） ----------
+export interface DashboardData {
+  appCount: number;
+  storeCount: number;
+  totalSizeKb: number;
+  updateCount: number | null; // null = 尚未检测
+  categoryCounts: { category: string; count: number; sizeKb: number }[];
+  largest: InstalledApp[];
+  runtimeInstalled: number;
+  runtimeTotal: number;
+  runtimeUpdates: number;
+  runtimeMissing: string[];
+  pathIssues: number | null; // null = 尚未检测
+}
+export function aggregateDashboard(
+  apps: InstalledApp[],
+  upgrades: WingetUpgrade[] | null,
+  runtimes: RuntimeInfo[],
+  pathEntries: PathEntry[] | null,
+  showSystem: boolean,
+): DashboardData {
+  const visible = apps.filter((a) => showSystem || !a.system_component);
+  const index = upgrades ? buildUpgradeIndex(upgrades) : null;
+  const byCat = new Map<string, { category: string; count: number; sizeKb: number }>();
+  for (const a of visible) {
+    const row = byCat.get(a.category) || { category: a.category, count: 0, sizeKb: 0 };
+    row.count++; row.sizeKb += a.estimated_size_kb;
+    byCat.set(a.category, row);
+  }
+  return {
+    appCount: visible.length,
+    storeCount: visible.filter((a) => a.source === "Store").length,
+    totalSizeKb: visible.reduce((s, a) => s + a.estimated_size_kb, 0),
+    updateCount: index ? visible.filter((a) => matchUpgradeIndexed(a, index)).length : null,
+    categoryCounts: [...byCat.values()].sort((a, b) => b.count - a.count),
+    largest: [...visible].sort((a, b) => b.estimated_size_kb - a.estimated_size_kb).slice(0, 5),
+    runtimeInstalled: runtimes.filter((r) => r.installed).length,
+    runtimeTotal: runtimes.length,
+    runtimeUpdates: runtimes.filter((r) => r.status === "update").length,
+    runtimeMissing: runtimes.filter((r) => !r.installed).map((r) => r.label),
+    pathIssues: pathEntries
+      ? pathEntries.filter((e) => !e.exists || e.duplicate).length
+      : null,
+  };
+}

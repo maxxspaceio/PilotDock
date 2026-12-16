@@ -202,4 +202,15 @@ export class CachedSlice<T> {
     this.hydrated = true;
     this.set({ data, savedAt, invalidated: false, error: "" });
   }
+
+  /** 用户编辑类数据（标签/分类）写入并落盘：重启后恢复，重扫不丢。 */
+  update(data: T) {
+    const savedAt = this.now();
+    this.seed(data, savedAt);
+    if (this.opts.persist) {
+      void this.opts.persist
+        .write(this.opts.key, { v: CACHE_VERSION, saved_at: savedAt, data })
+        .catch(() => {});
+    }
+  }
 }

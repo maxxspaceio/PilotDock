@@ -20,6 +20,12 @@ export const DEMO_APPS: InstalledApp[] = [
   mk({ name: "7-Zip 24.09", version: "24.09", publisher: "Igor Pavlov", category: "系统工具", estimated_size_kb: 5800, install_date: "2026-06-19", install_location: "C:\\Program Files\\7-Zip" }),
   mk({ name: "Microsoft Visual C++ 2015-2022 Redistributable (x64)", version: "14.42.34433", publisher: "Microsoft Corporation", category: "运行时", estimated_size_kb: 24000, install_date: "2026-04-01" }),
   mk({ name: "Security Update for Windows (KB5048667)", version: "", publisher: "Microsoft Corporation", category: "系统工具", system_component: true }),
+  mk({ name: "Windows Calculator", version: "11.2405.2.0", publisher: "Microsoft Corporation", category: "系统工具", source: "Store",
+       install_location: "C:\\Program Files\\WindowsApps\\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe",
+       package_full_name: "Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe" }),
+  mk({ name: "Windows Terminal", version: "1.21.3231.0", publisher: "Microsoft Corporation", category: "开发工具", source: "Store",
+       install_location: "C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1.21.3231.0_x64__8wekyb3d8bbwe",
+       package_full_name: "Microsoft.WindowsTerminal_1.21.3231.0_x64__8wekyb3d8bbwe" }),
 ];
 
 export const DEMO_UPGRADES: WingetUpgrade[] = [
@@ -28,6 +34,10 @@ export const DEMO_UPGRADES: WingetUpgrade[] = [
 ];
 
 export function demoAssoc(app: InstalledApp): AssocPath[] {
+  if (app.source === "Store") return [
+    { path: app.install_location, kind: "安装目录", confidence: 0.98, reason: "Get-AppxPackage 记录的 InstallLocation", size_bytes: 48_000_000, shared: false, deletable: false, default_checked: false },
+    { path: `C:\\Users\\Maxx\\AppData\\Local\\Packages\\${(app.package_full_name || "").split("_")[0]}_8wekyb3d8bbwe`, kind: "数据", confidence: 0.95, reason: "Store 应用数据目录（包族名）", size_bytes: 6_000_000, shared: false, deletable: true, default_checked: true },
+  ];
   if (app.name === "Docker Desktop") return [
     { path: "C:\\Program Files\\Docker\\Docker", kind: "安装目录", confidence: 0.98, reason: "注册表 InstallLocation 记录的安装位置", size_bytes: 4_200_000_000, shared: false, deletable: true, default_checked: true },
     { path: "C:\\Users\\Maxx\\AppData\\Roaming\\Docker", kind: "配置", confidence: 0.92, reason: "目录名与应用名关键词「Docker」一致", size_bytes: 86_000_000, shared: false, deletable: true, default_checked: true },
@@ -66,5 +76,5 @@ export const DEMO_ENV: EnvVar[] = [
 
 export const DEMO_HISTORY = [
   { time: "2026-12-14 21:03:11", action: "残留移入回收站", detail: "C:\\Users\\Maxx\\AppData\\Roaming\\OldApp" },
-  { time: "2026-12-14 20:41:52", action: "修改环境变量", detail: "user JAVA_HOME=C:\\Program Files\\Eclipse Adoptium\\jdk-21" },
+  { time: "2026-12-14 20:41:52", action: "修改环境变量", detail: "user JAVA_HOME=C:\\Program Files\\Eclipse Adoptium\\jdk-21", backup: "env-20261214-204152.json" },
 ];

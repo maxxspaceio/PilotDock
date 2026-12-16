@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { analyzePathEntries, confidenceLabel, filterApps, formatBytes, matchUpgrade, sortApps, type InstalledApp } from "./lib";
+import {
+  aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel, diffEnvImport,
+  effectiveCategory, filterApps, formatBytes, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
+  parseEnvText, serializeEnvText, sortApps, withMeta, type EnvVar, type InstalledApp,
+} from "./lib";
 
 const app = (name: string, category: string, kb: number, date = "", sys = false): InstalledApp => ({
   id: name, name, version: "1.0", publisher: "Pub", install_date: date,
@@ -52,5 +56,95 @@ describe("PATH analysis", () => {
     expect(entries[0].expanded).toBe("C:\\jdk21\\bin");
     expect(entries[2].duplicate).toBe(true);
     expect(entries[3].exists).toBe(false);
+  });
+});
+
+
+describe("upgrade index 与旧线性匹配语义一致", () => {
+  const ups = [
+    { name: "Docker Desktop", id: "Docker.DockerDesktop", current: "4.34.2", available: "4.36.0", source: "winget" },
+    { name: "Git", id: "Git.Git", current: "2.47.0", available: "2.47.1", source: "winget" },
+    { name: "Visual Studio Code", id: "Microsoft.VisualStudioCode", current: "1.95", available: "1.96", source: "winget" },
+  ];
+  it("精确与前缀命中一致", () => {
+    const idx = buildUpgradeIndex(ups);
+    for (const name of ["Docker Desktop", "Git", "Visual Studio Code (User)", "Other App"]) {
+      expect(matchUpgradeIndexed(app(name, "其他", 1), idx)?.id)
+        .toBe(matchUpgrade(app(name, "其他", 1), ups)?.id);
+    }
+  });
+});
+
+describe("环境变量导入/导出", () => {
+  it("解析 .env：注释/export/引号/非法行", () => {
+    const { entries, skipped } = parseEnvText(
+      "# comment\nJAVA_HOME=C:\\jdk21\nexport MAVEN_HOME=\"D:\\maven\"\nBAD LINE\n1BAD=x\nEMPTY=\n");
+    expect(entries).toEqual([
+      { name: "JAVA_HOME", value: "C:\\jdk21" },
+      { name: "MAVEN_HOME", value: "D:\\maven" },
+      { name: "EMPTY", value: "" },
+    ]);
+    expect(skipped).toBe(2);
+  });
+  it("JSON 往返 + scope 过滤", () => {
+    const vars: EnvVar[] = [
+      { name: "JAVA_HOME", value: "C:\\jdk21", scope: "user", expandable: false },
+      { name: "Path", value: "C:\\Windows", scope: "system", expandable: true },
+    ];
+    const text = serializeEnvText(vars);
+    expect(parseEnvText(text).entries).toHaveLength(2);
+    const json = JSON.stringify({ vars });
+    expect(parseEnvJson(json, "user").entries).toEqual([{ name: "JAVA_HOME", value: "C:\\jdk21" }]);
+    expect(parseEnvJson("not json").entries).toEqual([]);
+  });
+  it("差异预览：新增/修改/相同", () => {
+    const current: EnvVar[] = [
+      { name: "JAVA_HOME", value: "C:\\jdk17", scope: "user", expandable: false },
+      { name: "SAME", value: "x", scope: "user", expandable: false },
+    ];
+    const diff = diffEnvImport(
+      [{ name: "JAVA_HOME", value: "C:\\jdk21" }, { name: "NEW_VAR", value: "y" }, { name: "SAME", value: "x" }],
+      current, "user");
+    expect(diff.map((d) => d.kind)).toEqual(["修改", "新增", "相同"]);
+    expect(diff[0].oldValue).toBe("C:\\jdk17");
+  });
+});
+
+describe("自定义标签/分类", () => {
+  it("生效分类与标签合并，重扫后按 id 恢复", () => {
+    const a = app("Docker Desktop", "开发工具", 100);
+    const meta = { [a.id]: { category: "系统工具", tags: ["常用"] } };
+    expect(effectiveCategory(a, meta)).toBe("系统工具");
+    expect(withMeta(a, meta).tags).toEqual(["常用"]);
+    expect(withMeta(a, {}).category).toBe("开发工具");
+    // 搜索含标签
+    expect(filterApps([withMeta(a, meta)], "常用", "全部", false)).toHaveLength(1);
+    expect(filterApps([withMeta(a, meta)], "", "系统工具", false)).toHaveLength(1);
+  });
+});
+
+describe("总览聚合", () => {
+  it("计数/占用/更新/环境/PATH 问题", () => {
+    const apps = [
+      { ...app("Docker Desktop", "开发工具", 1000), source: "HKLM" },
+      { ...app("Windows Calculator", "系统工具", 0), source: "Store" },
+      app("KB Update", "系统工具", 10, "", true),
+    ];
+    const ups = [{ name: "Docker Desktop", id: "Docker.DockerDesktop", current: "1", available: "2", source: "winget" }];
+    const runtimes = [
+      { key: "java", label: "Java", installed: true, version: "17", path: "", env_hint: "", extra_versions: [], winget_id: "", latest: "21 LTS", latest_source: "", latest_error: "", status: "update" },
+      { key: "go", label: "Go", installed: false, version: "", path: "", env_hint: "", extra_versions: [], winget_id: "", latest: "", latest_source: "", latest_error: "", status: "missing" },
+    ];
+    const path = analyzePathEntries("C:\\Windows;C:\\windows\\;D:\\gone", {}, (p) => !p.includes("gone"));
+    const d = aggregateDashboard(apps, ups, runtimes, path, false);
+    expect(d.appCount).toBe(2);
+    expect(d.storeCount).toBe(1);
+    expect(d.updateCount).toBe(1);
+    expect(d.runtimeInstalled).toBe(1);
+    expect(d.runtimeUpdates).toBe(1);
+    expect(d.runtimeMissing).toEqual(["Go"]);
+    expect(d.pathIssues).toBe(2);
+    expect(d.largest[0].name).toBe("Docker Desktop");
+    expect(aggregateDashboard(apps, null, [], null, false).updateCount).toBeNull();
   });
 });

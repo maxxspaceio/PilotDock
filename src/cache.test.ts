@@ -169,3 +169,21 @@ describe("写操作失效范围", () => {
     expect(envLoader).toHaveBeenCalledTimes(1);
   });
 });
+
+
+describe("update 落盘（标签/分类持久化）", () => {
+  it("写入后重启（新建 slice）可恢复", async () => {
+    const persist = fakePersist();
+    const slice = new CachedSlice<Record<string, { tags: string[] }>>({
+      key: "app-meta", stage: "s", persist, loader: async () => ({}),
+    });
+    await slice.ensure();
+    slice.update({ "HKLM:Docker": { tags: ["常用"] } });
+    await tick();
+    const restarted = new CachedSlice<Record<string, { tags: string[] }>>({
+      key: "app-meta", stage: "s", persist, loader: async () => ({}),
+    });
+    await restarted.ensure();
+    expect(restarted.getSnapshot().data).toEqual({ "HKLM:Docker": { tags: ["常用"] } });
+  });
+});
