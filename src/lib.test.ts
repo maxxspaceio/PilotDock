@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel, diffEnvImport,
-  effectiveCategory, filterApps, formatBytes, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
+  aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel, dedupeEnvEntries, diffEnvImport,
+  effectiveCategory, filterApps, formatBytes, isValidEnvName, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
   parseEnvText, pickBestRuntimeDir, serializeEnvText, sortApps, withMeta, type EnvVar, type InstalledApp,
 } from "./lib";
 
@@ -158,5 +158,33 @@ describe("pickBestRuntimeDir", () => {
       "C:\\Program Files\\Eclipse Adoptium\\jdk-21.0.5",
     ])).toContain("jdk-21");
     expect(pickBestRuntimeDir([])).toBe("");
+  });
+});
+
+describe("第二轮审计回归", () => {
+  it("搜索覆盖分类/来源/安装路径，不只名称发布者", () => {
+    const a = { ...app("Foo", "开发工具", 10), install_location: "D:\\Tools\\Foo" };
+    expect(filterApps([a], "开发工具", "全部", false)).toHaveLength(1);
+    expect(filterApps([a], "hklm", "全部", false)).toHaveLength(1);
+    expect(filterApps([a], "d:\\tools", "全部", false)).toHaveLength(1);
+    expect(filterApps([a], "不存在", "全部", false)).toHaveLength(0);
+  });
+  it("环境变量名合法性", () => {
+    expect(isValidEnvName("JAVA_HOME")).toBe(true);
+    expect(isValidEnvName("_PRIVATE1")).toBe(true);
+    expect(isValidEnvName("1BAD")).toBe(false);
+    expect(isValidEnvName("HAS SPACE")).toBe(false);
+    expect(isValidEnvName("A=B")).toBe(false);
+    expect(isValidEnvName("")).toBe(false);
+  });
+  it("导入同名去重后者覆盖（大小写不敏感）", () => {
+    expect(dedupeEnvEntries([
+      { name: "JAVA_HOME", value: "C:\\jdk17" },
+      { name: "MAVEN_HOME", value: "D:\\maven" },
+      { name: "java_home", value: "C:\\jdk21" },
+    ])).toEqual([
+      { name: "java_home", value: "C:\\jdk21" },
+      { name: "MAVEN_HOME", value: "D:\\maven" },
+    ]);
   });
 });

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   CATEGORIES, aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel,
-  diffEnvImport, effectiveCategory, filterApps, formatBytes, formatKb, matchUpgrade,
+  dedupeEnvEntries, diffEnvImport, effectiveCategory, filterApps, formatBytes, formatKb, isValidEnvName, matchUpgrade,
   matchUpgradeIndexed, parseEnvJson, parseEnvText, pickBestRuntimeDir, runtimeStatusLabel, sortApps, withMeta,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
   type PathEntry, type RuntimeInfo, type SortKey, type WingetUpgrade,
@@ -31,14 +31,31 @@ function useDebounced(value: string, ms = 120): string {
   return debounced;
 }
 
-/** Esc 关闭最上层浮层（抽屉/对话框各自注册，后打开的后注册先触发由浏览器事件顺序保证近似） */
+/**
+ * Esc 只关闭最上层浮层：全局栈，后打开的在栈顶。
+ * 旧实现每个浮层各注册监听，抽屉上开卸载对话框时按 Esc 会两个一起关。
+ */
+const escapeStack: (() => void)[] = [];
 function useEscape(onClose: () => void, enabled = true) {
+  const ref = useRef(onClose);
+  ref.current = onClose;
   useEffect(() => {
     if (!enabled) return;
-    const handler = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const entry = () => ref.current();
+    escapeStack.push(entry);
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && escapeStack[escapeStack.length - 1] === entry) {
+        e.preventDefault();
+        entry();
+      }
+    };
     window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose, enabled]);
+    return () => {
+      window.removeEventListener("keydown", handler);
+      const i = escapeStack.indexOf(entry);
+      if (i >= 0) escapeStack.splice(i, 1);
+    };
+  }, [enabled]);
 }
 
 /** Ctrl+K 聚焦搜索框 */
@@ -97,14 +114,17 @@ function ConfirmDialog({ title, body, confirmLabel, danger, busy: busyFlag, onCa
 }) {
   useEscape(onCancel, !busyFlag);
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/35 p-4">
-      <div className="modal w-[480px] max-w-full rounded-2xl bg-white p-5 shadow-2xl" role="alertdialog" aria-label={title}>
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/35 p-4"
+      onClick={() => { if (!busyFlag) onCancel(); }}>
+      <div className="modal w-[480px] max-w-full rounded-2xl bg-white p-5 shadow-2xl" role="alertdialog" aria-label={title}
+        onClick={(e) => e.stopPropagation()}>
         <h2 className="text-[16px] font-bold">{title}</h2>
         <div className="mt-2 text-[13px] leading-relaxed text-[#434655]">{body}</div>
         <div className="mt-5 flex gap-2">
-          <button className={btnGhost} onClick={onCancel} disabled={busyFlag}>取消</button>
+          {/* 危险操作默认聚焦「取消」，防回车误触删除/回滚 */}
+          <button autoFocus={danger} className={btnGhost} onClick={onCancel} disabled={busyFlag}>取消</button>
           <div className="flex-1" />
-          <button autoFocus disabled={busyFlag} onClick={onConfirm}
+          <button autoFocus={!danger} disabled={busyFlag} onClick={onConfirm}
             className={danger
               ? "rounded-lg bg-[#BA1A1A] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#93000A] disabled:opacity-50"
               : btnPrimary}>
@@ -152,13 +172,17 @@ export default function App() {
   const [toast, setToast] = useState("");
   const [settings, setSettings] = useState<Settings>({ use_trash: true, confirm_uninstall: true, show_system: false });
   const [maximized, setMaximized] = useState(false);
+  // 总览深链：带分类筛选 / 指定应用跳到程序页
+  const [appsNav, setAppsNav] = useState<{ category?: string; appId?: string; nonce: number }>({ nonce: 0 });
   const busyState = useSyncExternalStore(busy.subscribe, busy.getSnapshot);
   // 截图演示：#apps&busy=1 静态展示扫描进度条
   const demoBusy = !isTauri && location.hash.includes("busy=1");
 
+  const toastTimer = useRef(0);
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(""), 4200);
+    window.clearTimeout(toastTimer.current); // 防上一条的定时器提前清掉新提示
+    toastTimer.current = window.setTimeout(() => setToast(""), 5200);
   }, []);
 
   useEffect(() => {
@@ -176,8 +200,14 @@ export default function App() {
   }, []);
 
   const saveSettings = (s: Settings) => {
+    const prev = settings;
     setSettings(s);
-    if (isTauri) invoke("save_settings", { settings: s }).catch((e) => showToast(String(e)));
+    if (isTauri) {
+      invoke("save_settings", { settings: s }).catch((e) => {
+        setSettings(prev); // 保存失败回滚开关状态，不假装已保存
+        showToast(`设置保存失败，已恢复：${String(e)}`);
+      });
+    }
   };
 
   const winAct = async (fn: "minimize" | "toggleMaximize" | "close") => {
@@ -186,14 +216,13 @@ export default function App() {
     await getCurrentWindow()[fn]();
   };
 
-  const titles: Record<Page, string> = { overview: "总览", apps: "已安装程序", envs: "开发环境", vars: "环境变量", settings: "系统设置" };
 
   return (
     <div className="flex h-full flex-col bg-[#F8F9FF] text-[#0B1C30]">
       {/* 自定义标题栏：原生拖拽区 + 双击最大化（Tauri 内置），窗口控制在右上角 */}
       <header data-tauri-drag-region="deep" className="flex h-11 shrink-0 select-none items-stretch border-b border-[#C3C6D7]/60 bg-white">
         <div className="pointer-events-none flex items-center gap-2 pl-4">
-          <span className="text-[13px] font-semibold">{titles[page]}</span>
+          {/* 标题栏不再重复页名（页面 H1 已有），只保留演示标注 */}
           {!isTauri && <Badge tone="amber">演示数据 · 浏览器预览</Badge>}
         </div>
         <div className="flex-1" />
@@ -250,8 +279,12 @@ export default function App() {
 
         <main className="min-w-0 flex-1 overflow-y-auto p-6">
           {page === "overview" && <OverviewPage settings={settings} toast={showToast}
-            go={(p) => { setPage(p); location.hash = p; }} />}
-          {page === "apps" && <AppsPage settings={settings} toast={showToast} />}
+            go={(p) => { setPage(p); location.hash = p; }}
+            goApps={(category, appId) => {
+              setAppsNav({ category, appId, nonce: Date.now() });
+              setPage("apps"); location.hash = "apps";
+            }} />}
+          {page === "apps" && <AppsPage settings={settings} toast={showToast} nav={appsNav} />}
           {page === "envs" && <EnvsPage toast={showToast} />}
           {page === "vars" && <VarsPage toast={showToast} />}
           {page === "settings" && <SettingsPage settings={settings} onSave={saveSettings} toast={showToast} />}
@@ -259,7 +292,7 @@ export default function App() {
       </div>
 
       {toast && (
-        <div className="fixed bottom-5 left-1/2 z-[80] flex max-w-[640px] -translate-x-1/2 items-start gap-3 whitespace-pre-wrap rounded-xl bg-[#0B1C30] px-4 py-3 text-[13px] text-white shadow-xl">
+        <div role="status" aria-live="polite" className="fixed bottom-5 left-1/2 z-[80] flex max-w-[640px] -translate-x-1/2 items-start gap-3 whitespace-pre-wrap rounded-xl bg-[#0B1C30] px-4 py-3 text-[13px] text-white shadow-xl">
           <span>{toast}</span>
           <button aria-label="关闭提示" className="shrink-0 text-white/70 hover:text-white" onClick={() => setToast("")}>✕</button>
         </div>
@@ -274,8 +307,9 @@ const inputCls = "rounded-lg border border-[#C3C6D7] bg-white px-3 py-2 text-[13
 
 
 // ---------------- 总览（全部聚合已有缓存，零新增全量扫描） ----------------
-function OverviewPage({ settings, toast, go }: {
+function OverviewPage({ settings, toast, go, goApps }: {
   settings: Settings; toast: (m: string) => void; go: (p: Page) => void;
+  goApps: (category?: string, appId?: string) => void;
 }) {
   const appsState = useSlice(appsSlice);
   const upgradesState = useSlice(upgradesSlice);
@@ -353,9 +387,11 @@ function OverviewPage({ settings, toast, go }: {
               <div className="text-[12px] font-semibold text-[#434655]">PATH 问题</div>
               <div className="mono mt-1 text-[28px] font-bold leading-none">{data.pathIssues === null ? "—" : data.pathIssues}</div>
               <div className="mt-2 text-[12px] text-[#434655]">
-                {data.pathIssues === null ? "尚未检查" : data.pathIssues > 0
-                  ? <button className="font-medium text-[#185CE5]" onClick={() => go("vars")}>失效/重复条目，去 PATH 编辑器处理 →</button>
-                  : "用户与系统 PATH 无失效/重复"}
+                {data.pathIssues === null
+                  ? "尚未检查"
+                  : data.pathIssues > 0
+                    ? <>失效/重复条目，<button className="whitespace-nowrap font-medium text-[#185CE5]" onClick={() => go("vars")}>去 PATH 编辑器处理 →</button></>
+                    : "用户与系统 PATH 无失效/重复"}
               </div>
             </section>
           </div>
@@ -365,13 +401,15 @@ function OverviewPage({ settings, toast, go }: {
               <h2 className="text-[15px] font-bold">分类分布</h2>
               <div className="mt-3 flex flex-col gap-2.5">
                 {data.categoryCounts.map((c) => (
-                  <div key={c.category} className="flex items-center gap-3 text-[12px]">
+                  <button key={c.category} onClick={() => goApps(c.category)}
+                    title={`查看${c.category}应用`}
+                    className="flex w-full items-center gap-3 rounded-lg px-1 py-0.5 text-left text-[12px] hover:bg-[#F8F9FF]">
                     <span className="w-[72px] shrink-0 font-medium">{c.category}</span>
                     <span className="h-2.5 flex-1 overflow-hidden rounded-full bg-[#E5EEFF]">
                       <span className="block h-full rounded-full bg-[#185CE5]" style={{ width: `${(c.count / maxCat) * 100}%` }} />
                     </span>
-                    <span className="mono w-[110px] shrink-0 text-right text-[#434655]">{c.count} 个 · {formatKb(c.sizeKb)}</span>
-                  </div>
+                    <span className="mono w-[110px] shrink-0 whitespace-nowrap text-right text-[#434655]">{c.count} 个 · {formatKb(c.sizeKb)}</span>
+                  </button>
                 ))}
                 {data.categoryCounts.length === 0 && <p className="text-[12px] text-[#434655]">暂无数据。</p>}
               </div>
@@ -380,7 +418,7 @@ function OverviewPage({ settings, toast, go }: {
               <h2 className="text-[15px] font-bold">占用最大的应用</h2>
               <div className="mt-3 flex flex-col gap-1">
                 {data.largest.map((a) => (
-                  <button key={a.id} onClick={() => go("apps")}
+                  <button key={a.id} onClick={() => goApps(undefined, a.id)} title={`查看 ${a.name} 详情`}
                     className="flex items-center gap-3 rounded-lg px-2 py-1.5 text-left hover:bg-[#F8F9FF]">
                     <AppIcon app={a} size={28} />
                     <span className="min-w-0 flex-1">
@@ -402,13 +440,14 @@ function OverviewPage({ settings, toast, go }: {
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
               {runtimes.map((r) => (
-                <span key={r.key} className="inline-flex items-center gap-2 rounded-full bg-[#F8F9FF] py-1 pl-3 pr-1.5 ring-1 ring-[#C3C6D7]/60">
+                <button key={r.key} onClick={() => go("envs")} title="去开发环境页处理"
+                  className="inline-flex items-center gap-2 rounded-full bg-[#F8F9FF] py-1 pl-3 pr-1.5 ring-1 ring-[#C3C6D7]/60 hover:bg-[#EFF4FF]">
                   <span className="text-[12px] font-semibold">{r.label}</span>
                   <span className="mono text-[12px] text-[#434655]">{r.installed ? r.version : "未安装"}</span>
                   <Badge tone={r.status === "latest" ? "green" : r.status === "update" ? "amber" : r.status === "missing" ? "red" : "gray"}>
                     {runtimeStatusLabel(r.status)}
                   </Badge>
-                </span>
+                </button>
               ))}
               {runtimes.length === 0 && <p className="text-[12px] text-[#434655]">尚未检测开发环境。</p>}
             </div>
@@ -422,7 +461,10 @@ function OverviewPage({ settings, toast, go }: {
 // ---------------- 已安装程序 ----------------
 const ROW_CHUNK = 60;
 
-function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) => void }) {
+function AppsPage({ settings, toast, nav }: {
+  settings: Settings; toast: (m: string) => void;
+  nav: { category?: string; appId?: string; nonce: number };
+}) {
   const appsState = useSlice(appsSlice);
   const upgradesState = useSlice(upgradesSlice);
   const metaState = useSlice(appMetaSlice);
@@ -466,6 +508,19 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 总览深链：应用分类筛选或直接打开指定应用抽屉
+  const navNonce = useRef(0);
+  useEffect(() => {
+    if (!nav.nonce || nav.nonce === navNonce.current) return;
+    navNonce.current = nav.nonce;
+    if (nav.category) { setCategory(nav.category); setQuery(""); setOnlyUpdates(false); }
+    if (nav.appId) {
+      const app = apps.find((a) => a.id === nav.appId);
+      if (app) void openApp(app);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nav, appsState.data]);
 
   const openApp = async (app: InstalledApp) => {
     setSelected(app);
@@ -574,9 +629,10 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
             {c}{c !== "全部" && counts.get(c) ? ` (${counts.get(c)})` : ""}
           </button>
         ))}
-        <label className="ml-1 flex cursor-pointer items-center gap-1.5 text-[12px]">
-          <input type="checkbox" checked={onlyUpdates} onChange={(e) => setOnlyUpdates(e.target.checked)} />
-          仅看可更新{upgrades ? ` (${updateCount})` : ""}
+        <label className={`ml-1 flex items-center gap-1.5 text-[12px] ${upgrades ? "cursor-pointer" : "cursor-not-allowed text-[#434655]"}`}
+          title={upgrades ? undefined : "先点「检测全部官方版本」后才能按可更新筛选"}>
+          <input type="checkbox" disabled={!upgrades} checked={onlyUpdates} onChange={(e) => setOnlyUpdates(e.target.checked)} />
+          仅看可更新{upgrades ? ` (${updateCount})` : "（未检测）"}
         </label>
         <select className={`${inputCls} ml-auto py-1.5`} value={sort} onChange={(e) => setSort(e.target.value as SortKey)} aria-label="排序方式">
           <option value="name">按名称排序</option>
@@ -585,8 +641,18 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
         </select>
       </div>
 
-      {appsState.error && <div className="mt-4 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">{appsState.error}</div>}
-      {upgradesState.error && <div className="mt-4 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">官方版本检测失败：{upgradesState.error}</div>}
+      {appsState.error && (
+        <div className="mt-4 flex items-center gap-3 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]" role="alert">
+          <span className="min-w-0 flex-1">扫描已安装程序失败：{appsState.error}</span>
+          <button className="shrink-0 rounded-lg bg-white px-3 py-1.5 font-semibold" onClick={() => void rescan()}>重新扫描</button>
+        </div>
+      )}
+      {upgradesState.error && (
+        <div className="mt-4 flex items-center gap-3 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]" role="alert">
+          <span className="min-w-0 flex-1">官方版本检测失败：{upgradesState.error}</span>
+          <button className="shrink-0 rounded-lg bg-white px-3 py-1.5 font-semibold" onClick={() => void checkUpdates()}>重新检测官方版本</button>
+        </div>
+      )}
       {appsState.data === null && (
         <div className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70" role="status">
           <div className="flex items-center gap-2 text-[13px] font-medium text-[#0045B9]">
@@ -602,7 +668,7 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
       {appsState.data !== null && (
         <div className="mt-4 overflow-hidden rounded-xl bg-white ring-1 ring-[#C3C6D7]/70">
           <table className="w-full text-left text-[13px]">
-            <thead>
+            <thead className="sticky top-0 z-10">
               <tr className="border-b border-[#C3C6D7]/60 bg-[#EFF4FF] text-[12px] text-[#434655]">
                 <th className="px-4 py-2.5 font-semibold">应用名称与发布者</th>
                 <th className="px-3 py-2.5 font-semibold">分类</th>
@@ -643,6 +709,7 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
       {selected && (
         <AppDrawer app={selected} assoc={assoc}
           loading={assocState?.loading ?? false}
+          error={assocState?.error ?? ""}
           savedAt={assocState?.savedAt ?? null}
           onRescan={() => void assocSlice(selected).refresh().catch((e) => toast(String(e)))}
           upgrade={upgradeIndex ? matchUpgradeIndexed(selected, upgradeIndex) : undefined}
@@ -659,7 +726,17 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
       )}
       {selected && uninstallOpen && (
         <UninstallDialog app={selected} assoc={assoc} settings={settings} toast={toast}
-          onClose={() => setUninstallOpen(false)}
+          onRescanAssoc={async () => { await assocSlice(selected).refresh(); }}
+          onClose={(uninstalled) => {
+            setUninstallOpen(false);
+            if (uninstalled) {
+              // 已执行原生卸载却关闭对话框：列表必须刷新，不能留已卸载应用
+              const id = selected.id;
+              setSelected(null);
+              invalidateAfterUninstall(id);
+              void appsSlice.refresh().catch(() => {});
+            }
+          }}
           onDone={() => {
             setUninstallOpen(false);
             const id = selected.id;
@@ -691,8 +768,11 @@ const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, on
   onQuick: (kind: "dir" | "locate" | "copy" | "url") => void;
 }) {
   return (
-    <tr onClick={onOpen}
-      className={`group cursor-pointer border-b border-[#C3C6D7]/40 hover:bg-[#F8F9FF] ${selected ? "bg-[#EFF4FF]" : ""}`}>
+    <tr onClick={onOpen} tabIndex={0} aria-selected={selected}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); }
+      }}
+      className={`group cursor-pointer border-b border-[#C3C6D7]/40 hover:bg-[#F8F9FF] focus:bg-[#EFF4FF] focus:outline-none ${selected ? "bg-[#EFF4FF]" : ""}`}>
       <td className="px-4 py-3">
         <div className="flex items-center gap-3">
           <AppIcon app={a} size={36} />
@@ -721,30 +801,32 @@ const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, on
       <td className="mono hidden px-3 py-3 text-[12px] xl:table-cell">{a.install_date || "—"}</td>
       <td className="mono whitespace-nowrap px-3 py-3 text-right">{formatKb(a.estimated_size_kb)}</td>
       <td className="px-3 py-3" onClick={(e) => e.stopPropagation()}>
-        <div className="flex justify-end gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+        <div className="flex justify-end gap-1">
           {up && (
             <button title={`升级到 ${up.available}`} aria-label="一键升级"
               className="rounded-md bg-[#FEF3C7] px-2 py-1 text-[12px] font-semibold text-[#78350F] hover:bg-[#FDE68A]"
               onClick={() => onUpgrade(up)}>升级</button>
           )}
-          {a.install_location && (
-            <button title="打开安装目录" aria-label="打开安装目录"
-              className="rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
-              onClick={() => onQuick("dir")}>目录</button>
-          )}
-          {a.url && (
-            <button title="打开官网" aria-label="打开官网"
-              className="rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
-              onClick={() => onQuick("url")}>官网</button>
-          )}
+          <span className="flex gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100">
+            {a.install_location && (
+              <button title="打开安装目录" aria-label="打开安装目录"
+                className="rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                onClick={() => onQuick("dir")}>目录</button>
+            )}
+            {a.url && (
+              <button title="打开官网" aria-label="打开官网"
+                className="rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                onClick={() => onQuick("url")}>官网</button>
+            )}
+          </span>
         </div>
       </td>
     </tr>
   );
 });
 
-function AppDrawer({ app, assoc, loading, savedAt, onRescan, upgrade, onUpgrade, onQuick, onMetaSave, onClose, onUninstall }: {
-  app: InstalledApp; assoc: AssocPath[]; loading: boolean; savedAt: number | null;
+function AppDrawer({ app, assoc, loading, error, savedAt, onRescan, upgrade, onUpgrade, onQuick, onMetaSave, onClose, onUninstall }: {
+  app: InstalledApp; assoc: AssocPath[]; loading: boolean; error: string; savedAt: number | null;
   onRescan: () => void; upgrade?: WingetUpgrade;
   onUpgrade: (u: WingetUpgrade) => void;
   onQuick: (kind: "dir" | "locate" | "copy" | "url") => void;
@@ -788,7 +870,9 @@ function AppDrawer({ app, assoc, loading, savedAt, onRescan, upgrade, onUpgrade,
             {isStore
               ? (<><dt className="text-[#434655]">包全名</dt><dd className="mono break-all">{app.package_full_name || "—"}</dd></>)
               : (<><dt className="text-[#434655]">卸载命令</dt><dd className="mono break-all">{app.uninstall_command || "—"}</dd></>)}
-            {app.url && (<><dt className="text-[#434655]">官网</dt><dd className="mono break-all text-[#185CE5]">{app.url}</dd></>)}
+            {app.url && (<><dt className="text-[#434655]">官网</dt><dd className="mono break-all">
+              <button className="text-left text-[#185CE5] underline decoration-[#185CE5]/40 hover:decoration-[#185CE5]"
+                title="在浏览器中打开官网" onClick={() => onQuick("url")}>{app.url}</button></dd></>)}
           </dl>
 
           <div className="mt-5 rounded-xl bg-[#F8F9FF] p-3">
@@ -800,6 +884,8 @@ function AppDrawer({ app, assoc, loading, savedAt, onRescan, upgrade, onUpgrade,
               <input className={`${inputCls} min-w-0 flex-1 py-1.5`} placeholder="标签，空格分隔，如 常用 工作"
                 value={tagsText} onChange={(e) => setTagsText(e.target.value)} aria-label="自定义标签" />
               <button className={btnGhost}
+                disabled={category === app.category
+                  && tagsText.split(/\s+/).filter(Boolean).join(" ") === (app.tags || []).join(" ")}
                 onClick={() => onMetaSave(category, tagsText.split(/\s+/).map((t) => t.trim()).filter(Boolean))}>
                 保存
               </button>
@@ -816,6 +902,12 @@ function AppDrawer({ app, assoc, loading, savedAt, onRescan, upgrade, onUpgrade,
           </div>
           <p className="mt-1 text-[12px] text-[#434655]">启发式匹配 AppData / ProgramData / 用户目录，共 {assoc.length} 个 · 合计 <span className="mono">{formatBytes(total)}</span>。共享发布者目录已降置信并默认不勾选。</p>
           {loading && assoc.length === 0 && <p className="mt-4 flex items-center gap-2 text-[13px] text-[#434655]"><Spinner /> 正在扫描关联文件夹并计算大小…</p>}
+          {error && assoc.length === 0 && (
+            <div className="mt-4 rounded-xl bg-[#FFDAD6] p-3 text-[12px] text-[#93000A]" role="alert">
+              关联文件夹扫描失败：{error}
+              <button className="ml-2 font-semibold underline" onClick={onRescan}>重新扫描关联</button>
+            </div>
+          )}
           <div className="mt-3 flex flex-col gap-2">
             {assoc.map((a) => (
               <div key={a.path} className={`rounded-xl border p-3 ${a.shared ? "border-[#FEF3C7] bg-[#FFFBEB]" : "border-[#C3C6D7]/60 bg-[#F8F9FF]"}`}>
@@ -832,25 +924,28 @@ function AppDrawer({ app, assoc, loading, savedAt, onRescan, upgrade, onUpgrade,
                 <p className="mt-1 text-[12px] text-[#434655]">{a.reason}</p>
               </div>
             ))}
-            {!loading && assoc.length === 0 && <p className="text-[13px] text-[#434655]">未发现关联文件夹。</p>}
+            {!loading && !error && assoc.length === 0 && <p className="text-[13px] text-[#434655]">未发现关联文件夹。</p>}
           </div>
         </div>
         <div className="border-t border-[#C3C6D7]/60 p-4">
-          <button onClick={onUninstall} disabled={!isStore && !app.uninstall_command}
+          <button onClick={onUninstall} disabled={loading || (!isStore && !app.uninstall_command)}
+            title={loading ? "关联文件夹扫描中，稍候再卸载" : undefined}
             className="w-full rounded-lg bg-[#BA1A1A] px-4 py-2.5 text-[13px] font-semibold text-white hover:bg-[#93000A] disabled:opacity-50">
             {isStore ? "卸载 Store 应用…" : "深度卸载…"}
           </button>
           {!isStore && !app.uninstall_command && <p className="mt-2 text-center text-[12px] text-[#434655]">注册表未记录卸载命令，无法执行原生卸载。</p>}
-          {isStore && <p className="mt-2 text-center text-[12px] text-[#434655]">经 Remove-AppxPackage 卸载，确认后执行；数据目录可逐项勾选清理。</p>}
+          {loading && <p className="mt-2 text-center text-[12px] text-[#434655]">关联文件夹扫描中，完成后可卸载。</p>}
+          {isStore && !loading && <p className="mt-2 text-center text-[12px] text-[#434655]">经 Remove-AppxPackage 卸载，确认后执行；数据目录可逐项勾选清理。</p>}
         </div>
       </aside>
     </div>
   );
 }
 
-function UninstallDialog({ app, assoc, settings, toast, onClose, onDone }: {
+function UninstallDialog({ app, assoc, settings, toast, onClose, onDone, onRescanAssoc }: {
   app: InstalledApp; assoc: AssocPath[]; settings: Settings;
-  toast: (m: string) => void; onClose: () => void; onDone: () => void;
+  toast: (m: string) => void; onClose: (uninstalled: boolean) => void; onDone: () => void;
+  onRescanAssoc: () => Promise<void>;
 }) {
   const isStore = app.source === "Store";
   const [checked, setChecked] = useState<Set<string>>(
@@ -858,7 +953,15 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone }: {
   const [stage, setStage] = useState<"confirm" | "running" | "residual" | "done">("confirm");
   const [message, setMessage] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
-  useEscape(onClose, stage !== "running");
+  useEscape(() => onClose(stage === "residual"), stage !== "running");
+  // 原生卸载后重扫残留：勾选重置为仍存在路径的默认勾选，避免删已不存在的路径
+  const assocKey = assoc.map((a) => a.path).join("\n");
+  useEffect(() => {
+    if (stage === "residual") {
+      setChecked(new Set(assoc.filter((a) => a.default_checked && a.deletable).map((a) => a.path)));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage, assocKey]);
   const chosen = assoc.filter((a) => checked.has(a.path));
   const reclaim = chosen.reduce((s, a) => s + a.size_bytes, 0);
 
@@ -876,7 +979,9 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone }: {
       const msg = isStore
         ? await invoke<string>("uninstall_store_app", { packageFullName: app.package_full_name || "" })
         : await invoke<string>("run_uninstall", { command: app.uninstall_command });
-      setMessage(msg); setStage("residual");
+      setMessage(msg);
+      await onRescanAssoc().catch(() => {}); // 重扫真实残留再让用户勾选
+      setStage("residual");
     } catch (e) { setMessage(String(e)); setStage("residual"); }
     finally { busy.end("uninstall"); }
   };
@@ -895,8 +1000,10 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone }: {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4">
-      <div className="modal flex max-h-[92vh] w-[640px] max-w-full flex-col rounded-2xl bg-white shadow-2xl" role="alertdialog" aria-label={`卸载 ${app.name}`}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
+      onClick={() => { if (stage !== "running") onClose(stage === "residual"); }}>
+      <div className="modal flex max-h-[92vh] w-[640px] max-w-full flex-col rounded-2xl bg-white shadow-2xl" role="alertdialog" aria-label={`卸载 ${app.name}`}
+        onClick={(e) => e.stopPropagation()}>
         <div className="border-b border-[#C3C6D7]/60 p-5">
           <h2 className="text-[17px] font-bold">{isStore ? "卸载 Store 应用" : "深度卸载"} {app.name}</h2>
           <p className="mt-1 text-[12px] text-[#434655]">
@@ -948,10 +1055,12 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone }: {
           )}
         </div>
         <div className="flex gap-2 border-t border-[#C3C6D7]/60 p-4">
-          <button className={btnGhost} onClick={onClose} disabled={stage === "running"}>取消</button>
+          <button autoFocus className={btnGhost} onClick={() => onClose(stage === "residual")} disabled={stage === "running"}>
+            {stage === "residual" ? "跳过残留清理" : "取消"}
+          </button>
           <div className="flex-1" />
           {stage === "confirm" && (
-            <button autoFocus className="rounded-lg bg-[#BA1A1A] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#93000A] disabled:opacity-50"
+            <button className="rounded-lg bg-[#BA1A1A] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#93000A] disabled:opacity-50"
               disabled={settings.confirm_uninstall && !acknowledged}
               onClick={() => void doUninstall()}>
               执行原生卸载
@@ -980,6 +1089,11 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
   const [installing, setInstalling] = useState("");
   const [output, setOutput] = useState("");
   const [fixTarget, setFixTarget] = useState<{ runtime: RuntimeInfo; dir: string; varName: string } | null>(null);
+  const [installTarget, setInstallTarget] = useState<RuntimeInfo | null>(null);
+  const outputRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (output) outputRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [output]);
   const [fixing, setFixing] = useState(false);
 
   // JAVA_HOME/GOROOT 候选目录：多版本目录优先，其次由可执行文件路径推导
@@ -1083,7 +1197,7 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
               <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#EFF4FF] text-[15px] font-bold text-[#185CE5]">{{java:"J",python:"Py",node:"N",go:"Go",rust:"R",dotnet:".NET",git:"Git"}[r.key] || r.label.charAt(0)}</span>
               <div className="min-w-0 flex-1">
                 <h2 className="text-[15px] font-bold">{r.label}</h2>
-                <p className="mono truncate text-[12px] text-[#434655]">{r.path || "PATH 中未找到"}</p>
+                <p className="mono truncate text-[12px] text-[#434655]" title={r.path || undefined}>{r.path || "PATH 中未找到"}</p>
               </div>
               <Badge tone={r.status === "latest" ? "green" : r.status === "update" ? "amber" : r.status === "missing" ? "red" : "gray"}>
                 {runtimeStatusLabel(r.status)}
@@ -1098,7 +1212,7 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
               {r.env_hint && (<><dt className="text-[#434655]">关键变量</dt><dd className="mono break-all">{r.env_hint}</dd></>)}
               <dt className="text-[#434655]">winget 包</dt><dd className="mono">{r.winget_id}</dd>
             </dl>
-            {r.latest_error && <p className="mt-2 text-[12px] text-[#93000A]">{r.latest_error}</p>}
+            {r.latest_error && <p className="mt-2 text-[12px] text-[#93000A]" role="alert">官方版本检测失败：{r.latest_error}（可点上方「检测全部官方版本」重试）</p>}
             {r.extra_versions.length > 0 && (
               <div className="mt-3 rounded-lg bg-[#F8F9FF] p-3">
                 <div className="text-[12px] font-semibold">多版本共存</div>
@@ -1114,13 +1228,27 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
               )}
               <button className={r.installed && r.status !== "update" ? btnGhost : btnPrimary}
                 disabled={installing !== "" || wingetOk === false}
-                onClick={() => void install(r)}>
-                {installing === r.key ? "正在安装…" : r.installed ? (r.status === "update" ? "一键升级到官方版" : "重新安装官方版") : "一键安装"}
+                title={wingetOk === false ? "未检测到 winget，无法一键安装" : undefined}
+                onClick={() => setInstallTarget(r)}>
+                {installing === r.key ? <><Spinner /> 正在安装…</> : r.installed ? (r.status === "update" ? "一键升级到官方版" : "重新安装官方版") : "一键安装"}
               </button>
             </div>
           </section>
         ))}
       </div>
+      {installTarget && (
+        <ConfirmDialog
+          title={`${installTarget.installed ? (installTarget.status === "update" ? "升级" : "重新安装") : "安装"} ${installTarget.label}`}
+          body={<>
+            将通过 winget 官方源{installTarget.installed ? "升级/重装" : "安装"}
+            <span className="mono"> {installTarget.winget_id}</span>
+            {installTarget.latest && <>（官方最新 <span className="mono">{installTarget.latest}</span>）</>}。
+            过程可能需要几分钟并弹出 UAC，输出显示在本页下方，完成后自动复检。
+          </>}
+          confirmLabel={installTarget.installed && installTarget.status === "update" ? "确认升级" : "确认安装"}
+          onCancel={() => setInstallTarget(null)}
+          onConfirm={() => { const r = installTarget; setInstallTarget(null); void install(r); }} />
+      )}
       {fixTarget && (
         <ConfirmDialog
           title={`设置 ${fixTarget.varName}`}
@@ -1135,7 +1263,7 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
           onConfirm={() => void doFix()} />
       )}
       {output && (
-        <div className="mt-4 rounded-xl bg-[#0B1C30] p-4">
+        <div ref={outputRef} className="mt-4 rounded-xl bg-[#0B1C30] p-4">
           <div className="flex items-center"><span className="text-[12px] font-semibold text-white">winget 执行输出</span>
             <button className="ml-auto text-[12px] text-[#2BBBF0]" onClick={() => setOutput("")}>关闭输出</button></div>
           <pre className="mono mt-2 max-h-[260px] overflow-auto whitespace-pre-wrap text-[12px] leading-relaxed text-[#DCE9FF]">{output}</pre>
@@ -1207,7 +1335,7 @@ function VarsPage({ toast }: { toast: (m: string) => void }) {
       <div className="flex flex-wrap items-center gap-3">
         <div>
           <h1 className="text-[22px] font-bold">环境变量</h1>
-          <p className="text-[12px] text-[#434655]">用户级 HKCU\Environment · 系统级 Session Manager\Environment · 每次写入前自动备份 JSON 快照 · {formatScanTime(varsState.savedAt)}</p>
+          <p className="text-[12px] text-[#434655]">每次写入前自动备份 · {formatScanTime(varsState.savedAt)}</p>
         </div>
         <div className="ml-auto flex gap-2">
           <button className={btnGhost} disabled={varsState.loading} onClick={() => void load()}>
@@ -1281,13 +1409,26 @@ function VarsPage({ toast }: { toast: (m: string) => void }) {
                 </td>
               </tr>
             ))}
-            {scoped.length === 0 && <tr><td colSpan={3} className="px-4 py-10 text-center text-[#434655]">该范围下没有变量。</td></tr>}
+            {scoped.length === 0 && <tr><td colSpan={3} className="px-4 py-10 text-center text-[#434655]">
+              {query ? <>没有匹配「{query}」的变量。<button className="ml-2 font-medium text-[#185CE5]" onClick={() => setQuery("")}>清除搜索</button></>
+                : "该范围下没有变量，点右上角「新增变量」添加。"}
+            </td></tr>}
           </tbody>
         </table>
       </div>
 
       <section className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
-        <h2 className="text-[14px] font-bold">备份与恢复</h2>
+        <div className="flex items-center gap-2">
+          <h2 className="text-[14px] font-bold">备份与恢复</h2>
+          <button className="ml-auto rounded-lg border border-[#C3C6D7] bg-white px-2.5 py-1 text-[12px] font-medium hover:bg-[#EFF4FF]"
+            onClick={async () => {
+              if (!isTauri) { toast("演示模式：真实模式将立即生成一份环境变量备份"); return; }
+              try {
+                toast(`已创建备份：${await invoke<string>("backup_env_now")}`);
+                await load();
+              } catch (e) { toast(String(e)); }
+            }}>立即备份当前变量</button>
+        </div>
         <p className="mt-1 text-[12px] text-[#434655]">每次写入环境变量前自动生成 JSON 快照（应用数据目录 env-backups/）；恢复前会再备份当前状态。</p>
         {backups.length === 0
           ? <p className="mt-3 text-[12px] text-[#434655]">{isTauri ? "暂无备份，首次写入时自动生成。" : "演示模式：真实模式下这里列出自动备份，可一键恢复。"}</p>
@@ -1323,7 +1464,9 @@ function VarsPage({ toast }: { toast: (m: string) => void }) {
           onDone={() => { setImportOpen(false); void load(); }} />
       )}
       {(editing || creating) && (
-        <VarEditor initial={editing} scope={scope} onClose={() => { setEditing(null); setCreating(false); }}
+        <VarEditor initial={editing} scope={scope}
+          existingNames={vars.filter((v) => v.scope === scope).map((v) => v.name)}
+          onClose={() => { setEditing(null); setCreating(false); }}
           onSave={(n, v) => void saveVar(n, v)} />
       )}
       {pathScope && (
@@ -1342,11 +1485,13 @@ function ImportEnvDialog({ vars, toast, onClose, onDone }: {
   const [text, setText] = useState("");
   const [scope, setScope] = useState<"user" | "system">("user");
   const [applying, setApplying] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
   const parsed = useMemo(() => {
     if (!text.trim()) return { entries: [], skipped: 0 };
-    return text.trim().startsWith("{") || text.trim().startsWith("[")
+    const raw = text.trim().startsWith("{") || text.trim().startsWith("[")
       ? parseEnvJson(text, scope)
       : parseEnvText(text);
+    return { entries: dedupeEnvEntries(raw.entries), skipped: raw.skipped };
   }, [text, scope]);
   const diff: EnvDiffItem[] = useMemo(
     () => diffEnvImport(parsed.entries, vars, scope), [parsed, vars, scope]);
@@ -1369,8 +1514,10 @@ function ImportEnvDialog({ vars, toast, onClose, onDone }: {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4">
-      <div className="modal flex max-h-[92vh] w-[680px] max-w-full flex-col rounded-2xl bg-white shadow-2xl" role="dialog" aria-label="导入环境变量">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
+      onClick={() => { if (!applying) onClose(); }}>
+      <div className="modal flex max-h-[92vh] w-[680px] max-w-full flex-col rounded-2xl bg-white shadow-2xl" role="dialog" aria-label="导入环境变量"
+        onClick={(e) => e.stopPropagation()}>
         <div className="border-b border-[#C3C6D7]/60 p-5">
           <h2 className="text-[16px] font-bold">导入环境变量</h2>
           <p className="mt-1 text-[12px] text-[#434655]">粘贴 .env 或 PilotDock JSON，或选择文件；先预览差异，确认后单次备份再批量写入。</p>
@@ -1383,16 +1530,15 @@ function ImportEnvDialog({ vars, toast, onClose, onDone }: {
                 导入到{sc === "user" ? "用户" : "系统"}变量
               </button>
             ))}
-            <label className={`${btnGhost} cursor-pointer`}>
-              选择 .env / JSON 文件
-              <input type="file" accept=".env,.json,.txt" className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) void f.text().then(setText).catch(() => toast("读取文件失败"));
-                }} />
-            </label>
+            <button className={btnGhost} onClick={() => fileRef.current?.click()}>选择 .env / JSON 文件</button>
+            <input ref={fileRef} type="file" accept=".env,.json,.txt" className="hidden" tabIndex={-1}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void f.text().then(setText).catch(() => toast("读取文件失败"));
+                e.target.value = "";
+              }} />
           </div>
-          <textarea className={`${inputCls} mono mt-3 w-full`} rows={7} value={text}
+          <textarea autoFocus className={`${inputCls} mono mt-3 w-full`} rows={7} value={text}
             placeholder={"JAVA_HOME=C:\\Program Files\\Eclipse Adoptium\\jdk-21\nMAVEN_HOME=D:\\apache-maven-3.9.9"}
             onChange={(e) => setText(e.target.value)} aria-label="粘贴要导入的变量" />
           {text.trim() && (
@@ -1401,6 +1547,11 @@ function ImportEnvDialog({ vars, toast, onClose, onDone }: {
                 解析出 {parsed.entries.length} 个变量{parsed.skipped > 0 && `，跳过 ${parsed.skipped} 行非法/不匹配`}；
                 新增 {diff.filter((d) => d.kind === "新增").length} · 修改 {diff.filter((d) => d.kind === "修改").length} · 相同 {diff.filter((d) => d.kind === "相同").length}（相同项不写入）
               </p>
+              {diff.some((d) => d.name.toLowerCase() === "path" && d.kind === "修改") && (
+                <p className="mt-2 rounded-lg bg-[#FEF3C7] p-2.5 text-[12px] font-medium text-[#78350F]" role="alert">
+                  注意：导入将整体覆盖{scope === "user" ? "用户" : "系统"} PATH（不是追加），原有条目会丢失；写入前自动备份，可恢复。
+                </p>
+              )}
               <div className="mt-2 flex flex-col gap-1.5">
                 {diff.map((d) => (
                   <div key={d.name} className="flex items-center gap-2 rounded-lg bg-[#F8F9FF] px-3 py-2 text-[12px]">
@@ -1428,28 +1579,41 @@ function ImportEnvDialog({ vars, toast, onClose, onDone }: {
   );
 }
 
-function VarEditor({ initial, scope, onClose, onSave }: {
-  initial: EnvVar | null; scope: string; onClose: () => void; onSave: (n: string, v: string) => void;
+function VarEditor({ initial, scope, existingNames, onClose, onSave }: {
+  initial: EnvVar | null; scope: string; existingNames: string[];
+  onClose: () => void; onSave: (n: string, v: string) => void;
 }) {
   const [name, setName] = useState(initial?.name || "");
   const [value, setValue] = useState(initial?.value || "");
   useEscape(onClose);
+  const trimmed = name.trim();
+  const nameInvalid = trimmed !== "" && !isValidEnvName(trimmed);
+  const duplicate = !initial && trimmed !== ""
+    && existingNames.some((n) => n.toLowerCase() === trimmed.toLowerCase());
+  const canSave = trimmed !== "" && !nameInvalid;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4">
-      <div className="modal w-[560px] max-w-full rounded-2xl bg-white p-5 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4" onClick={onClose}>
+      <form className="modal w-[560px] max-w-full rounded-2xl bg-white p-5 shadow-2xl" role="dialog"
+        aria-label={initial ? `编辑变量 ${initial.name}` : "新增变量"}
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={(e) => { e.preventDefault(); if (canSave) onSave(trimmed, value); }}>
         <h2 className="text-[16px] font-bold">{initial ? `编辑变量 ${initial.name}` : `新增${scope === "user" ? "用户" : "系统"}变量`}</h2>
         <label className="mt-4 block text-[12px] font-semibold text-[#434655]">变量名</label>
-        <input className={`${inputCls} mono mt-1 w-full`} value={name} disabled={!!initial}
-          onChange={(e) => setName(e.target.value)} placeholder="如 JAVA_HOME" />
+        <input autoFocus={!initial} className={`${inputCls} mono mt-1 w-full`} value={name} disabled={!!initial}
+          onChange={(e) => setName(e.target.value)} placeholder="如 JAVA_HOME" aria-invalid={nameInvalid} />
+        {nameInvalid && <p className="mt-1 text-[12px] text-[#93000A]" role="alert">变量名只能含字母、数字、下划线，且不能以数字开头。</p>}
+        {duplicate && <p className="mt-1 text-[12px] text-[#9A4D00]" role="alert">该范围内已有同名变量，保存将覆盖其现有值（写入前自动备份）。</p>}
         <label className="mt-3 block text-[12px] font-semibold text-[#434655]">变量值（可含 %VAR% 引用，保存为可展开字符串）</label>
-        <textarea className={`${inputCls} mono mt-1 w-full`} rows={4} value={value}
+        <textarea autoFocus={!!initial} className={`${inputCls} mono mt-1 w-full`} rows={4} value={value}
           onChange={(e) => setValue(e.target.value)} placeholder="如 C:\Program Files\Eclipse Adoptium\jdk-21" />
         <div className="mt-5 flex gap-2">
-          <button className={btnGhost} onClick={onClose}>取消</button>
+          <button type="button" className={btnGhost} onClick={onClose}>取消</button>
           <div className="flex-1" />
-          <button className={btnPrimary} disabled={!name.trim()} onClick={() => onSave(name.trim(), value)}>保存更改（先备份）</button>
+          <button type="submit" className={btnPrimary} disabled={!canSave}>
+            {duplicate ? "覆盖保存（先备份）" : "保存更改（先备份）"}
+          </button>
         </div>
-      </div>
+      </form>
     </div>
   );
 }
@@ -1500,11 +1664,12 @@ function PathEditor({ scope, vars, toast, onClose, onSaved }: {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4">
-      <div className="modal flex max-h-[92vh] w-[720px] max-w-full flex-col rounded-2xl bg-white shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4" onClick={onClose}>
+      <div className="modal flex max-h-[92vh] w-[720px] max-w-full flex-col rounded-2xl bg-white shadow-2xl" role="dialog"
+        aria-label={`${scope === "user" ? "用户" : "系统"} PATH 专项编辑`} onClick={(e) => e.stopPropagation()}>
         <div className="border-b border-[#C3C6D7]/60 p-5">
           <h2 className="text-[16px] font-bold">{scope === "user" ? "用户" : "系统"} PATH 专项编辑</h2>
-          <p className="mt-1 text-[12px] text-[#434655]">逐行拆分 · 可排序 · 重复与失效路径已标记 · %VAR% 显示展开结果</p>
+          <p className="mt-1 text-[12px] text-[#434655]">逐行拆分 · 可排序 · 重复与失效路径已标记 · %VAR% 显示展开结果 · 共 {entries.length} 项，其中 {analysis.filter((a) => !a.exists || a.duplicate).length} 项有问题</p>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto p-5">
           <div className="flex flex-col gap-2">
@@ -1522,14 +1687,22 @@ function PathEditor({ scope, vars, toast, onClose, onSaved }: {
                   {a && !a.exists && <Badge tone="red">失效路径</Badge>}
                   <button className="px-1 text-[#434655] hover:text-[#185CE5]" title="上移" onClick={() => move(i, -1)}>↑</button>
                   <button className="px-1 text-[#434655] hover:text-[#185CE5]" title="下移" onClick={() => move(i, 1)}>↓</button>
-                  <button className="px-1 text-[#BA1A1A]" title="删除此行" onClick={() => setEntries((p) => p.filter((_, j) => j !== i))}>✕</button>
+                  <button className="px-1 text-[#BA1A1A]" title="删除此行" aria-label={`删除第 ${i + 1} 行路径`}
+                    onClick={() => setEntries((p) => p.filter((_, j) => j !== i))}>✕</button>
                 </div>
               );
             })}
           </div>
           <div className="mt-3 flex gap-2">
-            <input className={`${inputCls} mono flex-1`} placeholder="新增路径，如 C:\tools\bin" value={newEntry}
-              onChange={(e) => setNewEntry(e.target.value)} />
+            <input className={`${inputCls} mono flex-1`} placeholder="新增路径，如 C:\tools\bin（回车添加）" value={newEntry}
+              onChange={(e) => setNewEntry(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && newEntry.trim()) {
+                  e.preventDefault();
+                  setEntries((p) => [...p, newEntry.trim()]);
+                  setNewEntry("");
+                }
+              }} />
             <button className={btnGhost} disabled={!newEntry.trim()}
               onClick={() => { setEntries((p) => [...p, newEntry.trim()]); setNewEntry(""); }}>添加路径</button>
             <button className={btnGhost} onClick={() => setEntries((p) => [...p].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase())))}>按字母排序</button>
@@ -1538,7 +1711,10 @@ function PathEditor({ scope, vars, toast, onClose, onSaved }: {
         <div className="flex gap-2 border-t border-[#C3C6D7]/60 p-4">
           <button className={btnGhost} onClick={onClose}>取消</button>
           <div className="flex-1" />
-          <button className={btnPrimary} onClick={() => void save()}>保存 PATH（先备份）</button>
+          <button className={btnPrimary}
+            disabled={entries.every((e) => !e.trim())}
+            title={entries.every((e) => !e.trim()) ? "PATH 不能为空：清空会让大量命令失效" : undefined}
+            onClick={() => void save()}>保存 PATH（先备份）</button>
         </div>
       </div>
     </div>
@@ -1578,7 +1754,7 @@ function SettingsPage({ settings, onSave, toast }: {
                 <div className="text-[13px] font-semibold">{r.title}</div>
                 <div className="text-[12px] text-[#434655]">{r.desc}</div>
               </div>
-              <button role="switch" aria-checked={settings[r.key]} onClick={() => toggle(r.key)}
+              <button role="switch" aria-checked={settings[r.key]} aria-label={r.title} onClick={() => toggle(r.key)}
                 className={`relative h-6 w-11 shrink-0 rounded-full ${settings[r.key] ? "bg-[#185CE5]" : "bg-[#C3C6D7]"}`}>
                 <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow ${settings[r.key] ? "left-[22px]" : "left-0.5"}`} />
               </button>
@@ -1593,7 +1769,7 @@ function SettingsPage({ settings, onSave, toast }: {
       <section className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
         <div className="flex items-center gap-2">
           <h2 className="text-[15px] font-bold">操作历史日志</h2>
-          <span className="text-[12px] text-[#434655]">{formatScanTime(historyState.savedAt)}</span>
+          <span className="text-[12px] text-[#434655]">{historyState.savedAt ? formatScanTime(historyState.savedAt).replace("上次扫描", "读取于") : "尚未读取"}</span>
           <button className="ml-auto rounded-lg border border-[#C3C6D7] bg-white px-2.5 py-1 text-[12px] font-medium hover:bg-[#EFF4FF] disabled:opacity-50"
             disabled={historyState.loading}
             onClick={() => void historySlice.refresh().catch((e) => toast(String(e)))}>

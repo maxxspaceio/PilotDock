@@ -38,7 +38,7 @@ const searchTextCache = new WeakMap<InstalledApp, string>();
 export function appSearchText(a: InstalledApp): string {
   let t = searchTextCache.get(a);
   if (t === undefined) {
-    t = `${a.name} ${a.publisher} ${a.version} ${(a.tags || []).join(" ")}`.toLowerCase();
+    t = `${a.name} ${a.publisher} ${a.version} ${a.category} ${a.source} ${a.install_location} ${(a.tags || []).join(" ")}`.toLowerCase();
     searchTextCache.set(a, t);
   }
   return t;
@@ -129,6 +129,18 @@ export function runtimeStatusLabel(status: string): string {
 
 // ---------- 环境变量导入/导出 ----------
 export interface EnvEntry { name: string; value: string }
+
+/** 环境变量名合法性：字母/下划线开头，后续字母数字下划线（与导入解析同一规则） */
+export function isValidEnvName(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name.trim());
+}
+
+/** 导入条目同名去重（大小写不敏感，后者覆盖前者，与实际写入顺序一致） */
+export function dedupeEnvEntries(entries: EnvEntry[]): EnvEntry[] {
+  const map = new Map<string, EnvEntry>();
+  for (const e of entries) map.set(e.name.toLowerCase(), e);
+  return [...map.values()];
+}
 
 /** 解析 .env 文本：KEY=VALUE、export KEY=VALUE、# 注释、引号值；非法行跳过并计数 */
 export function parseEnvText(text: string): { entries: EnvEntry[]; skipped: number } {
