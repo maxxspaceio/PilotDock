@@ -260,7 +260,7 @@ export default function App() {
             <img src="/logo.png" alt="PilotDock" className="h-10 w-10 shrink-0 rounded-[10px]" />
             <div className="hidden lg:block">
               <div className="text-[15px] font-bold leading-tight">PilotDock</div>
-              <div className="text-[12px] text-[#434655]">领航台 · v0.1.2</div>
+              <div className="text-[12px] text-[#434655]">领航台 · v0.1.3</div>
             </div>
           </div>
           <nav className="mt-6 flex flex-col gap-1">
@@ -1819,7 +1819,7 @@ function SettingsPage({ settings, onSave, toast }: {
         <img src="/logo.png" alt="PilotDock" className="h-14 w-14 rounded-[14px]" />
         <div>
           <div className="text-[15px] font-bold">PilotDock 领航台</div>
-          <div className="text-[12px] text-[#434655]">版本 v0.1.2 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
+          <div className="text-[12px] text-[#434655]">版本 v0.1.3 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
           <div className="mono mt-1 text-[12px] text-[#434655]">Tauri 2 + React + Rust · Windows 优先</div>
         </div>
       </section>
