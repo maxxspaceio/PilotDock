@@ -3,17 +3,18 @@
 你的系统驾驶舱：已安装程序、开发环境、环境变量，一切尽在掌握。
 Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 
-## 功能（v0.1）
+## 功能（v0.1.2）
 
 ### 已安装程序
-- 注册表枚举 HKLM / HKCU 的 Uninstall 键 + WOW6432Node：名称、版本、发布者、安装日期、预估大小、安装位置、卸载命令、图标路径、官网 URL；去重；系统组件/更新包默认隐藏，可在设置中显示。
+- 注册表枚举 HKLM / HKCU 的 Uninstall 键 + WOW6432Node，并经 Get-AppxPackage 枚举 Store/UWP 应用（框架包过滤、系统签名包默认隐藏）：名称、版本、发布者、安装日期、预估大小、安装位置、卸载命令、图标路径、官网 URL；去重；系统组件/更新包默认隐藏，可在设置中显示。
+- 应用图标真实提取（DisplayIcon/安装目录，SHGetFileInfo → PNG，磁盘缓存 + 懒加载，失败回退字母头像）；行快捷操作（打开安装目录/复制路径/打开官网）；有更新时一键 winget upgrade 单个应用（确认后执行）；自定义标签与手动改分类（本地持久化，重扫不丢）；列表分片渲染，几百行滚动不卡。
 - 分类启发式（开发工具 / 运行时 / 系统工具 / 媒体娱乐 / 办公通讯 / 游戏 / 其他）、搜索、分类筛选、按名称/大小/安装日期排序。
 - 详情抽屉：基本信息 + 关联文件夹图谱。启发式扫描 `%APPDATA%`、`%LOCALAPPDATA%`、`%PROGRAMDATA%` 与用户目录，标注类型（安装目录/配置/缓存/数据/日志）、匹配置信度、匹配原因、大小；共享发布者目录（Google、Microsoft、JetBrains 等）降置信、警告、默认不勾选。
 - 版本检测：经 `winget upgrade` 官方源比对，带来源与检测时间；不在 winget 源中的应用诚实显示「无更新记录」，不编造最新版。
-- 安全卸载：确认对话框预览（原生卸载命令 + 逐项勾选关联文件夹 + 预估释放空间）→ 执行原生卸载（正确解析带引号路径与 msiexec `/I{GUID}`→`/X{GUID}`）→ 残留逐项勾选后移入回收站。操作写本地历史日志。
+- 安全卸载：确认对话框预览（原生卸载命令 + 逐项勾选关联文件夹 + 预估释放空间）→ 执行原生卸载（正确解析带引号路径与 msiexec `/I{GUID}`→`/X{GUID}`；Store 应用经 Remove-AppxPackage，包全名白名单校验）→ 残留逐项勾选后移入回收站。操作写本地历史日志，环境变量类操作可从历史一键回滚到操作前备份。
 
 ### 开发环境
-- 检测 Java / Python / Node.js / Go / Rust / .NET / Git：PATH 命令版本解析、安装路径、JAVA_HOME 等关键变量；多版本共存尽量列出（多 JDK 目录、`py -0p`、dotnet SDK 列表）。
+- 检测 Java / Python / Node.js / Go / Rust / .NET / Git：PATH 命令版本解析、安装路径、JAVA_HOME 等关键变量；多版本共存列出（多 JDK 根目录 Adoptium/Java/Microsoft/Corretto/Zulu/.jdks、`py -0p`、nvm 目录、dotnet SDK 列表）；JAVA_HOME/GOROOT 未设置或指向旧目录时可一键修复（校验目录、单次备份、补 PATH、广播）。
 - 官方最新版检测：Adoptium API（Temurin LTS）、nodejs.org dist index（LTS）、endoflife.date（Python）、go.dev、static.rust-lang.org channel、Microsoft .NET releases index、Git for Windows GitHub Releases。标注来源；网络失败诚实报错。
 - 一键安装：经 winget 官方包 ID（`EclipseAdoptium.Temurin.21.JDK`、`Python.Python.3.13`、`OpenJS.NodeJS.LTS`、`GoLang.Go`、`Rustlang.Rustup`、`Microsoft.DotNet.SDK.9`、`Git.Git`），仅内置清单可装，用户点击才执行，展示输出，装完自动复检。winget 不可用时明确提示。
 
@@ -21,6 +22,10 @@ Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 - 用户级（`HKCU\Environment`）与系统级（`HKLM\SYSTEM\...\Session Manager\Environment`）分组列表，增删查改；含 `%VAR%` 的值写为可展开字符串。
 - PATH 专项编辑器：逐行拆分、排序、重复检测、失效路径标记、`%VAR%` 展开显示。
 - 每次写入前自动备份 JSON 快照（应用数据目录 `env-backups/`），可查看与一键恢复（恢复前再备份当前状态）；写入后广播 `WM_SETTINGCHANGE`。系统级无管理员权限时明确报错，并提供「以管理员身份重启 PilotDock」（ShellExecute runas）。
+- 导入/导出：导出 .env / JSON 到下载目录；导入粘贴或选文件，先预览新增/修改/相同差异，确认后单次备份再批量写入。
+
+### 总览
+- 默认页仪表盘：已装应用数（含 Store）、预估总占用、可更新数、开发环境健康、PATH 失效/重复数、分类分布、占用最大应用——全部聚合已有缓存，零新增全量扫描。
 
 ### 系统设置与日志
 - 安全策略开关（删除进回收站默认开、卸载前确认、显示系统组件）、操作历史日志、关于。
@@ -64,7 +69,7 @@ cd src-tauri && cargo xwin build --release --target x86_64-pc-windows-msvc
 pnpm dev   # 非 Tauri 环境自动进入演示数据模式，界面有明确标注
 ```
 
-## 性能与缓存（v0.1.1）
+## 性能与缓存（v0.1.1 / v0.1.2）
 - 所有后端命令 async + 阻塞线程池执行，主线程永不阻塞：扫描/检测期间菜单、滚动、按钮全部可点，顶部不定进度条 + 阶段文案提示进度，无全屏遮罩。
 - 扫描结果（程序列表、环境检测、版本检测、环境变量）持久化到应用数据目录 `cache/*.json`（带扫描时间戳）：切页回来与重启应用立即显示缓存，手动「重新扫描」才全量刷新；缓存超过 24 小时才后台静默刷新（先展示旧数据，刷新完平滑替换）；缓存损坏/版本不兼容自动降级为首次扫描。
 - 所有子进程（java/python/node/winget/卸载器等）统一 `CREATE_NO_WINDOW`，检测无感、不闪终端黑框；GUI 卸载器界面仍正常显示。
@@ -75,7 +80,7 @@ pnpm dev   # 非 Tauri 环境自动进入演示数据模式，界面有明确标
 - 关联文件夹为**启发式**匹配（命名/发布者/可执行名），不是安装监控；共享目录与同名目录可能误判，因此必须逐项确认，默认只勾选高置信项。
 - 应用版本检测覆盖范围 = winget 官方源；绿色软件/自定义安装不在源内时无法检测，不编造。
 - Java 官方最新版以 Adoptium LTS 主版本判定（如本机 17 → 提示升级到 21 LTS），不逐小版本比对。
-- 仅枚举注册表 Uninstall 条目；UWP/Store 应用与绿色软件不在 v0.1 范围。
+- 绿色软件（无注册表/Store 记录）不在枚举范围；Store 应用大小无官方预估值，显示为 —。
 - 未做代码签名，首次运行可能触发 SmartScreen 提示。
 - 关联文件夹大小统计有条目预算上限，超大目录大小为估算下限。
 
@@ -83,3 +88,5 @@ pnpm dev   # 非 Tauri 环境自动进入演示数据模式，界面有明确标
 - `crates/pilotdock-core/` — 平台无关核心（分类/版本/黑名单/解析/打分/PATH 分析，含单测）+ Windows 平台实现（注册表/winget/卸载/环境变量）
 - `src-tauri/` — Tauri 外壳与命令层
 - `src/` — React 前端（四页面 + 详情抽屉 + 卸载确认 + PATH 编辑器 + 演示模式）
+
+- v0.1.2：应用列表分片渲染（首批 60 行，滚动续载，DOM 减少约 90%）；winget 更新匹配预建索引（同机实测 600 应用×80 更新：每轮匹配 40.7ms → 0.32ms）；关联打分预计算归一化字段（20000 次 38.0ms → 23.2ms）；目录大小迭代遍历免额外 stat；总览页零新增扫描。测量脚本 `scripts/bench-frontend.mjs` 与 `crates/pilotdock-core/examples/bench.rs`，审计清单 `docs/loop-audit-2026-12-16.md`。
