@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel, diffEnvImport,
   effectiveCategory, filterApps, formatBytes, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
-  parseEnvText, serializeEnvText, sortApps, withMeta, type EnvVar, type InstalledApp,
+  parseEnvText, pickBestRuntimeDir, serializeEnvText, sortApps, withMeta, type EnvVar, type InstalledApp,
 } from "./lib";
 
 const app = (name: string, category: string, kb: number, date = "", sys = false): InstalledApp => ({
@@ -146,5 +146,17 @@ describe("总览聚合", () => {
     expect(d.pathIssues).toBe(2);
     expect(d.largest[0].name).toBe("Docker Desktop");
     expect(aggregateDashboard(apps, null, [], null, false).updateCount).toBeNull();
+  });
+});
+
+
+describe("pickBestRuntimeDir", () => {
+  it("多 JDK 选版本最高，不选排序最后的旧版", () => {
+    expect(pickBestRuntimeDir([
+      "C:\\Program Files\\Eclipse Adoptium\\jdk-17.0.13",
+      "C:\\Program Files\\Java\\jdk1.8.0_422",
+      "C:\\Program Files\\Eclipse Adoptium\\jdk-21.0.5",
+    ])).toContain("jdk-21");
+    expect(pickBestRuntimeDir([])).toBe("");
   });
 });

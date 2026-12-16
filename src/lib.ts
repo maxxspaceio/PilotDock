@@ -251,3 +251,25 @@ export function aggregateDashboard(
       : null,
   };
 }
+
+
+/** 多版本目录中选版本最高者（目录名解析版本号，如 jdk-21.0.5 / jdk1.8.0_422 / v22.11.0） */
+export function pickBestRuntimeDir(dirs: string[]): string {
+  let best = "";
+  let bestParts: number[] = [];
+  for (const dir of dirs) {
+    const base = dir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || dir;
+    const nums = (base.match(/\d+(?:[._]\d+)*/g) || [])
+      .map((n) => n.split(/[._]/).map(Number))
+      .sort((a, b) => b.length - a.length)[0] || [];
+    const cmp = (() => {
+      for (let i = 0; i < Math.max(nums.length, bestParts.length); i++) {
+        const d = (nums[i] || 0) - (bestParts[i] || 0);
+        if (d !== 0) return d;
+      }
+      return 0;
+    })();
+    if (!best || cmp > 0) { best = dir; bestParts = nums; }
+  }
+  return best;
+}

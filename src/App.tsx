@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import {
   CATEGORIES, aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel,
   diffEnvImport, effectiveCategory, filterApps, formatBytes, formatKb, matchUpgrade,
-  matchUpgradeIndexed, parseEnvJson, parseEnvText, runtimeStatusLabel, sortApps, withMeta,
+  matchUpgradeIndexed, parseEnvJson, parseEnvText, pickBestRuntimeDir, runtimeStatusLabel, sortApps, withMeta,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
   type PathEntry, type RuntimeInfo, type SortKey, type WingetUpgrade,
 } from "./lib";
@@ -990,7 +990,7 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
     const current = r.env_hint.startsWith(`${varName}=`) ? r.env_hint.slice(varName.length + 1) : "";
     const dirs = r.extra_versions.filter((v) => /^[A-Za-z]:\\/.test(v));
     const fromPath = r.path.replace(/\\bin\\[^\\]+$/i, "");
-    const dir = dirs[dirs.length - 1] || (fromPath !== r.path ? fromPath : "");
+    const dir = pickBestRuntimeDir(dirs) || (fromPath !== r.path ? fromPath : "");
     if (!dir || dir.toLowerCase() === current.toLowerCase()) return null;
     return { dir, varName };
   };
