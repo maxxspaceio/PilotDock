@@ -567,7 +567,7 @@ function AppsPage({ settings, toast }: { settings: Settings; toast: (m: string) 
       </div>
 
       <div className="mt-4 flex flex-wrap items-center gap-2">
-        <input ref={searchRef} className={`${inputCls} w-[260px]`} placeholder="搜索应用 / 发布者 / 标签（Ctrl+K）" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <input ref={searchRef} className={`${inputCls} w-[230px]`} placeholder="搜索应用 / 发布者 / 标签（Ctrl+K）" value={query} onChange={(e) => setQuery(e.target.value)} />
         {CATEGORIES.map((c) => (
           <button key={c} onClick={() => setCategory(c)}
             className={`rounded-full px-3 py-1.5 text-[12px] font-medium ${category === c ? "bg-[#185CE5] text-white" : "bg-white text-[#434655] ring-1 ring-[#C3C6D7] hover:bg-[#EFF4FF]"}`}>
@@ -693,10 +693,10 @@ const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, on
   return (
     <tr onClick={onOpen}
       className={`group cursor-pointer border-b border-[#C3C6D7]/40 hover:bg-[#F8F9FF] ${selected ? "bg-[#EFF4FF]" : ""}`}>
-      <td className="max-w-0 px-4 py-3">
+      <td className="px-4 py-3">
         <div className="flex items-center gap-3">
           <AppIcon app={a} size={36} />
-          <span className="min-w-0">
+          <span className="min-w-0 max-w-[360px]">
             <span className="flex items-center gap-2">
               <span className="truncate font-semibold" title={a.name}>{a.name}</span>
               {a.source === "Store" && <Badge tone="blue">Store</Badge>}
