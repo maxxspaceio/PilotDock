@@ -19,14 +19,27 @@ pub fn now_str() -> String {
 }
 
 pub fn log_history(action: &str, detail: &str) {
+    log_history_ex(action, detail, None);
+}
+
+/// 带操作前备份 id 的历史记录：环境变量类操作可从历史一键回滚。
+pub fn log_history_ex(action: &str, detail: &str, backup_id: Option<&str>) {
     let dir = app_data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let file = dir.join("history.json");
     let mut items: Vec<serde_json::Value> = std::fs::read_to_string(&file)
         .ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    items.insert(0, serde_json::json!({"time": now_str(), "action": action, "detail": detail}));
+    let mut entry = serde_json::json!({"time": now_str(), "action": action, "detail": detail});
+    if let Some(b) = backup_id {
+        entry["backup"] = serde_json::json!(b);
+    }
+    items.insert(0, entry);
     items.truncate(500);
     let _ = std::fs::write(&file, serde_json::to_string_pretty(&items).unwrap_or_default());
+}
+
+fn backup_id_from_path(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
 pub fn read_history() -> Vec<serde_json::Value> {
@@ -60,6 +73,42 @@ fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
     let mut s = String::from_utf8_lossy(&out.stdout).to_string();
     s.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok(s)
+}
+
+/// 带超时的子进程捕获：PowerShell 等可能挂起的命令超时后杀掉，不拖死扫描。
+fn run_capture_timeout(program: &str, args: &[&str], timeout_secs: u64) -> Result<String, String> {
+    use std::io::Read;
+    let mut child = quiet_command(program).args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn().map_err(|e| format!("无法运行 {program}：{e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{program} 执行超时（>{timeout_secs}s），已终止"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("等待 {program} 失败：{e}")),
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        let mut buf = Vec::new();
+        let _ = so.read_to_end(&mut buf);
+        out.push_str(&String::from_utf8_lossy(&buf));
+    }
+    if let Some(mut se) = child.stderr.take() {
+        let mut buf = Vec::new();
+        let _ = se.read_to_end(&mut buf);
+        out.push_str(&String::from_utf8_lossy(&buf));
+    }
+    Ok(out)
 }
 
 fn which(cmd: &str) -> String {
@@ -116,10 +165,44 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
                 },
                 source: source.to_string(),
                 system_component: system_component || is_update,
+                package_full_name: String::new(),
             });
         }
     }
+    // Store/UWP 应用：Get-AppxPackage 只读枚举（失败不影响注册表结果，诚实降级）
+    apps.extend(list_store_apps());
     Ok(dedupe_apps(apps))
+}
+
+/// Store/UWP 枚举：PowerShell Get-AppxPackage -> JSON -> 纯函数解析。
+/// 30s 超时保护；失败返回空（程序页仍有注册表结果，不造假）。
+#[cfg(windows)]
+fn list_store_apps() -> Vec<InstalledApp> {
+    let script = "Get-AppxPackage | Select-Object Name,PackageFullName,Publisher,Version,InstallLocation,IsFramework,IsResourcePackage,@{n='SignatureKind';e={$_.SignatureKind.ToString()}} | ConvertTo-Json -Compress";
+    match run_capture_timeout("powershell",
+        &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], 30) {
+        Ok(out) => parse_appx_json(&out),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 卸载 Store 应用：包全名白名单校验后才拼命令；调用方（UI）必须先确认。
+pub fn uninstall_store_app(package_full_name: &str) -> Result<String, String> {
+    if !validate_package_full_name(package_full_name) {
+        return Err(format!("包全名不合法，拒绝执行：{package_full_name}"));
+    }
+    #[cfg(windows)]
+    {
+        let script = format!("Remove-AppxPackage -Package '{package_full_name}'");
+        let out = run_capture_timeout("powershell",
+            &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script], 120)?;
+        log_history("卸载 Store 应用", package_full_name);
+        Ok(format!("Remove-AppxPackage 已执行：{package_full_name}\n{}", out.trim()))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Store 应用卸载仅支持 Windows。".into())
+    }
 }
 
 #[cfg(not(windows))]
@@ -171,6 +254,17 @@ pub fn scan_assoc(app: &InstalledApp) -> Vec<AssocPath> {
         });
     };
 
+    // Store 应用数据目录：%LOCALAPPDATA%\Packages\<PackageFamilyName>（高置信）
+    if app.source == "Store" && !app.package_full_name.is_empty() {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let family = package_family_name(&app.package_full_name);
+            let pkg_dir = Path::new(&local).join("Packages").join(&family);
+            if pkg_dir.exists() {
+                push(pkg_dir.to_string_lossy().to_string(), "数据", 0.95,
+                     format!("Store 应用数据目录（包族名 {family}）"), false, &mut out);
+            }
+        }
+    }
     if !app.install_location.trim().is_empty() && Path::new(app.install_location.trim()).exists() {
         push(app.install_location.trim().to_string(), "安装目录", 0.98,
              "注册表 InstallLocation 记录的安装位置".into(), false, &mut out);
@@ -257,6 +351,76 @@ pub fn winget_install(id: &str) -> Result<String, String> {
     } else {
         log_history("一键安装失败", &format!("winget install {id} 退出码 {:?}", out.status.code()));
         Err(format!("winget 安装失败（退出码 {:?}）：\n{}", out.status.code(), text.trim()))
+    }
+}
+
+/// 升级单个应用（winget upgrade --id）：包 ID 白名单校验，UI 确认后才调用。
+pub fn winget_upgrade(id: &str) -> Result<String, String> {
+    if !validate_winget_id(id) {
+        return Err(format!("winget 包 ID 不合法，拒绝执行：{id}"));
+    }
+    if !winget_available() {
+        return Err("未检测到 winget。请从 Microsoft Store 安装「应用安装程序」(App Installer) 后重试。".into());
+    }
+    let out = quiet_command("winget")
+        .args(["upgrade", "--id", id, "-e", "--accept-source-agreements", "--accept-package-agreements"])
+        .output().map_err(|e| format!("启动 winget 失败：{e}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    if out.status.success() {
+        log_history("升级应用", &format!("winget upgrade {id} 成功"));
+        Ok(text)
+    } else {
+        log_history("升级应用失败", &format!("winget upgrade {id} 退出码 {:?}", out.status.code()));
+        Err(format!("winget 升级失败（退出码 {:?}）：\n{}", out.status.code(), text.trim()))
+    }
+}
+
+/// 在资源管理器打开目录，或定位选中文件。参数化调用 explorer，无 shell 拼接。
+pub fn open_path(path: &str, select: bool) -> Result<(), String> {
+    let p = Path::new(path.trim());
+    if !p.exists() {
+        return Err(format!("路径不存在：{path}"));
+    }
+    #[cfg(windows)]
+    {
+        let arg = if select && p.is_file() {
+            format!("/select,{}", p.to_string_lossy())
+        } else {
+            p.to_string_lossy().to_string()
+        };
+        quiet_command("explorer").arg(&arg).spawn()
+            .map_err(|e| format!("打开资源管理器失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = select;
+        Err("打开资源管理器仅支持 Windows。".into())
+    }
+}
+
+/// 打开官网：仅允许 http/https，ShellExecute 打开默认浏览器。
+pub fn open_url(url: &str) -> Result<(), String> {
+    let u = url.trim();
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        return Err(format!("仅允许打开 http/https 链接：{url}"));
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let verb = wide("open");
+        let file = wide(u);
+        let ret = unsafe {
+            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(),
+                          std::ptr::null(), std::ptr::null(), 1)
+        };
+        if ret as isize > 32 { Ok(()) } else { Err(format!("打开链接失败（代码 {}）", ret as isize)) }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("打开链接仅支持 Windows。".into())
     }
 }
 
@@ -359,6 +523,18 @@ fn detect_one_runtime(def: &RuntimeDef) -> RuntimeInfo {
                 if let Ok(s) = run_capture("py", &["-0p"]) {
                     extra = s.lines().map(|l| l.trim().to_string()).filter(|l| l.contains("python")).collect();
                 }
+                if extra.is_empty() {
+                    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                        let root = Path::new(&local).join("Programs").join("Python");
+                        if let Ok(entries) = std::fs::read_dir(&root) {
+                            for e in entries.filter_map(|r| r.ok()) {
+                                if e.path().is_dir() && e.path().join("python.exe").exists() {
+                                    extra.push(e.path().to_string_lossy().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
             }
             "dotnet" => {
                 if let Ok(s) = run_capture("dotnet", &["--list-sdks"]) {
@@ -366,13 +542,44 @@ fn detect_one_runtime(def: &RuntimeDef) -> RuntimeInfo {
                 }
             }
             "java" => {
-                for root in ["C:\\Program Files\\Eclipse Adoptium", "C:\\Program Files\\Java"] {
-                    if let Ok(entries) = std::fs::read_dir(root) {
+                let mut roots = vec![
+                    "C:\\Program Files\\Eclipse Adoptium".to_string(),
+                    "C:\\Program Files\\Java".to_string(),
+                    "C:\\Program Files\\Microsoft".to_string(),
+                    "C:\\Program Files\\Amazon Corretto".to_string(),
+                    "C:\\Program Files\\Zulu".to_string(),
+                ];
+                if let Ok(home) = std::env::var("USERPROFILE") {
+                    roots.push(format!("{home}\\.jdks"));
+                }
+                for root in roots {
+                    if let Ok(entries) = std::fs::read_dir(&root) {
                         for e in entries.filter_map(|r| r.ok()) {
-                            if e.path().is_dir() { extra.push(e.path().to_string_lossy().to_string()); }
+                            // Microsoft 目录下只收 jdk*，避免把其它产品算成 JDK
+                            let name = e.file_name().to_string_lossy().to_lowercase();
+                            if root.ends_with("Microsoft") && !name.starts_with("jdk") { continue; }
+                            if e.path().is_dir() && e.path().join("bin").join("java.exe").exists() {
+                                extra.push(e.path().to_string_lossy().to_string());
+                            }
                         }
                     }
                 }
+                extra.sort();
+                extra.dedup();
+            }
+            "node" => {
+                if let Ok(appdata) = std::env::var("APPDATA") {
+                    let nvm = Path::new(&appdata).join("nvm");
+                    if let Ok(entries) = std::fs::read_dir(&nvm) {
+                        for e in entries.filter_map(|r| r.ok()) {
+                            let name = e.file_name().to_string_lossy().to_string();
+                            if e.path().is_dir() && name.starts_with('v') {
+                                extra.push(format!("nvm: {name} ({})", e.path().to_string_lossy()));
+                            }
+                        }
+                    }
+                }
+                extra.sort();
             }
             _ => {}
         }
@@ -402,7 +609,7 @@ fn http_get(url: &str) -> Result<String, String> {
         .build();
     let agent = ureq::Agent::new_with_config(config);
     let mut resp = agent.get(url)
-        .header("User-Agent", "PilotDock/0.1.1")
+        .header("User-Agent", "PilotDock")
         .call().map_err(|e| format!("请求官方源失败（{LATEST_TIMEOUT_SECS}s 超时上限）：{e}"))?;
     resp.body_mut().read_to_string().map_err(|e| format!("读取官方源响应失败：{e}"))
 }
@@ -536,11 +743,10 @@ pub fn list_env_backups() -> Vec<serde_json::Value> {
 }
 
 #[cfg(windows)]
-pub fn set_env_var(scope: &str, name: &str, value: Option<&str>) -> Result<(), String> {
+fn set_env_var_internal(scope: &str, name: &str, value: Option<&str>) -> Result<(), String> {
     if name.trim().is_empty() || name.contains('=') {
         return Err("变量名不能为空且不能包含 =".into());
     }
-    backup_env_vars()?;
     let key = win_env::key_for(scope, true)?;
     match value {
         Some(v) => {
@@ -554,14 +760,25 @@ pub fn set_env_var(scope: &str, name: &str, value: Option<&str>) -> Result<(), S
             } else {
                 key.set_value(name, &v).map_err(|e| format!("写入失败：{e}"))?;
             }
-            log_history("修改环境变量", &format!("{scope} {name}={v}"));
         }
         None => {
             key.delete_value(name).map_err(|e| format!("删除失败：{e}"))?;
-            log_history("删除环境变量", &format!("{scope} {name}"));
         }
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn set_env_var(scope: &str, name: &str, value: Option<&str>) -> Result<(), String> {
+    let backup = backup_env_vars()?;
+    set_env_var_internal(scope, name, value)?;
     win_env::broadcast_change();
+    let action = if value.is_some() { "修改环境变量" } else { "删除环境变量" };
+    let detail = match value {
+        Some(v) => format!("{scope} {name}={v}"),
+        None => format!("{scope} {name}"),
+    };
+    log_history_ex(action, &detail, Some(&backup_id_from_path(&backup)));
     Ok(())
 }
 
@@ -579,14 +796,20 @@ pub fn restore_env_backup(id: &str) -> Result<String, String> {
     let text = std::fs::read_to_string(&file).map_err(|e| format!("读取备份失败：{e}"))?;
     let payload: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let vars: Vec<EnvVar> = serde_json::from_value(payload["vars"].clone()).map_err(|e| e.to_string())?;
-    backup_env_vars()?; // 恢复前再备份当前状态
+    let backup = backup_env_vars()?; // 恢复前再备份当前状态（只备份一次）
     let mut errors = Vec::new();
     for v in &vars {
-        if let Err(e) = set_env_var(&v.scope, &v.name, Some(&v.value)) {
+        #[cfg(windows)]
+        let r = set_env_var_internal(&v.scope, &v.name, Some(&v.value));
+        #[cfg(not(windows))]
+        let r = set_env_var(&v.scope, &v.name, Some(&v.value));
+        if let Err(e) = r {
             errors.push(format!("{} {}: {e}", v.scope, v.name));
         }
     }
-    log_history("恢复环境变量备份", id);
+    #[cfg(windows)]
+    win_env::broadcast_change();
+    log_history_ex("恢复环境变量备份", id, Some(&backup_id_from_path(&backup)));
     if errors.is_empty() {
         Ok(format!("已恢复 {} 个变量（来自 {id}）", vars.len()))
     } else {
@@ -656,7 +879,7 @@ mod tests {
 // {v, saved_at, data} 信封存到应用数据目录 cache/ 下；重启后先显示
 // 缓存、手动或过期（>24h）才后台刷新。后端只做文件 IO 与名称白名单，
 // 信封校验（损坏/版本不兼容降级）在前端 cache.ts。
-const CACHE_NAMES: &[&str] = &["apps", "upgrades", "runtimes", "runtime-latest", "env-vars"];
+const CACHE_NAMES: &[&str] = &["apps", "upgrades", "runtimes", "runtime-latest", "env-vars", "app-meta", "path-health"];
 
 fn cache_file_in(dir: &Path, name: &str) -> Result<PathBuf, String> {
     if !CACHE_NAMES.contains(&name) {
@@ -732,4 +955,232 @@ mod cache_tests {
         assert_eq!(read_cache_in(&dir, "../../etc/passwd"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+
+// ---------------- 应用图标 ----------------
+/// 取应用图标（data URL）。DisplayIcon 优先，其次安装目录；
+/// 结果落盘缓存（键含源文件大小+修改时间，应用更新后自动失效），
+/// 失败写负缓存避免每次启动重试；前端失败回退字母头像。
+pub fn get_app_icon(display_icon: &str, install_location: &str) -> String {
+    let candidate = {
+        let parsed = parse_display_icon(display_icon);
+        let expanded = expand_env_path(&parsed);
+        if !expanded.is_empty() && Path::new(&expanded).exists() {
+            expanded
+        } else if !install_location.trim().is_empty() && Path::new(install_location.trim()).exists() {
+            install_location.trim().to_string()
+        } else {
+            return String::new();
+        }
+    };
+    let meta = std::fs::metadata(&candidate).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta.as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64).unwrap_or(0);
+    let key = icon_cache_key(&candidate, size, mtime);
+    let dir = app_data_dir().join("icons");
+    let png_file = dir.join(format!("{key}.png"));
+    let none_file = dir.join(format!("{key}.none"));
+    if let Ok(bytes) = std::fs::read(&png_file) {
+        if !bytes.is_empty() {
+            return format!("data:image/png;base64,{}", base64_encode(&bytes));
+        }
+    }
+    if none_file.exists() {
+        return String::new();
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    match extract_icon_png(&candidate) {
+        Some(png) => {
+            let _ = std::fs::write(&png_file, &png);
+            format!("data:image/png;base64,{}", base64_encode(&png))
+        }
+        None => {
+            let _ = std::fs::write(&none_file, b"");
+            String::new()
+        }
+    }
+}
+
+fn expand_env_path(p: &str) -> String {
+    if !p.contains('%') { return p.to_string(); }
+    let vars: HashMap<String, String> = std::env::vars().collect();
+    expand_vars(p, &vars)
+}
+
+#[cfg(not(windows))]
+fn extract_icon_png(_path: &str) -> Option<Vec<u8>> {
+    None
+}
+
+/// Windows：SHGetFileInfo 取大图标 -> GetIconInfo 位图 -> GetDIBits 32bpp -> PNG。
+#[cfg(windows)]
+fn extract_icon_png(path: &str) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+    unsafe {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sfi: SHFILEINFOW = std::mem::zeroed();
+        let ret = SHGetFileInfoW(wide.as_ptr(), 0, &mut sfi,
+            std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_LARGEICON);
+        if ret == 0 || sfi.hIcon.is_null() { return None; }
+        let result = (|| -> Option<Vec<u8>> {
+            let mut info: ICONINFO = std::mem::zeroed();
+            if GetIconInfo(sfi.hIcon, &mut info) == 0 { return None; }
+            let cleanup = |info: &ICONINFO| {
+                if !info.hbmColor.is_null() { DeleteObject(info.hbmColor); }
+                if !info.hbmMask.is_null() { DeleteObject(info.hbmMask); }
+            };
+            if info.hbmColor.is_null() { cleanup(&info); return None; }
+            let mut bmp: BITMAP = std::mem::zeroed();
+            if GetObjectW(info.hbmColor, std::mem::size_of::<BITMAP>() as i32,
+                          &mut bmp as *mut BITMAP as *mut core::ffi::c_void) == 0 {
+                cleanup(&info); return None;
+            }
+            let (w, h) = (bmp.bmWidth, bmp.bmHeight);
+            if w <= 0 || h <= 0 || w > 512 || h > 512 { cleanup(&info); return None; }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h; // top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = 0; // BI_RGB
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let lines = GetDIBits(dc, info.hbmColor, 0, h as u32,
+                pixels.as_mut_ptr() as *mut core::ffi::c_void, &mut bmi, DIB_RGB_COLORS);
+            if !dc.is_null() { DeleteDC(dc); }
+            cleanup(&info);
+            if lines == 0 { return None; }
+            // BGRA -> RGBA；全透明 alpha（旧图标无 alpha 通道）按不透明处理
+            let all_alpha_zero = pixels.iter().skip(3).step_by(4).all(|a| *a == 0);
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                if all_alpha_zero { px[3] = 255; }
+            }
+            png_encode_rgba(w as u32, h as u32, &pixels)
+        })();
+        DestroyIcon(sfi.hIcon);
+        result
+    }
+}
+
+// ---------------- 环境变量导入/导出 ----------------
+/// 导出环境变量到下载目录（.env 或 JSON），返回文件路径。
+pub fn export_env_file(format: &str) -> Result<String, String> {
+    let vars = get_env_vars()?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let dir = downloads_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let (file, content) = match format {
+        "json" => (dir.join(format!("PilotDock-env-{stamp}.json")),
+                   serde_json::to_string_pretty(&serde_json::json!({"time": now_str(), "vars": vars}))
+                       .unwrap_or_default()),
+        _ => {
+            let mut text = String::from("# PilotDock 环境变量导出\n");
+            for scope in ["user", "system"] {
+                text.push_str(&format!("\n# [{scope}]\n"));
+                for v in vars.iter().filter(|v| v.scope == scope) {
+                    text.push_str(&format!("{}={}\n", v.name, v.value));
+                }
+            }
+            (dir.join(format!("PilotDock-env-{stamp}.env")), text)
+        }
+    };
+    std::fs::write(&file, content).map_err(|e| e.to_string())?;
+    log_history("导出环境变量", &file.to_string_lossy());
+    Ok(file.to_string_lossy().to_string())
+}
+
+fn downloads_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        return PathBuf::from(home).join("Downloads");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join("Downloads");
+    }
+    app_data_dir()
+}
+
+/// 批量导入环境变量：单次自动备份 -> 逐个写入 -> 广播一次。
+/// 调用方（UI）必须先展示差异预览并经用户确认。
+pub fn import_env_vars(scope: &str, entries: &[(String, String)]) -> Result<String, String> {
+    if entries.is_empty() { return Err("没有可导入的变量".into()); }
+    for (name, _) in entries {
+        if name.trim().is_empty() || name.contains('=') || name.contains(char::is_whitespace) {
+            return Err(format!("变量名不合法：{name}"));
+        }
+    }
+    let backup = backup_env_vars()?;
+    let mut errors = Vec::new();
+    for (name, value) in entries {
+        #[cfg(windows)]
+        let r = set_env_var_internal(scope, name, Some(value));
+        #[cfg(not(windows))]
+        let r = set_env_var(scope, name, Some(value));
+        if let Err(e) = r { errors.push(format!("{name}: {e}")); }
+    }
+    #[cfg(windows)]
+    win_env::broadcast_change();
+    log_history_ex("导入环境变量",
+        &format!("{scope} 共 {} 个变量", entries.len()),
+        Some(&backup_id_from_path(&backup)));
+    if errors.is_empty() {
+        Ok(format!("已导入 {} 个变量到{}（导入前已自动备份）",
+                   entries.len(), if scope == "system" { "系统变量" } else { "用户变量" }))
+    } else {
+        Err(format!("部分变量导入失败：{}", errors.join("；")))
+    }
+}
+
+// ---------------- 关键变量一键修复 ----------------
+/// 设置 JAVA_HOME / GOROOT（用户级）并确保 PATH 含 %VAR%\bin。
+/// 目标目录与关键可执行文件存在性校验后才写；单次备份 + 广播。
+pub fn fix_runtime_env(key: &str, dir: &str) -> Result<String, String> {
+    let (var_name, exe) = match key {
+        "java" => ("JAVA_HOME", "java.exe"),
+        "go" => ("GOROOT", "go.exe"),
+        _ => return Err(format!("不支持一键修复的环境：{key}")),
+    };
+    let root = Path::new(dir.trim());
+    if !root.is_dir() {
+        return Err(format!("目录不存在：{dir}"));
+    }
+    if !root.join("bin").join(exe).exists() {
+        return Err(format!("{dir} 下没有 bin\\{exe}，不像有效的安装目录，拒绝写入"));
+    }
+    let backup = backup_env_vars()?;
+    let _ = &backup;
+    #[cfg(windows)]
+    {
+        set_env_var_internal("user", var_name, Some(dir.trim()))?;
+        // PATH 补 %VAR%\bin（已存在则不重复添加）
+        let vars = get_env_vars()?;
+        let user_path = vars.iter()
+            .find(|v| v.scope == "user" && v.name.eq_ignore_ascii_case("Path"))
+            .map(|v| v.value.clone()).unwrap_or_default();
+        let needle = format!("%{var_name}%\\bin");
+        if !user_path.to_lowercase().contains(&needle.to_lowercase()) {
+            let new_path = if user_path.trim().is_empty() {
+                needle.clone()
+            } else {
+                format!("{needle};{user_path}")
+            };
+            set_env_var_internal("user", "Path", Some(&new_path))?;
+        }
+        win_env::broadcast_change();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = var_name;
+        return Err("关键变量修复仅支持 Windows。".into());
+    }
+    log_history_ex("修复关键变量", &format!("{var_name}={}", dir.trim()),
+                   Some(&backup_id_from_path(&backup)));
+    Ok(format!("已设置 {var_name}={}，并确保用户 PATH 含 %{var_name}%\\bin（写入前已自动备份，新开终端生效）", dir.trim()))
 }

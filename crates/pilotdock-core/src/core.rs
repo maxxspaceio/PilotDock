@@ -20,6 +20,9 @@ pub struct InstalledApp {
     pub source: String, // HKLM / HKLM-WOW6432 / HKCU
     pub system_component: bool,
     pub category: String,
+    /// Store/UWP 包全名（仅 source="Store"）；旧缓存无此字段，serde 默认空串
+    #[serde(default)]
+    pub package_full_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -555,6 +558,208 @@ pub fn dedupe_apps(apps: Vec<InstalledApp>) -> Vec<InstalledApp> {
     out
 }
 
+// ---------- Store/UWP ----------
+/// 包全名白名单校验：只允许字母数字与 . _ -，防 PowerShell 命令注入
+pub fn validate_package_full_name(full: &str) -> bool {
+    !full.is_empty() && full.len() <= 200
+        && full.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && full.contains('_')
+}
+
+/// winget 包 ID 白名单校验
+pub fn validate_winget_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 120
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        && id.contains('.')
+}
+
+/// Microsoft.WindowsCalculator -> Windows Calculator；Microsoft.ZuneMusic -> Zune Music
+pub fn prettify_store_name(name: &str) -> String {
+    let tail = name.rsplit('.').next().unwrap_or(name);
+    let mut out = String::new();
+    let chars: Vec<char> = tail.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if i > 0 && c.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).map(|n| n.is_ascii_lowercase()).unwrap_or(false);
+            if prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_lower {
+                out.push(' ');
+            }
+        }
+        out.push(*c);
+    }
+    if out.trim().is_empty() { name.to_string() } else { out }
+}
+
+/// 从证书 DN 提取发布者：CN=Microsoft Corporation, O=Microsoft Corporation, ...
+pub fn publisher_from_dn(dn: &str) -> String {
+    for key in ["O=", "CN="] {
+        for part in dn.split(',') {
+            let part = part.trim();
+            if let Some(v) = part.strip_prefix(key) {
+                let v = v.trim().trim_matches('"');
+                if !v.is_empty() { return v.to_string(); }
+            }
+        }
+    }
+    dn.trim().to_string()
+}
+
+/// 包全名 -> 包族名：Name_Version_Arch__PublisherHash -> Name_PublisherHash
+pub fn package_family_name(full: &str) -> String {
+    let parts: Vec<&str> = full.split('_').collect();
+    if parts.len() >= 2 {
+        format!("{}_{}", parts[0], parts[parts.len() - 1])
+    } else {
+        full.to_string()
+    }
+}
+
+/// 解析 Get-AppxPackage 的 ConvertTo-Json 输出（对象或数组）。
+/// 过滤框架包与资源包；系统签名包标记 system_component 默认隐藏。
+pub fn parse_appx_json(json_text: &str) -> Vec<InstalledApp> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_text.trim()) else { return Vec::new() };
+    let items: Vec<serde_json::Value> = match v {
+        serde_json::Value::Array(a) => a,
+        serde_json::Value::Object(_) => vec![v],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let get = |k: &str| item[k].as_str().unwrap_or("").to_string();
+        let name = get("Name");
+        let full = get("PackageFullName");
+        if name.is_empty() || !validate_package_full_name(&full) { continue; }
+        if item["IsFramework"].as_bool() == Some(true) { continue; }
+        if item["IsResourcePackage"].as_bool() == Some(true) { continue; }
+        let signature = get("SignatureKind");
+        let publisher = publisher_from_dn(&get("Publisher"));
+        let display = prettify_store_name(&name);
+        out.push(InstalledApp {
+            id: format!("Store:{full}"),
+            category: classify(&display, &publisher).to_string(),
+            name: display,
+            version: get("Version"),
+            publisher,
+            install_date: String::new(),
+            estimated_size_kb: 0,
+            install_location: get("InstallLocation"),
+            uninstall_command: String::new(),
+            quiet_uninstall_command: String::new(),
+            display_icon: String::new(),
+            url: String::new(),
+            source: "Store".into(),
+            system_component: signature.eq_ignore_ascii_case("System"),
+            package_full_name: full,
+        });
+    }
+    out
+}
+
+// ---------- 图标 ----------
+/// 解析 DisplayIcon 值："C:\path\app.exe",0 / C:\path\app.ico / %SystemRoot%\...（环境变量展开在平台层）
+pub fn parse_display_icon(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() { return String::new(); }
+    if let Some(rest) = raw.strip_prefix('"') {
+        if let Some(end) = rest.find('"') { return rest[..end].to_string(); }
+    }
+    // 无引号：去掉尾部 ,<索引>（索引可为负数）
+    if let Some(pos) = raw.rfind(',') {
+        let tail = raw[pos + 1..].trim();
+        if tail.parse::<i32>().is_ok() {
+            return raw[..pos].trim().trim_matches('"').to_string();
+        }
+    }
+    raw.trim_matches('"').to_string()
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+/// RGBA 像素 -> PNG 字节（zlib stored 块，无压缩依赖；图标小图体积可接受）
+pub fn png_encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize { return None; }
+    // 每行前加 filter 字节 0
+    let stride = (width * 4) as usize;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0u8);
+        raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+    // zlib: 0x78 0x01 + stored blocks + adler32
+    let mut zlib = vec![0x78u8, 0x01];
+    for (i, chunk) in raw.chunks(65535).enumerate() {
+        let last = (i + 1) * 65535 >= raw.len();
+        zlib.push(if last { 1 } else { 0 });
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_data = kind.to_vec();
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    }
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8bit RGBA
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    Some(png)
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// 图标缓存键：源路径 + 文件大小 + 修改时间，应用更新后自动失效
+pub fn icon_cache_key(path: &str, size: u64, mtime_secs: i64) -> String {
+    // FNV-1a 64
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in format!("{}|{}|{}", path.to_lowercase(), size, mtime_secs).bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,10 +889,64 @@ mod tests {
             install_date: "".into(), estimated_size_kb: 0, install_location: loc.into(),
             uninstall_command: "".into(), quiet_uninstall_command: "".into(), display_icon: "".into(),
             url: "".into(), source: "HKLM".into(), system_component: false, category: "其他".into(),
+            package_full_name: String::new(),
         };
         let out = dedupe_apps(vec![mk("App", "C:\\App"), mk("App", "C:\\App"), mk("", "C:\\X"), mk("Other", "")]);
         assert_eq!(out.len(), 2);
         assert_eq!(guess_dir_kind("C:\\Users\\a\\AppData\\Local\\App\\Cache", "local"), "缓存");
         assert_eq!(guess_dir_kind("C:\\Users\\a\\AppData\\Roaming\\Code", "roaming"), "配置");
+    }
+    #[test]
+    fn store_appx_parsing() {
+        let json = r#"[
+          {"Name":"Microsoft.WindowsCalculator","PackageFullName":"Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe","Publisher":"CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond","Version":"11.2405.2.0","InstallLocation":"C:\\Program Files\\WindowsApps\\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe","IsFramework":false,"SignatureKind":"Store"},
+          {"Name":"Microsoft.NET.Native.Framework.2.2","PackageFullName":"Microsoft.NET.Native.Framework.2.2_2.2.29512.0_x64__8wekyb3d8bbwe","Publisher":"CN=Microsoft Corporation","Version":"2.2.29512.0","InstallLocation":"C:\\x","IsFramework":true,"SignatureKind":"Store"},
+          {"Name":"Microsoft.Windows.ShellExperienceHost","PackageFullName":"Microsoft.Windows.ShellExperienceHost_10.0.0.0_neutral__cw5n1h2txyewy","Publisher":"CN=Microsoft Windows, O=Microsoft Corporation","Version":"10.0.0.0","InstallLocation":"C:\\y","IsFramework":false,"SignatureKind":"System"}
+        ]"#;
+        let apps = parse_appx_json(json);
+        assert_eq!(apps.len(), 2, "framework package filtered");
+        assert_eq!(apps[0].name, "Windows Calculator");
+        assert_eq!(apps[0].publisher, "Microsoft Corporation");
+        assert_eq!(apps[0].source, "Store");
+        assert!(!apps[0].system_component);
+        assert!(apps[1].system_component, "system signature hidden by default");
+        assert_eq!(package_family_name(&apps[0].package_full_name),
+                   "Microsoft.WindowsCalculator_8wekyb3d8bbwe");
+        assert!(parse_appx_json("not json").is_empty());
+        assert!(parse_appx_json("{}").is_empty());
+        assert_eq!(prettify_store_name("Microsoft.ZuneMusic"), "Zune Music");
+        assert_eq!(publisher_from_dn("CN=Foo, O=Bar Inc"), "Bar Inc");
+    }
+
+    #[test]
+    fn injection_guards() {
+        assert!(validate_package_full_name("Microsoft.WindowsCalculator_11.0_x64__8wekyb3d8bbwe"));
+        assert!(!validate_package_full_name("a; Remove-AppxPackage *"));
+        assert!(!validate_package_full_name("$(evil)_x"));
+        assert!(!validate_package_full_name(""));
+        assert!(validate_winget_id("Docker.DockerDesktop"));
+        assert!(validate_winget_id("Microsoft.DotNet.SDK.9"));
+        assert!(!validate_winget_id("Docker; rm -rf"));
+        assert!(!validate_winget_id("nodot"));
+    }
+
+    #[test]
+    fn icon_helpers() {
+        assert_eq!(parse_display_icon("\"C:\\Program Files\\App\\app.exe\",0"), "C:\\Program Files\\App\\app.exe");
+        assert_eq!(parse_display_icon("C:\\App\\app.ico"), "C:\\App\\app.ico");
+        assert_eq!(parse_display_icon("C:\\App\\app.exe,-1"), "C:\\App\\app.exe");
+        assert_eq!(parse_display_icon(""), "");
+        // PNG: 2x2 RGBA
+        let px: Vec<u8> = vec![255,0,0,255, 0,255,0,255, 0,0,255,255, 0,0,0,0];
+        let png = png_encode_rgba(2, 2, &px).unwrap();
+        assert_eq!(&png[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
+        assert!(png_encode_rgba(2, 2, &[0u8; 3]).is_none());
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert_eq!(base64_encode(b"M"), "TQ==");
+        assert_ne!(icon_cache_key("C:\\a.exe", 10, 1), icon_cache_key("C:\\a.exe", 11, 1));
+        assert_eq!(icon_cache_key("C:\\A.EXE", 10, 1), icon_cache_key("c:\\a.exe", 10, 1));
     }
 }

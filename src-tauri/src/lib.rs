@@ -144,6 +144,46 @@ async fn write_cache(name: String, value: serde_json::Value) -> Result<(), Strin
     blocking(move || platform::write_cache(&name, &value)).await
 }
 
+#[tauri::command]
+async fn uninstall_store_app(package_full_name: String) -> Result<String, String> {
+    blocking(move || platform::uninstall_store_app(&package_full_name)).await
+}
+
+#[tauri::command]
+async fn upgrade_app(winget_id: String) -> Result<String, String> {
+    blocking(move || platform::winget_upgrade(&winget_id)).await
+}
+
+#[tauri::command]
+async fn open_path(path: String, select: bool) -> Result<(), String> {
+    blocking(move || platform::open_path(&path, select)).await
+}
+
+#[tauri::command]
+async fn open_url(url: String) -> Result<(), String> {
+    blocking(move || platform::open_url(&url)).await
+}
+
+#[tauri::command]
+async fn get_app_icon(display_icon: String, install_location: String) -> String {
+    blocking(move || platform::get_app_icon(&display_icon, &install_location)).await
+}
+
+#[tauri::command]
+async fn export_env_file(format: String) -> Result<String, String> {
+    blocking(move || platform::export_env_file(&format)).await
+}
+
+#[tauri::command]
+async fn import_env_vars(scope: String, entries: Vec<(String, String)>) -> Result<String, String> {
+    blocking(move || platform::import_env_vars(&scope, &entries)).await
+}
+
+#[tauri::command]
+async fn fix_runtime_env(key: String, dir: String) -> Result<String, String> {
+    blocking(move || platform::fix_runtime_env(&key, &dir)).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
