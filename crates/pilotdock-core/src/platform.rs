@@ -128,18 +128,23 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
 }
 
 // ---------------- 关联文件夹 ----------------
+/// 目录大小：迭代栈遍历 + DirEntry.file_type（不再对每条目额外 stat），
+/// 条目预算上限防止超大目录拖死扫描（结果为估算下限）。
 fn dir_size(path: &Path, budget: &mut u64) -> u64 {
     let mut total = 0u64;
-    let Ok(entries) = std::fs::read_dir(path) else { return 0 };
-    for e in entries.filter_map(|r| r.ok()) {
-        if *budget == 0 { break; }
-        *budget -= 1;
-        let p = e.path();
-        if p.is_dir() {
-            if e.file_type().map(|t| t.is_symlink()).unwrap_or(false) { continue; }
-            total += dir_size(&p, budget);
-        } else if let Ok(m) = e.metadata() {
-            total += m.len();
+    let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.filter_map(|r| r.ok()) {
+            if *budget == 0 { return total; }
+            *budget -= 1;
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() { continue; }
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if let Ok(m) = e.metadata() {
+                total += m.len();
+            }
         }
     }
     total
@@ -152,6 +157,8 @@ pub fn scan_assoc(app: &InstalledApp) -> Vec<AssocPath> {
         let base = icon.rsplit(['\\', '/']).next().unwrap_or("");
         base.trim_end_matches(".exe").trim_end_matches(",0").to_string()
     };
+    let scorer = AssocScorer::new(&app.name, &app.publisher, &exe_stem);
+    let child_scorer = AssocScorer::new(&app.name, "", &exe_stem);
     let mut out: Vec<AssocPath> = Vec::new();
     let push = |path: String, kind: &str, conf: f64, reason: String, shared: bool, out: &mut Vec<AssocPath>| {
         if out.iter().any(|a: &AssocPath| normalize_win_path(&a.path) == normalize_win_path(&path)) { return; }
@@ -182,10 +189,10 @@ pub fn scan_assoc(app: &InstalledApp) -> Vec<AssocPath> {
             let p = e.path();
             if !p.is_dir() { continue; }
             let dir_name = e.file_name().to_string_lossy().to_string();
-            if root_kind == "home" && !dir_name.starts_with('.') && score_assoc_dir(&app.name, &app.publisher, &exe_stem, &dir_name).map(|(c, _, _)| c < 0.8).unwrap_or(true) {
+            if root_kind == "home" && !dir_name.starts_with('.') && scorer.score(&dir_name).map(|(c, _, _)| c < 0.8).unwrap_or(true) {
                 continue; // 用户目录只收高置信或隐藏目录，避免误报 Documents 等
             }
-            if let Some((conf, reason, shared)) = score_assoc_dir(&app.name, &app.publisher, &exe_stem, &dir_name) {
+            if let Some((conf, reason, shared)) = scorer.score(&dir_name) {
                 let kind = guess_dir_kind(&p.to_string_lossy(), root_kind);
                 push(p.to_string_lossy().to_string(), kind, conf, reason.clone(), shared, &mut out);
                 // 共享发布者目录下再找应用子目录（高置信）
@@ -194,7 +201,7 @@ pub fn scan_assoc(app: &InstalledApp) -> Vec<AssocPath> {
                         for c in children.filter_map(|r| r.ok()) {
                             if !c.path().is_dir() { continue; }
                             let cn = c.file_name().to_string_lossy().to_string();
-                            if let Some((cconf, creason, _)) = score_assoc_dir(&app.name, "", &exe_stem, &cn) {
+                            if let Some((cconf, creason, _)) = child_scorer.score(&cn) {
                                 if cconf >= 0.7 {
                                     let kind2 = guess_dir_kind(&c.path().to_string_lossy(), root_kind);
                                     push(c.path().to_string_lossy().to_string(), kind2, cconf,

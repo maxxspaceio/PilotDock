@@ -18,7 +18,16 @@ fn main() {
             if score_assoc_dir("Docker Desktop", "Docker Inc.", "Docker Desktop", d).is_some() { hits += 1; }
         }
     }
-    println!("score_assoc_dir 20000 calls: {:?} (hits={hits})", t.elapsed());
+    println!("score_assoc_dir 20000 calls (per-call normalize): {:?} (hits={hits})", t.elapsed());
+    let scorer = AssocScorer::new("Docker Desktop", "Docker Inc.", "Docker Desktop");
+    let t = Instant::now();
+    let mut hits = 0;
+    for _ in 0..10 {
+        for d in &dirs {
+            if scorer.score(d).is_some() { hits += 1; }
+        }
+    }
+    println!("AssocScorer 20000 calls (precomputed): {:?} (hits={hits})", t.elapsed());
 
     // 2) 关联扫描全流程：合成 AppData 树（300 目录 × 50 文件）
     let base = std::env::temp_dir().join("pilotdock-bench-tree");

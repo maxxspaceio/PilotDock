@@ -324,47 +324,78 @@ pub fn name_tokens(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// 对一个候选目录名打分。返回 (confidence, reason, shared)
+/// 关联目录打分器：应用名/发布者/token 的归一化只算一次，扫描几百个候选目录时复用。
+pub struct AssocScorer {
+    app_name: String,
+    publisher: String,
+    exe_stem: String,
+    app_norm: String,
+    pub_norm: String,
+    exe_norm: String,
+    tokens: Vec<String>,
+    token_norms: Vec<String>,
+}
+
+impl AssocScorer {
+    pub fn new(app_name: &str, publisher: &str, exe_stem: &str) -> Self {
+        let tokens = name_tokens(app_name);
+        Self {
+            app_name: app_name.to_string(),
+            publisher: publisher.to_string(),
+            exe_stem: exe_stem.to_string(),
+            app_norm: normalize_name(app_name),
+            pub_norm: normalize_name(publisher),
+            exe_norm: normalize_name(exe_stem),
+            token_norms: tokens.iter().map(|t| normalize_name(t)).collect(),
+            tokens,
+        }
+    }
+
+    /// 对一个候选目录名打分。返回 (confidence, reason, shared)
+    pub fn score(&self, dir_name: &str) -> Option<(f64, String, bool)> {
+        let dir_norm = normalize_name(dir_name);
+        if dir_norm.is_empty() { return None; }
+        let (app_norm, pub_norm, exe_norm) = (&self.app_norm, &self.pub_norm, &self.exe_norm);
+
+        // 共享发布者目录：目录名 == 发布者且发布者是大型共享厂商
+        let shared = SHARED_PUBLISHERS.iter().any(|s| normalize_name(s) == dir_norm)
+            || (!pub_norm.is_empty() && dir_norm == *pub_norm && SHARED_PUBLISHERS.iter().any(|s| pub_norm.contains(&normalize_name(s))));
+
+        if !app_norm.is_empty() && dir_norm == *app_norm {
+            return Some((0.92, format!("目录名与应用名「{}」完全一致", self.app_name), shared));
+        }
+        if !exe_norm.is_empty() && exe_norm.len() >= 3 && dir_norm == *exe_norm {
+            return Some((0.88, format!("目录名与可执行文件名「{}」一致", self.exe_stem), shared));
+        }
+        // 共享发布者目录本身（如 Google/Microsoft）优先降置信，不被关键词匹配抬高
+        if shared && SHARED_PUBLISHERS.iter().any(|x| normalize_name(x) == dir_norm) {
+            return Some((0.35, format!("目录名与发布者「{}」一致，但该发布者旗下有多个产品，可能是共享目录", self.publisher), true));
+        }
+        // 应用名 token 全部出现在目录名中
+        if !self.tokens.is_empty() && self.token_norms.iter().all(|t| dir_norm.contains(t.as_str())) {
+            let conf = if self.tokens.len() >= 2 { 0.82 } else { 0.7 };
+            return Some((conf, format!("目录名包含应用名关键词「{}」", self.tokens.join(" ")), shared));
+        }
+        if self.tokens.len() >= 2 && self.tokens.iter().zip(&self.token_norms).any(|(t, tn)| tn == &dir_norm && t.len() >= 4) {
+            return Some((0.75, format!("目录名与应用名首要关键词「{dir_name}」一致"), shared));
+        }
+        if !app_norm.is_empty() && app_norm.len() >= 5 && dir_norm.contains(app_norm.as_str()) {
+            return Some((0.78, "目录名包含完整应用名".into(), shared));
+        }
+        if !pub_norm.is_empty() && dir_norm == *pub_norm {
+            // 仅发布者匹配：低置信，共享厂商再降
+            let conf = if shared { 0.35 } else { 0.55 };
+            return Some((conf, format!("目录名与发布者「{}」一致{}",
+                self.publisher,
+                if shared { "，但该发布者旗下有多个产品，可能是共享目录" } else { "" }), shared));
+        }
+        None
+    }
+}
+
+/// 对一个候选目录名打分（单次调用便捷入口；批量扫描请用 AssocScorer 复用预计算）。
 pub fn score_assoc_dir(app_name: &str, publisher: &str, exe_stem: &str, dir_name: &str) -> Option<(f64, String, bool)> {
-    let dir_norm = normalize_name(dir_name);
-    let app_norm = normalize_name(app_name);
-    let pub_norm = normalize_name(publisher);
-    let exe_norm = normalize_name(exe_stem);
-    if dir_norm.is_empty() { return None; }
-
-    // 共享发布者目录：目录名 == 发布者且发布者是大型共享厂商
-    let shared = SHARED_PUBLISHERS.iter().any(|s| normalize_name(s) == dir_norm)
-        || (!pub_norm.is_empty() && dir_norm == pub_norm && SHARED_PUBLISHERS.iter().any(|s| pub_norm.contains(&normalize_name(s))));
-
-    if !app_norm.is_empty() && dir_norm == app_norm {
-        return Some((0.92, format!("目录名与应用名「{app_name}」完全一致"), shared));
-    }
-    if !exe_norm.is_empty() && exe_norm.len() >= 3 && dir_norm == exe_norm {
-        return Some((0.88, format!("目录名与可执行文件名「{exe_stem}」一致"), shared));
-    }
-    // 共享发布者目录本身（如 Google/Microsoft）优先降置信，不被关键词匹配抬高
-    if shared && SHARED_PUBLISHERS.iter().any(|x| normalize_name(x) == dir_norm) {
-        return Some((0.35, format!("目录名与发布者「{publisher}」一致，但该发布者旗下有多个产品，可能是共享目录"), true));
-    }
-    // 应用名 token 全部出现在目录名中
-    let tokens = name_tokens(app_name);
-    if !tokens.is_empty() && tokens.iter().all(|t| dir_norm.contains(&normalize_name(t))) {
-        let conf = if tokens.len() >= 2 { 0.82 } else { 0.7 };
-        return Some((conf, format!("目录名包含应用名关键词「{}」", tokens.join(" ")), shared));
-    }
-    if tokens.len() >= 2 && tokens.iter().any(|t| normalize_name(t) == dir_norm && t.len() >= 4) {
-        return Some((0.75, format!("目录名与应用名首要关键词「{dir_name}」一致"), shared));
-    }
-    if !app_norm.is_empty() && app_norm.len() >= 5 && dir_norm.contains(&app_norm) {
-        return Some((0.78, "目录名包含完整应用名".into(), shared));
-    }
-    if !pub_norm.is_empty() && dir_norm == pub_norm {
-        // 仅发布者匹配：低置信，共享厂商再降
-        let conf = if shared { 0.35 } else { 0.55 };
-        return Some((conf, format!("目录名与发布者「{publisher}」一致{}",
-            if shared { "，但该发布者旗下有多个产品，可能是共享目录" } else { "" }), shared));
-    }
-    None
+    AssocScorer::new(app_name, publisher, exe_stem).score(dir_name)
 }
 
 pub fn guess_dir_kind(path: &str, root_kind: &str) -> &'static str {
