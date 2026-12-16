@@ -20,6 +20,8 @@ jobs:
       - run: pnpm install --no-frozen-lockfile
       - name: Frontend tests (vitest)
         run: pnpm test
+      - name: Tauri contract check (frontend invoke vs Rust commands)
+        run: node scripts/check-contract.mjs
       - name: Rust unit tests
         run: cargo test --manifest-path crates/pilotdock-core/Cargo.toml
       - name: Build NSIS installer
