@@ -308,13 +308,49 @@ pub fn scan_assoc(app: &InstalledApp) -> Vec<AssocPath> {
             }
         }
     }
-    // 目录大小并行计算：每个目录独立线程 + 条目预算上限，互不拖累
+    // 内置规则库：命中且路径真实存在才加入（通配模板先解析为真实
+    // 目录）；与启发式结果按规范化路径合并去重，规则优先。规则路径
+    // 同样过黑名单（assoc_path_for_rule_candidate 内重算 deletable）。
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let program_data = std::env::var("PROGRAMDATA").unwrap_or_default();
+    let env = AssocEnv {
+        appdata: &appdata,
+        local_appdata: &local_appdata,
+        program_data: &program_data,
+        home: &home,
+    };
+    let mut rule_paths: Vec<AssocPath> = Vec::new();
+    for candidate in rule_assoc_candidates(&app.name, &app.publisher, &env) {
+        if candidate.path.contains('*') {
+            let parent = candidate.path.rfind('\\')
+                .map(|pos| candidate.path[..pos].to_string()).unwrap_or_default();
+            let dir_names: Vec<String> = std::fs::read_dir(&parent)
+                .map(|entries| entries.filter_map(|r| r.ok())
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect())
+                .unwrap_or_default();
+            for resolved in resolve_wildcard_template(&candidate.path, &dir_names) {
+                rule_paths.push(assoc_path_for_rule_candidate(&candidate, &resolved, &home));
+            }
+        } else if Path::new(&candidate.path).exists() {
+            rule_paths.push(assoc_path_for_rule_candidate(&candidate, &candidate.path, &home));
+        }
+    }
+    out = merge_assoc_paths(out, rule_paths);
+
+    // 目录大小并行计算：每个目录独立线程 + 条目预算上限，互不拖累；
+    // 规则库含单个文件（如 .gitconfig），按文件大小计。
     std::thread::scope(|scope| {
         for item in out.iter_mut() {
             scope.spawn(move || {
-                let mut budget = 20000u64;
-                if Path::new(&item.path).exists() {
-                    item.size_bytes = dir_size(Path::new(&item.path), &mut budget);
+                let path = Path::new(&item.path);
+                if path.is_file() {
+                    item.size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                } else if path.exists() {
+                    let mut budget = 20000u64;
+                    item.size_bytes = dir_size(path, &mut budget);
                 }
             });
         }
@@ -474,7 +510,7 @@ pub struct RuntimeDef {
 pub const RUNTIMES: &[RuntimeDef] = &[
     RuntimeDef { key: "java", label: "Java (Temurin JDK)", cmd: "java", args: &["-version"], env_var: "JAVA_HOME",
         winget_id: "EclipseAdoptium.Temurin.21.JDK",
-        latest_url: "https://api.adoptium.net/v3/info/available_releases", latest_source: "Adoptium 官方 API" },
+        latest_url: "https://api.adoptium.net/v3/info/available_releases", latest_source: "Adoptium 官方 API（最新 LTS + 同主版本最新 GA 精确版本）" },
     RuntimeDef { key: "python", label: "Python", cmd: "python", args: &["--version"], env_var: "",
         winget_id: "Python.Python.3.13",
         latest_url: "https://endoflife.date/api/python.json", latest_source: "endoflife.date（Python 官方生命周期数据）" },
@@ -614,38 +650,125 @@ fn http_get(url: &str) -> Result<String, String> {
     resp.body_mut().read_to_string().map_err(|e| format!("读取官方源响应失败：{e}"))
 }
 
+/// 单个运行时的官方源请求结果。Java 需要两个 Adoptium 请求：
+/// available_releases 取最新 LTS 主版本，feature_releases 取与本机
+/// 同主版本的最新 GA 精确版本；两者在 Java 线程内再并行，总耗时仍
+/// 受单请求 8s 超时约束，不新增阻塞。
+enum LatestFetch {
+    Simple(Result<String, String>),
+    Java {
+        lts: Result<String, String>,
+        exact: Option<Result<String, String>>,
+    },
+}
+
+fn fetch_java_latest(def: &RuntimeDef, local_version: &str) -> LatestFetch {
+    let feature = java_feature_version(local_version);
+    std::thread::scope(|scope| {
+        let lts_handle = scope.spawn(move || http_get(def.latest_url));
+        let exact_handle = feature.map(|major| {
+            scope.spawn(move || http_get(&adoptium_feature_latest_url(major)))
+        });
+        LatestFetch::Java {
+            lts: lts_handle.join()
+                .unwrap_or_else(|_| Err("官方源请求线程异常".to_string())),
+            exact: exact_handle.map(|h| h.join()
+                .unwrap_or_else(|_| Err("官方源请求线程异常".to_string()))),
+        }
+    })
+}
+
 pub fn check_runtime_latest() -> Vec<RuntimeInfo> {
     let mut infos = detect_runtimes();
+    let local_versions: Vec<String> = infos.iter().map(|i| i.version.clone()).collect();
     // 7 个官方源并行请求：总耗时 ≈ 最慢一个（≤8s），而非逐个串行累加
-    let bodies: Vec<Result<String, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = RUNTIMES.iter()
-            .map(|def| scope.spawn(move || http_get(def.latest_url)))
+    let fetches: Vec<LatestFetch> = std::thread::scope(|scope| {
+        let handles: Vec<_> = RUNTIMES.iter().zip(local_versions.iter())
+            .map(|(def, local)| scope.spawn(move || {
+                if def.key == "java" {
+                    fetch_java_latest(def, local)
+                } else {
+                    LatestFetch::Simple(http_get(def.latest_url))
+                }
+            }))
             .collect();
         handles.into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("官方源请求线程异常".to_string())))
+            .map(|h| h.join().unwrap_or_else(|_| {
+                LatestFetch::Simple(Err("官方源请求线程异常".to_string()))
+            }))
             .collect()
     });
-    for ((info, def), body) in infos.iter_mut().zip(RUNTIMES.iter()).zip(bodies) {
-        match body {
-            Ok(body) => {
-                let latest = match def.key {
-                    "java" => parse_adoptium_lts(&body),
-                    "python" => parse_python_latest(&body),
-                    "node" => parse_node_latest(&body),
-                    "go" => parse_go_latest(&body),
-                    "rust" => parse_rust_latest(&body),
-                    "dotnet" => parse_dotnet_latest(&body),
-                    "git" => parse_git_latest(&body),
-                    _ => None,
-                };
-                match latest {
-                    Some(v) => info.latest = v,
-                    None => info.latest_error = "官方源响应无法解析，未编造版本号".into(),
+    for ((info, def), fetch) in infos.iter_mut().zip(RUNTIMES.iter()).zip(fetches) {
+        match fetch {
+            LatestFetch::Simple(body) => {
+                match body {
+                    Ok(body) => {
+                        let latest = match def.key {
+                            "python" => parse_python_latest(&body),
+                            "node" => parse_node_latest(&body),
+                            "go" => parse_go_latest(&body),
+                            "rust" => parse_rust_latest(&body),
+                            "dotnet" => parse_dotnet_latest(&body),
+                            "git" => parse_git_latest(&body),
+                            _ => None,
+                        };
+                        match latest {
+                            Some(v) => info.latest = v,
+                            None => info.latest_error = "官方源响应无法解析，未编造版本号".into(),
+                        }
+                    }
+                    Err(e) => info.latest_error = e,
                 }
+                info.status = runtime_status(&info.version, &info.latest).to_string();
             }
-            Err(e) => info.latest_error = e,
+            LatestFetch::Java { lts, exact } => {
+                let mut errors: Vec<String> = Vec::new();
+                let lts_major = match lts {
+                    Ok(body) => match parse_adoptium_lts_major(&body) {
+                        Some(m) => Some(m),
+                        None => {
+                            errors.push("Adoptium LTS 响应无法解析，未编造版本号".into());
+                            None
+                        }
+                    },
+                    Err(e) => { errors.push(e); None }
+                };
+                let exact_latest = match exact {
+                    Some(Ok(body)) => {
+                        let parsed = java_feature_version(&info.version)
+                            .and_then(|major| parse_adoptium_feature_latest(&body, major));
+                        if parsed.is_none() {
+                            errors.push(if lts_major.is_some() {
+                                "Adoptium 同主版本精确版本响应无法解析，已降级为 LTS 主版本判定".into()
+                            } else {
+                                "Adoptium 同主版本精确版本响应无法解析，未编造版本号".into()
+                            });
+                        }
+                        parsed
+                    }
+                    Some(Err(e)) => {
+                        errors.push(if lts_major.is_some() {
+                            format!("同主版本精确版本获取失败，已降级为 LTS 主版本判定：{e}")
+                        } else {
+                            e
+                        });
+                        None
+                    }
+                    None => None,
+                };
+                let assessment = assess_java_latest(
+                    &info.version, lts_major, exact_latest.as_deref());
+                info.latest = assessment.latest;
+                info.status = assessment.status.to_string();
+                if let Some(note) = assessment.note {
+                    // 精确版本已在 errors 中说明降级时不重复堆叠同一意思
+                    if !errors.iter().any(|e| e.contains("降级")) {
+                        errors.push(note);
+                    }
+                }
+                info.latest_error = errors.join("；");
+            }
         }
-        info.status = runtime_status(&info.version, &info.latest).to_string();
     }
     infos
 }

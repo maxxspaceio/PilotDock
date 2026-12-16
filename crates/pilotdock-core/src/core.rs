@@ -414,6 +414,349 @@ pub fn guess_dir_kind(path: &str, root_kind: &str) -> &'static str {
     }
 }
 
+// ---------- 关联文件夹内置规则库 ----------
+// 静态表（不读外部文件，避免运行时路径问题）。只收录确切知道的 Windows
+// 关联路径，宁缺毋滥。模板占位符：{APPDATA} {LOCALAPPDATA} {PROGRAMDATA}
+// {HOME}；末段可带单个尾随 * 通配版本化目录名（如 JetBrains 的
+// IntelliJIdea2024.2），由平台层列目录解析。check_by_default 只给缓存与
+// 轻量配置；含聊天记录/浏览器资料/容器数据等用户内容的目录即使置信高
+// 也默认不勾选。shared 目录（多产品共用）降置信且永不默认勾选。
+#[derive(Debug, Clone, Copy)]
+pub struct AssocRulePath {
+    pub template: &'static str,
+    pub kind: &'static str, // 配置/缓存/数据/日志
+    pub confidence: f64,
+    pub shared: bool,
+    pub check_by_default: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AssocRule {
+    pub app: &'static str,
+    /// 应用名关键词（token 序列匹配，见 rule_name_matches）
+    pub name_keys: &'static [&'static str],
+    /// 发布者关键词；非空时发布者非空则必须命中（发布者为空时放行，靠应用名）
+    pub publisher_keys: &'static [&'static str],
+    /// 命中任一则整条规则不适用（如 Insiders/Canary 版数据目录不同）
+    pub exclude_keys: &'static [&'static str],
+    pub paths: &'static [AssocRulePath],
+}
+
+const fn rp(template: &'static str, kind: &'static str, confidence: f64,
+            shared: bool, check_by_default: bool) -> AssocRulePath {
+    AssocRulePath { template, kind, confidence, shared, check_by_default }
+}
+
+const fn rule(app: &'static str, name_keys: &'static [&'static str],
+              publisher_keys: &'static [&'static str], exclude_keys: &'static [&'static str],
+              paths: &'static [AssocRulePath]) -> AssocRule {
+    AssocRule { app, name_keys, publisher_keys, exclude_keys, paths }
+}
+
+/// JetBrains 系：版本化配置/缓存目录（通配）+ 全家桶共享父目录（shared）。
+macro_rules! jetbrains_rule {
+    ($app:literal, $key:literal, $dir:literal) => {
+        rule($app, &[$key], &["jetbrains"], &[], &[
+            rp(concat!("{APPDATA}\\JetBrains\\", $dir, "*"), "配置", 0.94, false, true),
+            rp(concat!("{LOCALAPPDATA}\\JetBrains\\", $dir, "*"), "缓存", 0.92, false, true),
+            rp("{APPDATA}\\JetBrains", "配置", 0.45, true, false),
+            rp("{LOCALAPPDATA}\\JetBrains", "缓存", 0.45, true, false),
+        ])
+    };
+}
+
+pub const ASSOC_RULES: &[AssocRule] = &[
+    rule("Visual Studio Code", &["visual studio code"], &["microsoft"], &["insiders"], &[
+        rp("{APPDATA}\\Code", "配置", 0.95, false, true),
+        rp("{HOME}\\.vscode", "数据", 0.93, false, true),
+    ]),
+    rule("Cursor", &["cursor"], &["anysphere", "cursor"], &[], &[
+        rp("{APPDATA}\\Cursor", "配置", 0.94, false, true),
+        rp("{HOME}\\.cursor", "数据", 0.92, false, true),
+    ]),
+    jetbrains_rule!("IntelliJ IDEA", "intellij idea", "IntelliJIdea"),
+    jetbrains_rule!("PyCharm", "pycharm", "PyCharm"),
+    jetbrains_rule!("WebStorm", "webstorm", "WebStorm"),
+    jetbrains_rule!("PhpStorm", "phpstorm", "PhpStorm"),
+    jetbrains_rule!("GoLand", "goland", "GoLand"),
+    jetbrains_rule!("Rider", "rider", "Rider"),
+    jetbrains_rule!("CLion", "clion", "CLion"),
+    jetbrains_rule!("DataGrip", "datagrip", "DataGrip"),
+    jetbrains_rule!("RustRover", "rustrover", "RustRover"),
+    rule("Android Studio", &["android studio"], &["google"], &[], &[
+        rp("{APPDATA}\\Google\\AndroidStudio*", "配置", 0.94, false, true),
+        rp("{LOCALAPPDATA}\\Google\\AndroidStudio*", "缓存", 0.92, false, true),
+    ]),
+    rule("Git", &["git"], &["git"], &["credential", "lfs"], &[
+        rp("{HOME}\\.gitconfig", "配置", 0.93, false, false),
+    ]),
+    rule("Node.js", &["node.js", "nodejs"], &["node.js foundation", "openjs"], &[], &[
+        rp("{APPDATA}\\npm", "数据", 0.92, false, false),
+        rp("{LOCALAPPDATA}\\npm-cache", "缓存", 0.93, false, true),
+    ]),
+    rule("Python", &["python"], &["python software foundation"],
+         &["launcher", "documentation", "test suite", "tcl", "bootstrap"], &[
+        rp("{LOCALAPPDATA}\\pip\\cache", "缓存", 0.93, false, true),
+        rp("{APPDATA}\\Python", "数据", 0.88, false, false),
+        rp("{LOCALAPPDATA}\\Programs\\Python", "数据", 0.55, true, false),
+    ]),
+    rule("Docker Desktop", &["docker desktop"], &["docker"], &[], &[
+        rp("{APPDATA}\\Docker", "配置", 0.94, false, false),
+        rp("{LOCALAPPDATA}\\Docker", "数据", 0.94, false, false),
+        rp("{HOME}\\.docker", "配置", 0.92, false, false),
+    ]),
+    rule("Google Chrome", &["google chrome"], &["google"], &["canary", "beta", "dev"], &[
+        rp("{LOCALAPPDATA}\\Google\\Chrome\\User Data", "数据", 0.95, false, false),
+    ]),
+    rule("Microsoft Edge", &["microsoft edge"], &["microsoft"], &["canary", "beta", "dev", "webview2"], &[
+        rp("{LOCALAPPDATA}\\Microsoft\\Edge\\User Data", "数据", 0.95, false, false),
+    ]),
+    rule("Mozilla Firefox", &["mozilla firefox", "firefox"], &["mozilla"], &[], &[
+        rp("{APPDATA}\\Mozilla\\Firefox", "数据", 0.94, false, false),
+        rp("{LOCALAPPDATA}\\Mozilla\\Firefox", "缓存", 0.92, false, true),
+    ]),
+    rule("微信", &["微信", "wechat"], &["tencent", "腾讯"], &[], &[
+        rp("{HOME}\\Documents\\WeChat Files", "数据", 0.95, false, false),
+        rp("{APPDATA}\\Tencent\\WeChat", "数据", 0.92, false, false),
+    ]),
+    rule("QQ", &["qq"], &["tencent", "腾讯"], &[], &[
+        rp("{HOME}\\Documents\\Tencent Files", "数据", 0.92, false, false),
+        rp("{APPDATA}\\Tencent\\QQ", "数据", 0.90, false, false),
+    ]),
+    rule("QQ音乐", &["qq音乐"], &["tencent", "腾讯"], &[], &[
+        rp("{APPDATA}\\Tencent\\QQMusic", "数据", 0.90, false, false),
+    ]),
+    rule("钉钉", &["钉钉", "dingtalk"], &["alibaba", "阿里巴巴", "钉钉"], &[], &[
+        rp("{APPDATA}\\DingTalk", "数据", 0.92, false, false),
+    ]),
+    rule("Steam", &["steam"], &["valve"], &[], &[
+        rp("{LOCALAPPDATA}\\Steam", "缓存", 0.90, false, false),
+    ]),
+    rule("Postman", &["postman"], &[], &[], &[
+        rp("{APPDATA}\\Postman", "数据", 0.94, false, false),
+        rp("{LOCALAPPDATA}\\Postman", "数据", 0.90, false, false),
+    ]),
+    rule("Typora", &["typora"], &[], &[], &[
+        rp("{APPDATA}\\Typora", "配置", 0.93, false, true),
+    ]),
+    rule("Obsidian", &["obsidian"], &[], &[], &[
+        rp("{APPDATA}\\obsidian", "配置", 0.94, false, true),
+    ]),
+    rule("Notion", &["notion"], &[], &[], &[
+        rp("{APPDATA}\\Notion", "数据", 0.94, false, false),
+    ]),
+    rule("Slack", &["slack"], &["slack", "salesforce"], &[], &[
+        rp("{APPDATA}\\Slack", "数据", 0.94, false, false),
+        rp("{LOCALAPPDATA}\\slack", "数据", 0.88, false, false),
+    ]),
+    rule("Discord", &["discord"], &["discord"], &["canary", "ptb"], &[
+        rp("{APPDATA}\\discord", "数据", 0.94, false, false),
+        rp("{LOCALAPPDATA}\\Discord", "数据", 0.90, false, true),
+    ]),
+    rule("Spotify", &["spotify"], &["spotify"], &[], &[
+        rp("{APPDATA}\\Spotify", "数据", 0.94, false, false),
+        rp("{LOCALAPPDATA}\\Spotify", "缓存", 0.92, false, true),
+    ]),
+    rule("网易云音乐", &["网易云音乐"], &["netease", "网易"], &[], &[
+        rp("{LOCALAPPDATA}\\Netease\\CloudMusic", "数据", 0.92, false, false),
+    ]),
+    rule("Telegram Desktop", &["telegram desktop", "telegram"], &["telegram"], &[], &[
+        rp("{APPDATA}\\Telegram Desktop", "数据", 0.94, false, false),
+    ]),
+    rule("Zoom", &["zoom"], &["zoom"], &[], &[
+        rp("{APPDATA}\\Zoom", "数据", 0.92, false, false),
+    ]),
+    rule("GitHub Desktop", &["github desktop"], &["github"], &[], &[
+        rp("{APPDATA}\\GitHub Desktop", "配置", 0.93, false, false),
+        rp("{LOCALAPPDATA}\\GitHubDesktop", "数据", 0.90, false, false),
+    ]),
+    rule("Sublime Text", &["sublime text"], &["sublime"], &[], &[
+        rp("{APPDATA}\\Sublime Text*", "配置", 0.93, false, true),
+    ]),
+    rule("Notepad++", &["notepad++"], &[], &[], &[
+        rp("{APPDATA}\\Notepad++", "配置", 0.94, false, true),
+    ]),
+    rule("Everything", &["everything"], &["voidtools"], &[], &[
+        rp("{APPDATA}\\Everything", "配置", 0.93, false, true),
+    ]),
+];
+
+fn match_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// 关键词匹配：ASCII 关键词按 token 连续序列匹配（"git" 不命中
+/// "GitHub Desktop"，"visual studio code" 命中 "Microsoft Visual Studio
+/// Code"）；含符号的关键词（notepad++）按原文子串匹配，避免与 Notepad
+/// 混淆；纯 CJK 关键词要求整个 token 相等（"微信" 不命中 "企业微信"）。
+fn rule_name_matches(app_name: &str, key: &str) -> bool {
+    let key_lower = key.to_lowercase();
+    if key.chars().any(|c| !c.is_alphanumeric() && c != '.' && c != '-' && c != ' ') {
+        return app_name.to_lowercase().contains(&key_lower);
+    }
+    let key_tokens = match_tokens(key);
+    if key_tokens.is_empty() { return false; }
+    let app_tokens = match_tokens(app_name);
+    app_tokens.windows(key_tokens.len()).any(|w| w == key_tokens.as_slice())
+}
+
+/// 发布者匹配：ASCII 按 token 序列，CJK 按子串（"腾讯" 命中 "腾讯科技…"）。
+fn rule_publisher_matches(publisher: &str, key: &str) -> bool {
+    if key.chars().any(|c| !c.is_ascii()) {
+        return publisher.to_lowercase().contains(&key.to_lowercase());
+    }
+    rule_name_matches(publisher, key)
+}
+
+pub fn match_assoc_rules(app_name: &str, publisher: &str) -> Vec<&'static AssocRule> {
+    ASSOC_RULES.iter().filter(|r| {
+        if r.exclude_keys.iter().any(|k| rule_name_matches(app_name, k)) { return false; }
+        if !r.name_keys.iter().any(|k| rule_name_matches(app_name, k)) { return false; }
+        if !r.publisher_keys.is_empty() && !publisher.trim().is_empty()
+            && !r.publisher_keys.iter().any(|k| rule_publisher_matches(publisher, k)) {
+            return false;
+        }
+        true
+    }).collect()
+}
+
+/// 模板展开所需的环境目录（平台层从环境变量取，纯函数不读环境）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AssocEnv<'a> {
+    pub appdata: &'a str,
+    pub local_appdata: &'a str,
+    pub program_data: &'a str,
+    pub home: &'a str,
+}
+
+/// 展开路径模板。占位符对应的环境目录为空、或含未知占位符时返回 None
+/// （诚实放弃，不拼出半截路径）。
+pub fn expand_assoc_template(template: &str, env: &AssocEnv) -> Option<String> {
+    let mut out = template.to_string();
+    for (placeholder, value) in [
+        ("{APPDATA}", env.appdata),
+        ("{LOCALAPPDATA}", env.local_appdata),
+        ("{PROGRAMDATA}", env.program_data),
+        ("{HOME}", env.home),
+    ] {
+        if out.contains(placeholder) {
+            if value.trim().is_empty() { return None; }
+            out = out.replace(placeholder, value.trim().trim_end_matches(['\\', '/']));
+        }
+    }
+    if out.contains('{') || out.contains('}') { return None; }
+    Some(out)
+}
+
+/// 规则命中的候选关联路径（未做存在性检查；通配模板原样保留 *，
+/// 由平台层解析为真实目录）。deletable 过黑名单，default_checked 已
+/// 综合 check_by_default / shared / deletable。
+pub fn rule_assoc_candidates(app_name: &str, publisher: &str, env: &AssocEnv) -> Vec<AssocPath> {
+    let mut out: Vec<AssocPath> = Vec::new();
+    for r in match_assoc_rules(app_name, publisher) {
+        for p in r.paths {
+            let Some(path) = expand_assoc_template(p.template, env) else { continue };
+            let deletable = is_deletable(&path, env.home);
+            let candidate = AssocPath {
+                path,
+                kind: p.kind.to_string(),
+                confidence: p.confidence,
+                reason: if p.shared {
+                    format!("规则库：{} 已知关联路径（共享目录，可能被同厂商其它产品共用，默认不勾选）", r.app)
+                } else {
+                    format!("规则库：{} 已知关联路径", r.app)
+                },
+                size_bytes: 0,
+                shared: p.shared,
+                deletable,
+                default_checked: p.check_by_default && !p.shared && deletable,
+            };
+            // 多条规则命中同一路径时保留置信更高者
+            if let Some(existing) = out.iter_mut()
+                .find(|a| normalize_win_path(&a.path) == normalize_win_path(&candidate.path)) {
+                if candidate.confidence > existing.confidence { *existing = candidate; }
+            } else {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+/// 通配模板解析（纯函数）：末段单个尾随 * 按前缀匹配目录名（不区分
+/// 大小写），结果按名称排序保证确定性。无 * 时原样返回单元素。
+pub fn resolve_wildcard_template(template_path: &str, dir_names: &[String]) -> Vec<String> {
+    let Some(star) = template_path.find('*') else {
+        return vec![template_path.to_string()];
+    };
+    let (parent, segment) = match template_path[..star].rfind('\\') {
+        Some(pos) => (&template_path[..pos], &template_path[pos + 1..star]),
+        None => ("", &template_path[..star]),
+    };
+    // 只支持末段尾随 *：* 后还有内容视为不支持，放弃解析
+    if !template_path[star + 1..].is_empty() { return Vec::new(); }
+    let prefix = segment.to_lowercase();
+    let mut names: Vec<&String> = dir_names.iter()
+        .filter(|n| n.to_lowercase().starts_with(&prefix))
+        .collect();
+    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    names.into_iter().map(|n| {
+        if parent.is_empty() { n.clone() } else { format!("{parent}\\{n}") }
+    }).collect()
+}
+
+/// 把规则候选落到真实路径上（通配解析后或原样）：deletable 重新过
+/// 黑名单，default_checked 与之取与，绝不因规则命中绕过安全模型。
+pub fn assoc_path_for_rule_candidate(candidate: &AssocPath, resolved_path: &str, home: &str) -> AssocPath {
+    let deletable = is_deletable(resolved_path, home);
+    AssocPath {
+        path: resolved_path.to_string(),
+        kind: candidate.kind.clone(),
+        confidence: candidate.confidence,
+        reason: candidate.reason.clone(),
+        size_bytes: 0,
+        shared: candidate.shared,
+        deletable,
+        default_checked: candidate.default_checked && deletable && !candidate.shared,
+    }
+}
+
+/// 启发式结果与规则结果按规范化路径合并去重。重复时规则优先：保留
+/// 规则原因与类型、置信取高者；shared 取或（任一判定共享即共享，
+/// 保守），default_checked 以规则为准且共享/不可删时强制不勾。
+/// 例外：注册表 InstallLocation / Store 数据目录是权威来源，其类型与
+/// 原因保留（仅置信取高、shared 取或）。
+pub fn merge_assoc_paths(heuristic: Vec<AssocPath>, rule_paths: Vec<AssocPath>) -> Vec<AssocPath> {
+    let mut out = heuristic;
+    for rp in rule_paths {
+        let key = normalize_win_path(&rp.path);
+        if let Some(existing) = out.iter_mut().find(|a| normalize_win_path(&a.path) == key) {
+            let authoritative = existing.kind == "安装目录"
+                || existing.reason.starts_with("Store 应用数据目录");
+            existing.confidence = existing.confidence.max(rp.confidence);
+            existing.shared = existing.shared || rp.shared;
+            existing.deletable = existing.deletable && rp.deletable;
+            existing.size_bytes = existing.size_bytes.max(rp.size_bytes);
+            if authoritative {
+                existing.default_checked = existing.default_checked && rp.default_checked
+                    && existing.deletable && !existing.shared;
+            } else {
+                existing.kind = rp.kind;
+                existing.reason = rp.reason;
+                existing.default_checked = rp.default_checked
+                    && existing.deletable && !existing.shared;
+            }
+        } else {
+            out.push(rp);
+        }
+    }
+    out
+}
+
 // ---------- PATH / 环境变量分析 ----------
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PathEntry {
@@ -492,9 +835,249 @@ pub fn parse_dotnet_latest(json_text: &str) -> Option<String> {
     None
 }
 
-pub fn parse_adoptium_lts(json_text: &str) -> Option<String> {
+pub fn parse_adoptium_lts_major(json_text: &str) -> Option<u64> {
     let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
-    v["most_recent_lts"].as_u64().map(|n| format!("{n} LTS"))
+    v["most_recent_lts"].as_u64().filter(|n| *n >= 5 && *n <= 99)
+}
+
+pub fn parse_adoptium_lts(json_text: &str) -> Option<String> {
+    parse_adoptium_lts_major(json_text).map(|n| format!("{n} LTS"))
+}
+
+/// Adoptium 同主版本最新 GA 的请求地址（过滤到单个 Windows x64 JDK，
+/// 响应体小；版本号与平台无关）。feature_releases 按日期倒序，
+/// page_size=1 只取最新一个发布，解析器仍会扫描全部条目取最大版本。
+pub fn adoptium_feature_latest_url(feature_version: u64) -> String {
+    format!("https://api.adoptium.net/v3/assets/feature_releases/{feature_version}/ga\
+             ?architecture=x64&heap_size=normal&image_type=jdk&jvm_impl=hotspot\
+             &os=windows&page=0&page_size=1&project=jdk&sort_order=DESC&vendor=eclipse")
+}
+
+// ---------- Java 精确版本 ----------
+/// Java 版本：组件序列（旧式 1.8.0_392 归一化为 [8,0,392]）+ 可选
+/// build 号（+11）。build 只在双方都有时参与比较——本机 `java -version`
+/// 常只报 21.0.5 而官方是 21.0.5+11，不能因此误报可升级。
+#[derive(Debug, Clone, PartialEq)]
+pub struct JavaVersion {
+    pub components: Vec<u64>,
+    pub build: Option<u64>,
+    pub early_access: bool,
+}
+
+impl JavaVersion {
+    pub fn major(&self) -> u64 { self.components.first().copied().unwrap_or(0) }
+}
+
+/// 严格解析 Java 版本字符串。支持 21 / 21.0.5 / 17.0.9+9 /
+/// 21.0.3+9-LTS / 1.8.0_392 / 1.8.0_432-b06 / 8u392 / jdk-21.0.5+11 /
+/// 25-ea。无法确切解析返回 None（调用方降级为 LTS 主版本判定，
+/// 绝不猜测后误报 update）。
+pub fn parse_java_version(raw: &str) -> Option<JavaVersion> {
+    let mut s = raw.trim().trim_matches('"').trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) { return None; }
+    let lower = s.to_lowercase();
+    for prefix in ["jdk-", "jre-", "java-"] {
+        if lower.starts_with(prefix) { s = &s[prefix.len()..]; break; }
+    }
+    let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
+    if s.is_empty() { return None; }
+    let early_access = s.to_lowercase().contains("-ea");
+    // build 号：+ 后的首个整数（+9-LTS -> 9）；有 + 无数字视为无法解析
+    let (main, build) = match s.split_once('+') {
+        Some((main, build_str)) => {
+            let digits: String = build_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() { return None; }
+            (main, Some(digits.parse::<u64>().ok()?))
+        }
+        None => (s, None),
+    };
+    // 主版本段去掉 -ea / -LTS / -b06 等后缀
+    let main = main.split('-').next().unwrap_or(main);
+    // 8u392 -> 8.0.392
+    let normalized = if let Some(pos) = main.find('u') {
+        let (a, b) = (&main[..pos], &main[pos + 1..]);
+        if !a.is_empty() && a.chars().all(|c| c.is_ascii_digit())
+            && !b.is_empty() && b.chars().all(|c| c.is_ascii_digit()) {
+            format!("{a}.0.{b}")
+        } else {
+            main.replace('_', ".")
+        }
+    } else {
+        main.replace('_', ".")
+    };
+    let mut components: Vec<u64> = Vec::new();
+    for seg in normalized.split('.') {
+        if seg.is_empty() || !seg.chars().all(|c| c.is_ascii_digit()) { return None; }
+        components.push(seg.parse::<u64>().ok()?);
+    }
+    if components.is_empty() || components.len() > 5 { return None; }
+    // 旧式 1.5~1.8：1.8.0.392 -> [8,0,392]
+    if components[0] == 1 && components.len() >= 2 && (5..=8).contains(&components[1]) {
+        components.remove(0);
+    }
+    let major = components[0];
+    if !(5..=99).contains(&major) { return None; }
+    if components.iter().any(|c| *c > 1_000_000) { return None; }
+    Some(JavaVersion { components, build, early_access })
+}
+
+pub fn compare_java_version(a: &JavaVersion, b: &JavaVersion) -> Ordering {
+    for i in 0..a.components.len().max(b.components.len()) {
+        let (x, y) = (a.components.get(i).copied().unwrap_or(0),
+                      b.components.get(i).copied().unwrap_or(0));
+        match x.cmp(&y) { Ordering::Equal => continue, o => return o }
+    }
+    // 同组件：EA 版早于 GA 版
+    match (a.early_access, b.early_access) {
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        _ => {}
+    }
+    // build 只在双方都有时比较（见 JavaVersion 注释）
+    if let (Some(x), Some(y)) = (a.build, b.build) {
+        return x.cmp(&y);
+    }
+    Ordering::Equal
+}
+
+/// 比较两个 Java 版本字符串；任一无法解析返回 None。
+pub fn compare_java_versions(a: &str, b: &str) -> Option<Ordering> {
+    Some(compare_java_version(&parse_java_version(a)?, &parse_java_version(b)?))
+}
+
+/// 本机 Java 主版本（feature version）。精确解析优先；失败时退到
+/// 首个数字段的粗提取（仅用于决定请求哪个主版本 / LTS 降级判定，
+/// 不用于精确比对）。无可信主版本返回 None。
+pub fn java_feature_version(local_version: &str) -> Option<u64> {
+    if let Some(v) = parse_java_version(local_version) { return Some(v.major()); }
+    let parts = version_parts(local_version);
+    match parts.first().copied() {
+        Some(1) => parts.get(1).copied().filter(|n| (5..=8).contains(n)),
+        Some(n) if (5..=99).contains(&n) => Some(n),
+        _ => None,
+    }
+}
+
+/// 解析 Adoptium feature_releases 响应，取同主版本最新 GA 精确版本
+/// （如 "21.0.5+11"、"8.0.432+6"）。扫描全部条目取最大者，不依赖
+/// 返回顺序；非 GA、主版本不符、无法解析的条目跳过。兼容
+/// release_versions 的 {"versions":[...]} 形状。
+pub fn parse_adoptium_feature_latest(json_text: &str, expected_major: u64) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    let items = v.as_array().or_else(|| v["versions"].as_array())?;
+    let mut best: Option<(JavaVersion, String)> = None;
+    for item in items {
+        if let Some(rt) = item["release_type"].as_str() {
+            if !rt.eq_ignore_ascii_case("ga") { continue; }
+        }
+        let vd = if item["version_data"].is_object() { &item["version_data"] } else { item };
+        // 候选展示串：semver 优先，其次由结构化字段拼装，再 openjdk_version / release_name
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(semver) = vd["semver"].as_str() { candidates.push(semver.to_string()); }
+        if let (Some(major), Some(minor), Some(security)) =
+            (vd["major"].as_u64(), vd["minor"].as_u64(), vd["security"].as_u64()) {
+            match vd["build"].as_u64() {
+                Some(build) => candidates.push(format!("{major}.{minor}.{security}+{build}")),
+                None => candidates.push(format!("{major}.{minor}.{security}")),
+            }
+        }
+        if let Some(ov) = vd["openjdk_version"].as_str() { candidates.push(ov.to_string()); }
+        if let Some(name) = item["release_name"].as_str() { candidates.push(name.to_string()); }
+        for cand in candidates {
+            if let Some(parsed) = parse_java_version(&cand) {
+                if parsed.major() != expected_major { continue; }
+                let better = match &best {
+                    None => true,
+                    Some((bv, _)) => compare_java_version(&parsed, bv) == Ordering::Greater,
+                };
+                if better { best = Some((parsed, cand)); }
+                break; // 本条目已取到可解析候选，不再看低优先级候选
+            }
+        }
+    }
+    best.map(|(_, display)| display)
+}
+
+/// Java 官方最新版评估结果：展示串 + 状态 + 降级说明（诚实标注）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct JavaLatestAssessment {
+    pub latest: String,
+    pub status: &'static str, // latest / update / unknown / missing
+    pub note: Option<String>,
+}
+
+/// Java 精确比对判定（纯函数）：
+/// - 本机主版本低于最新 LTS -> 提示升级到最新 LTS（展示 "21 LTS"）；
+/// - 否则与同主版本最新 GA 精确比较，有更新小版本 -> update 并展示
+///   官方精确版本号（如 21.0.5+11）；
+/// - 精确版本缺失/无法解析 -> 降级为原 LTS 主版本判定并给出 note；
+/// - LTS 未知且同主版本已最新 -> unknown（不能断言整体最新）；
+/// - 本机版本无法精确解析 -> 降级为 LTS 主版本判定，绝不误报 update。
+pub fn assess_java_latest(local_version: &str, lts_major: Option<u64>,
+                          exact_latest: Option<&str>) -> JavaLatestAssessment {
+    let local = local_version.trim();
+    if local.is_empty() {
+        return JavaLatestAssessment {
+            latest: lts_major.map(|m| format!("{m} LTS")).unwrap_or_default(),
+            status: "missing",
+            note: None,
+        };
+    }
+    let exact = exact_latest.map(str::trim).filter(|s| !s.is_empty());
+    let Some(parsed_local) = parse_java_version(local) else {
+        // 本机版本无法精确解析：只做 LTS 主版本判定
+        let note = Some("本机 Java 版本无法精确解析，已降级为 LTS 主版本判定".to_string());
+        return match lts_major {
+            Some(lts) => {
+                let status = match java_feature_version(local) {
+                    Some(major) if major < lts => "update",
+                    Some(_) => "latest",
+                    None => "unknown",
+                };
+                JavaLatestAssessment { latest: format!("{lts} LTS"), status, note }
+            }
+            None => JavaLatestAssessment {
+                latest: exact.unwrap_or_default().to_string(),
+                status: "unknown",
+                note,
+            },
+        };
+    };
+    let major = parsed_local.major();
+    if let Some(lts) = lts_major {
+        if major < lts {
+            return JavaLatestAssessment {
+                latest: format!("{lts} LTS"), status: "update", note: None,
+            };
+        }
+    }
+    // 同主版本精确比对
+    let exact_parsed = exact.and_then(parse_java_version)
+        .filter(|v| v.major() == major);
+    if let (Some(exact_str), Some(exact_v)) = (exact, exact_parsed) {
+        let behind = compare_java_version(&parsed_local, &exact_v) == Ordering::Less;
+        let (status, note) = if behind {
+            ("update", None)
+        } else if lts_major.is_some() {
+            ("latest", None)
+        } else {
+            ("unknown", Some("未能确认最新 LTS，仅完成同主版本精确比对".to_string()))
+        };
+        return JavaLatestAssessment { latest: exact_str.to_string(), status, note };
+    }
+    // 精确版本不可用：降级为 LTS 主版本判定（主版本已不低于 LTS）
+    match lts_major {
+        Some(lts) => JavaLatestAssessment {
+            latest: format!("{lts} LTS"),
+            status: "latest",
+            note: exact.map(|_| "Adoptium 精确版本无法解析，已降级为 LTS 主版本判定".to_string()),
+        },
+        None => JavaLatestAssessment {
+            latest: String::new(),
+            status: "unknown",
+            note: exact.map(|_| "Adoptium 精确版本无法解析".to_string()),
+        },
+    }
 }
 
 pub fn parse_rust_latest(toml_text: &str) -> Option<String> {
@@ -533,6 +1116,15 @@ pub fn runtime_status(installed_version: &str, latest: &str) -> &'static str {
         let lts_major = version_parts(latest).first().copied().unwrap_or(0);
         let cur_major = version_parts(installed_version).first().copied().unwrap_or(0);
         return if cur_major < lts_major { "update" } else { "latest" };
+    }
+    // Java 精确版 latest 形如 "21.0.5+11"：build 只在双方都有时比较，
+    // 避免本机 "21.0.5" 被误报可升级；无法解析时诚实 unknown。
+    if latest.contains('+') {
+        return match compare_java_versions(installed_version, latest) {
+            Some(Ordering::Less) => "update",
+            Some(_) => "latest",
+            None => "unknown",
+        };
     }
     match compare_versions(installed_version, latest) {
         Ordering::Less => "update",
@@ -948,5 +1540,293 @@ mod tests {
         assert_eq!(base64_encode(b"M"), "TQ==");
         assert_ne!(icon_cache_key("C:\\a.exe", 10, 1), icon_cache_key("C:\\a.exe", 11, 1));
         assert_eq!(icon_cache_key("C:\\A.EXE", 10, 1), icon_cache_key("c:\\a.exe", 10, 1));
+    }
+
+    #[test]
+    fn java_version_parsing_and_compare() {
+        // 常见本机格式
+        assert_eq!(parse_java_version("21.0.3").unwrap().components, vec![21, 0, 3]);
+        assert_eq!(parse_java_version("17.0.9").unwrap().major(), 17);
+        assert_eq!(parse_java_version("21").unwrap().components, vec![21]);
+        let v = parse_java_version("21.0.3+9-LTS").unwrap();
+        assert_eq!(v.components, vec![21, 0, 3]);
+        assert_eq!(v.build, Some(9));
+        // 旧式 1.8 与 8u 归一化
+        assert_eq!(parse_java_version("1.8.0_392").unwrap().components, vec![8, 0, 392]);
+        assert_eq!(parse_java_version("1.8.0_432-b06").unwrap().components, vec![8, 0, 432]);
+        assert_eq!(parse_java_version("8u392").unwrap().components, vec![8, 0, 392]);
+        assert_eq!(parse_java_version("8.0.422").unwrap().major(), 8);
+        assert_eq!(parse_java_version("jdk-21.0.5+11").unwrap().build, Some(11));
+        assert!(parse_java_version("25-ea").unwrap().early_access);
+        // 无法解析：不猜
+        for bad in ["", "unknown", "21.x", "1.2.3", "21.0.3+", "openjdk 21", "2024.1"] {
+            assert!(parse_java_version(bad).is_none(), "should reject {bad:?}");
+        }
+        // 比较：小版本、build 双方都有才比、单方 build 不误报
+        assert_eq!(compare_java_versions("21.0.3", "21.0.5+11"), Some(Ordering::Less));
+        assert_eq!(compare_java_versions("21.0.5", "21.0.5+11"), Some(Ordering::Equal));
+        assert_eq!(compare_java_versions("21.0.5+11", "21.0.5"), Some(Ordering::Equal));
+        assert_eq!(compare_java_versions("21.0.3+9", "21.0.3+11"), Some(Ordering::Less));
+        assert_eq!(compare_java_versions("1.8.0_392", "8.0.432+6"), Some(Ordering::Less));
+        assert_eq!(compare_java_versions("21", "21.0.5+11"), Some(Ordering::Less));
+        assert_eq!(compare_java_versions("25-ea", "25"), Some(Ordering::Less));
+        assert_eq!(compare_java_versions("21.0.5", "garbage"), None);
+        // 主版本提取与降级粗提取
+        assert_eq!(java_feature_version("21.0.3+9-LTS"), Some(21));
+        assert_eq!(java_feature_version("1.8.0_392"), Some(8));
+        assert_eq!(java_feature_version("21.x"), Some(21));
+        assert_eq!(java_feature_version("unknown"), None);
+        assert_eq!(java_feature_version(""), None);
+    }
+
+    #[test]
+    fn adoptium_feature_latest_parser() {
+        // feature_releases 形状：乱序、含 EA 与异主版本条目，取最大 GA
+        let json = r#"[
+          {"release_name":"jdk-21.0.3+9","release_type":"ga",
+           "version_data":{"major":21,"minor":0,"security":3,"build":9,
+                           "openjdk_version":"21.0.3+9","semver":"21.0.3+9"}},
+          {"release_name":"jdk-21.0.6+7","release_type":"ea",
+           "version_data":{"major":21,"minor":0,"security":6,"build":7,
+                           "openjdk_version":"21.0.6+7","semver":"21.0.6+7"}},
+          {"release_name":"jdk-17.0.13+11","release_type":"ga",
+           "version_data":{"major":17,"minor":0,"security":13,"build":11,
+                           "openjdk_version":"17.0.13+11","semver":"17.0.13+11"}},
+          {"release_name":"jdk-21.0.5+11","release_type":"ga",
+           "version_data":{"major":21,"minor":0,"security":5,"build":11,
+                           "openjdk_version":"21.0.5+11","semver":"21.0.5+11"}}
+        ]"#;
+        assert_eq!(parse_adoptium_feature_latest(json, 21).unwrap(), "21.0.5+11");
+        assert_eq!(parse_adoptium_feature_latest(json, 17).unwrap(), "17.0.13+11");
+        assert!(parse_adoptium_feature_latest(json, 11).is_none());
+        assert!(parse_adoptium_feature_latest("not json", 21).is_none());
+        assert!(parse_adoptium_feature_latest("[]", 21).is_none());
+        // Java 8 的 semver 归一化形式
+        let json8 = r#"[{"release_name":"jdk8u432-b06","release_type":"ga",
+          "version_data":{"major":8,"minor":0,"security":432,"build":6,
+                          "openjdk_version":"1.8.0_432-b06","semver":"8.0.432+6"}}]"#;
+        assert_eq!(parse_adoptium_feature_latest(json8, 8).unwrap(), "8.0.432+6");
+        // semver 缺失时由结构化字段拼装；release_versions 形状兼容
+        let json_rv = r#"{"versions":[{"major":21,"minor":0,"security":5,"build":11,
+          "openjdk_version":"21.0.5+11"}]}"#;
+        assert_eq!(parse_adoptium_feature_latest(json_rv, 21).unwrap(), "21.0.5+11");
+        // URL 指向同主版本 GA 且带过滤参数
+        let url = adoptium_feature_latest_url(21);
+        assert!(url.starts_with("https://api.adoptium.net/v3/assets/feature_releases/21/ga?"));
+        assert!(url.contains("image_type=jdk") && url.contains("vendor=eclipse"));
+    }
+
+    #[test]
+    fn java_assessment_exact_lts_and_degrade() {
+        // 同主版本有更新小版本：update + 展示官方精确版
+        let a = assess_java_latest("21.0.3", Some(21), Some("21.0.5+11"));
+        assert_eq!((a.latest.as_str(), a.status), ("21.0.5+11", "update"));
+        // 本机已是同主版本最新（build 单方存在不误报）
+        let a = assess_java_latest("21.0.5", Some(21), Some("21.0.5+11"));
+        assert_eq!((a.latest.as_str(), a.status), ("21.0.5+11", "latest"));
+        // 本机主版本低于最新 LTS：提示升级到 LTS（即使同主版本也有补丁）
+        let a = assess_java_latest("17.0.9", Some(21), Some("17.0.13+11"));
+        assert_eq!((a.latest.as_str(), a.status), ("21 LTS", "update"));
+        // 本机高于 LTS 的非 LTS 主版本：仍做同主版本精确比对
+        let a = assess_java_latest("23.0.1", Some(21), Some("23.0.2+7"));
+        assert_eq!((a.latest.as_str(), a.status), ("23.0.2+7", "update"));
+        // Java 8 旧式本机版本精确比对
+        let a = assess_java_latest("8.0.392", Some(21), Some("8.0.432+6"));
+        assert_eq!((a.latest.as_str(), a.status), ("21 LTS", "update"));
+        let a = assess_java_latest("1.8.0_392", Some(8), Some("8.0.432+6"));
+        assert_eq!((a.latest.as_str(), a.status), ("8.0.432+6", "update"));
+        // 精确版缺失（网络失败等）：降级 LTS 主版本判定
+        let a = assess_java_latest("21.0.3", Some(21), None);
+        assert_eq!((a.latest.as_str(), a.status), ("21 LTS", "latest"));
+        let a = assess_java_latest("17.0.9", Some(21), None);
+        assert_eq!((a.latest.as_str(), a.status), ("21 LTS", "update"));
+        // 精确版无法解析：降级且给出说明，不误报 update
+        let a = assess_java_latest("21.0.3", Some(21), Some("garbage"));
+        assert_eq!(a.status, "latest");
+        assert!(a.note.unwrap().contains("降级"));
+        // LTS 未知：同主版本落后仍可断言 update；已最新只能 unknown
+        let a = assess_java_latest("21.0.3", None, Some("21.0.5+11"));
+        assert_eq!(a.status, "update");
+        let a = assess_java_latest("21.0.5", None, Some("21.0.5+11"));
+        assert_eq!(a.status, "unknown");
+        assert!(a.note.is_some());
+        // 本机版本无法精确解析：降级主版本判定
+        let a = assess_java_latest("17.x", Some(21), Some("17.0.13+11"));
+        assert_eq!((a.latest.as_str(), a.status), ("21 LTS", "update"));
+        assert!(a.note.unwrap().contains("降级"));
+        let a = assess_java_latest("unknown", Some(21), None);
+        assert_eq!(a.status, "unknown");
+        // 未安装
+        let a = assess_java_latest("", Some(21), None);
+        assert_eq!((a.latest.as_str(), a.status), ("21 LTS", "missing"));
+        // runtime_status 对精确版 latest 不误报
+        assert_eq!(runtime_status("21.0.5", "21.0.5+11"), "latest");
+        assert_eq!(runtime_status("21.0.3", "21.0.5+11"), "update");
+        assert_eq!(runtime_status("garbage", "21.0.5+11"), "unknown");
+    }
+
+    fn test_env() -> AssocEnv<'static> {
+        AssocEnv {
+            appdata: "C:\\Users\\Maxx\\AppData\\Roaming",
+            local_appdata: "C:\\Users\\Maxx\\AppData\\Local",
+            program_data: "C:\\ProgramData",
+            home: "C:\\Users\\Maxx",
+        }
+    }
+
+    #[test]
+    fn assoc_rules_matching() {
+        let hit = |name: &str, publisher: &str| {
+            match_assoc_rules(name, publisher).iter().map(|r| r.app).collect::<Vec<_>>()
+        };
+        assert_eq!(hit("Microsoft Visual Studio Code", "Microsoft Corporation"),
+                   vec!["Visual Studio Code"]);
+        assert_eq!(hit("IntelliJ IDEA 2024.2", "JetBrains s.r.o."), vec!["IntelliJ IDEA"]);
+        assert_eq!(hit("Git", "The Git Development Community"), vec!["Git"]);
+        assert_eq!(hit("微信", "腾讯科技（深圳）有限公司"), vec!["微信"]);
+        assert_eq!(hit("Node.js", "Node.js Foundation"), vec!["Node.js"]);
+        assert_eq!(hit("Python 3.13.1 (64-bit)", "Python Software Foundation"), vec!["Python"]);
+        // 不误命中：GitHub Desktop 不是 Git；QQ音乐/企业微信不是 QQ/微信；
+        // Insiders/Canary 版数据目录不同；Python Launcher 不套 Python 规则
+        assert_eq!(hit("GitHub Desktop", "GitHub, Inc."), vec!["GitHub Desktop"]);
+        assert_eq!(hit("QQ音乐", "腾讯科技（深圳）有限公司"), vec!["QQ音乐"]);
+        assert!(hit("企业微信", "腾讯科技（深圳）有限公司").is_empty());
+        assert!(hit("Visual Studio Code - Insiders", "Microsoft Corporation").is_empty());
+        assert!(hit("Google Chrome Canary", "Google LLC").is_empty());
+        assert!(hit("Python Launcher", "Python Software Foundation").is_empty());
+        assert!(hit("Python 3.13.1 Documentation (64-bit)", "Python Software Foundation").is_empty());
+        assert!(hit("Microsoft Edge WebView2 Runtime", "Microsoft Corporation").is_empty());
+        assert!(hit("Git Credential Manager", "GitHub, Inc.").is_empty());
+        assert!(hit("Notepad", "Microsoft Corporation").is_empty());
+        assert_eq!(hit("Notepad++ (64-bit x64)", "Notepad++ Team"), vec!["Notepad++"]);
+        // 未知应用未命中；发布者不符不命中（同名异厂商）
+        assert!(hit("Some Random Tool", "ACME").is_empty());
+        assert!(hit("Steam", "Some Other Company").is_empty());
+        // 发布者为空时靠应用名命中
+        assert_eq!(hit("Obsidian", ""), vec!["Obsidian"]);
+    }
+
+    #[test]
+    fn assoc_template_expansion() {
+        let env = test_env();
+        assert_eq!(expand_assoc_template("{APPDATA}\\Code", &env).unwrap(),
+                   "C:\\Users\\Maxx\\AppData\\Roaming\\Code");
+        assert_eq!(expand_assoc_template("{HOME}\\.vscode", &env).unwrap(),
+                   "C:\\Users\\Maxx\\.vscode");
+        assert_eq!(expand_assoc_template("{PROGRAMDATA}\\Docker", &env).unwrap(),
+                   "C:\\ProgramData\\Docker");
+        // 环境目录为空或未知占位符：诚实放弃
+        let empty = AssocEnv::default();
+        assert!(expand_assoc_template("{APPDATA}\\Code", &empty).is_none());
+        assert!(expand_assoc_template("{UNKNOWN}\\Code", &env).is_none());
+        // 尾随分隔符不产生双反斜杠
+        let slash = AssocEnv { appdata: "C:\\Roaming\\", ..test_env() };
+        assert_eq!(expand_assoc_template("{APPDATA}\\Code", &slash).unwrap(),
+                   "C:\\Roaming\\Code");
+    }
+
+    #[test]
+    fn assoc_rule_candidates_shared_and_safety() {
+        let env = test_env();
+        // VS Code：规则原因标注、置信高于启发式、配置默认勾选
+        let cands = rule_assoc_candidates("Visual Studio Code", "Microsoft", &env);
+        assert_eq!(cands.len(), 2);
+        assert!(cands.iter().all(|c| c.reason == "规则库：Visual Studio Code 已知关联路径"));
+        assert!(cands.iter().all(|c| c.confidence >= 0.9 && c.deletable && c.default_checked));
+        // JetBrains：版本化目录通配候选 + 共享父目录降置信默认不勾
+        let cands = rule_assoc_candidates("IntelliJ IDEA", "JetBrains", &env);
+        let wildcard: Vec<_> = cands.iter().filter(|c| c.path.contains('*')).collect();
+        assert_eq!(wildcard.len(), 2);
+        assert!(wildcard.iter().any(|c| c.path.ends_with("JetBrains\\IntelliJIdea*")));
+        let shared: Vec<_> = cands.iter().filter(|c| c.shared).collect();
+        assert_eq!(shared.len(), 2);
+        assert!(shared.iter().all(|c| c.confidence < 0.6 && !c.default_checked));
+        assert!(shared.iter().all(|c| c.reason.contains("共享目录")));
+        // 微信聊天数据：高置信但默认不勾选
+        let cands = rule_assoc_candidates("微信", "腾讯", &env);
+        assert!(cands.iter().all(|c| c.confidence >= 0.9 && !c.default_checked));
+        // npm 缓存默认勾选、全局包目录不勾
+        let cands = rule_assoc_candidates("Node.js", "Node.js Foundation", &env);
+        let cache = cands.iter().find(|c| c.path.ends_with("npm-cache")).unwrap();
+        assert!(cache.default_checked && cache.kind == "缓存");
+        // 规则路径也必须过黑名单：APPDATA 指向 Windows 子树时不可删不勾选
+        let evil_env = AssocEnv { appdata: "C:\\Windows\\System32", ..test_env() };
+        let cands = rule_assoc_candidates("Visual Studio Code", "Microsoft", &evil_env);
+        let code = cands.iter().find(|c| c.path.contains("System32")).unwrap();
+        assert!(!code.deletable && !code.default_checked);
+        // 未命中应用无候选
+        assert!(rule_assoc_candidates("Some Random Tool", "ACME", &env).is_empty());
+    }
+
+    #[test]
+    fn assoc_wildcard_resolution() {
+        let names = vec!["IntelliJIdea2024.2".to_string(), "PyCharm2024.1".to_string(),
+                         "intellijidea2023.3".to_string(), "WebStorm2024.2".to_string()];
+        let resolved = resolve_wildcard_template(
+            "C:\\Users\\Maxx\\AppData\\Roaming\\JetBrains\\IntelliJIdea*", &names);
+        assert_eq!(resolved, vec![
+            "C:\\Users\\Maxx\\AppData\\Roaming\\JetBrains\\intellijidea2023.3",
+            "C:\\Users\\Maxx\\AppData\\Roaming\\JetBrains\\IntelliJIdea2024.2",
+        ]);
+        // 无匹配、无通配、不支持的通配位置
+        assert!(resolve_wildcard_template("C:\\X\\Nope*", &names).is_empty());
+        assert_eq!(resolve_wildcard_template("C:\\X\\Code", &names), vec!["C:\\X\\Code"]);
+        assert!(resolve_wildcard_template("C:\\X\\*\\Sub", &names).is_empty());
+    }
+
+    #[test]
+    fn assoc_merge_rule_priority_and_dedupe() {
+        let mk = |path: &str, kind: &str, conf: f64, reason: &str,
+                  shared: bool, checked: bool| AssocPath {
+            path: path.into(), kind: kind.into(), confidence: conf,
+            reason: reason.into(), size_bytes: 0, shared,
+            deletable: true, default_checked: checked,
+        };
+        let heuristic = vec![
+            mk("c:\\users\\maxx\\appdata\\roaming\\code\\", "配置", 0.88, "目录名与可执行文件名一致", false, true),
+            mk("C:\\Users\\Maxx\\AppData\\Roaming\\Microsoft", "配置", 0.35, "共享发布者目录", true, false),
+            mk("C:\\Program Files\\Microsoft VS Code", "安装目录", 0.98, "注册表 InstallLocation 记录的安装位置", false, true),
+        ];
+        let rules = vec![
+            // 与启发式同路径（大小写/尾斜杠不同）：规则原因与高置信胜出
+            mk("C:\\Users\\Maxx\\AppData\\Roaming\\Code", "配置", 0.95, "规则库：Visual Studio Code 已知关联路径", false, true),
+            // 规则说不共享但启发式说共享：合并后共享且强制不勾
+            mk("C:\\Users\\Maxx\\AppData\\Roaming\\Microsoft", "配置", 0.92, "规则库：X 已知关联路径", false, true),
+            // 新路径直接加入
+            mk("C:\\Users\\Maxx\\.vscode", "数据", 0.93, "规则库：Visual Studio Code 已知关联路径", false, true),
+            // 与安装目录重合：保留安装目录类型与原因
+            mk("C:\\Program Files\\Microsoft VS Code", "数据", 0.90, "规则库：X 已知关联路径", false, false),
+        ];
+        let merged = merge_assoc_paths(heuristic, rules);
+        assert_eq!(merged.len(), 4, "去重后 4 条");
+        let code = merged.iter().find(|a| a.path.to_lowercase().ends_with("\\code\\")).unwrap();
+        assert_eq!(code.confidence, 0.95);
+        assert!(code.reason.starts_with("规则库："));
+        assert!(code.default_checked);
+        let ms = merged.iter().find(|a| a.path.ends_with("\\Microsoft")).unwrap();
+        assert!(ms.shared && !ms.default_checked, "共享取或并强制不勾");
+        assert!(merged.iter().any(|a| a.path.ends_with(".vscode")));
+        let install = merged.iter().find(|a| a.kind == "安装目录").unwrap();
+        assert!(install.reason.contains("InstallLocation"));
+        assert_eq!(install.confidence, 0.98);
+    }
+
+    #[test]
+    fn assoc_rules_table_sanity() {
+        assert!(ASSOC_RULES.len() >= 15, "规则库至少覆盖 15 个应用");
+        for r in ASSOC_RULES {
+            assert!(!r.name_keys.is_empty() && !r.paths.is_empty(), "{} 规则不完整", r.app);
+            for p in r.paths {
+                assert!((0.0..=1.0).contains(&p.confidence), "{} 置信越界", r.app);
+                assert!(["配置", "缓存", "数据", "日志"].contains(&p.kind), "{} 类型非法", r.app);
+                assert!(p.template.starts_with('{'), "{} 模板必须以占位符开头", r.app);
+                if p.shared {
+                    assert!(!p.check_by_default && p.confidence < 0.8,
+                            "{} 共享目录必须降置信且默认不勾", r.app);
+                } else {
+                    assert!(p.confidence >= 0.85, "{} 非共享规则置信应高于启发式", r.app);
+                }
+            }
+        }
     }
 }
