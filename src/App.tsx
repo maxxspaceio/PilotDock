@@ -166,7 +166,7 @@ function Badge({ tone, children }: { tone: "green" | "amber" | "red" | "gray" | 
 
 export default function App() {
   const [page, setPage] = useState<Page>(() => {
-    const h = location.hash.replace("#", "") as Page;
+    const h = location.hash.replace("#", "").split("&")[0] as Page;
     return ["overview", "apps", "envs", "vars", "settings"].includes(h) ? h : "overview";
   });
   const [toast, setToast] = useState("");
@@ -1482,7 +1482,9 @@ function ImportEnvDialog({ vars, toast, onClose, onDone }: {
   vars: EnvVar[]; toast: (m: string) => void; onClose: () => void; onDone: () => void;
 }) {
   useEscape(onClose);
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() => (!isTauri && location.hash.includes("import=1")
+    ? "JAVA_HOME=C:\\Program Files\\Eclipse Adoptium\\jdk-21\nMAVEN_HOME=D:\\apache-maven-3.9.9\nPath=%JAVA_HOME%\\bin;C:\\Windows\\system32"
+    : ""));
   const [scope, setScope] = useState<"user" | "system">("user");
   const [applying, setApplying] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
