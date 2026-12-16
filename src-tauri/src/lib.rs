@@ -193,7 +193,9 @@ pub fn run() {
             get_env_vars, set_env_var, delete_env_var, path_analysis,
             list_env_backups, backup_env_now, restore_env_backup,
             restart_as_admin, get_history, get_settings, save_settings,
-            read_cache, write_cache
+            read_cache, write_cache,
+            uninstall_store_app, upgrade_app, open_path, open_url,
+            get_app_icon, export_env_file, import_env_vars, fix_runtime_env
         ])
         .run(tauri::generate_context!())
         .expect("error while running PilotDock");
