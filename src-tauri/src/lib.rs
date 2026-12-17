@@ -165,8 +165,8 @@ async fn open_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_app_icon(display_icon: String, install_location: String) -> String {
-    blocking(move || platform::get_app_icon(&display_icon, &install_location)).await
+async fn get_app_icon(name: String, display_icon: String, install_location: String, uninstall_command: String) -> String {
+    blocking(move || platform::get_app_icon(&name, &display_icon, &install_location, &uninstall_command)).await
 }
 
 #[tauri::command]

@@ -147,6 +147,15 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
                 format!("{}-{}-{}", &raw_date[0..4], &raw_date[4..6], &raw_date[6..8])
             } else { String::new() };
             let publisher = get("Publisher");
+            let uninstall_command = get("UninstallString");
+            let display_icon = get("DisplayIcon");
+            // 安装目录推导：InstallLocation 为空/误填 Documents 时用 DisplayIcon/
+            // 卸载命令目录纠正（真机 bug：Git「目录」按钮打开文档文件夹）
+            let install_location = derive_install_dir(
+                &expand_env_path(&get("InstallLocation")),
+                &expand_env_path(&display_icon),
+                &expand_env_path(&uninstall_command),
+            );
             apps.push(InstalledApp {
                 id: format!("{source}:{sub_name}"),
                 category: classify(&name, &publisher).to_string(),
@@ -155,10 +164,10 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
                 publisher,
                 install_date,
                 estimated_size_kb: sub.get_value::<u32, _>("EstimatedSize").unwrap_or(0) as u64,
-                install_location: get("InstallLocation"),
-                uninstall_command: get("UninstallString"),
+                install_location,
+                uninstall_command,
                 quiet_uninstall_command: get("QuietUninstallString"),
-                display_icon: get("DisplayIcon"),
+                display_icon,
                 url: {
                     let u = get("URLInfoAbout");
                     if u.is_empty() { get("HelpLink") } else { u }
@@ -171,6 +180,26 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
     }
     // Store/UWP 应用：Get-AppxPackage 只读枚举（失败不影响注册表结果，诚实降级）
     apps.extend(list_store_apps());
+    // 已知运行时路径交叉引用：安装目录仍推导不出的运行时应用（如 Git），
+    // 借开发环境同源的 PATH 探测结果（C:\Program Files\Git\cmd\git.exe -> C:\Program Files\Git）
+    for app in apps.iter_mut() {
+        if !app.install_location.is_empty() { continue; }
+        let name_lower = app.name.to_lowercase();
+        if let Some(def) = RUNTIMES.iter().find(|d| {
+            name_lower == d.key || name_lower.starts_with(&format!("{} ", d.key))
+        }) {
+            let exe = which(def.cmd);
+            if !exe.is_empty() {
+                let parent = win_parent_dir(&exe);
+                let leaf = parent.rsplit('\\').next().unwrap_or("").to_lowercase();
+                app.install_location = if matches!(leaf.as_str(), "cmd" | "bin") {
+                    win_parent_dir(&parent)
+                } else {
+                    parent
+                };
+            }
+        }
+    }
     Ok(dedupe_apps(apps))
 }
 
@@ -1146,50 +1175,50 @@ mod cache_tests {
 
 
 // ---------------- 应用图标 ----------------
-/// 取应用图标（data URL）。DisplayIcon 优先，其次安装目录；
-/// 结果落盘缓存（键含源文件大小+修改时间，应用更新后自动失效），
-/// 失败写负缓存避免每次启动重试；前端失败回退字母头像。
-pub fn get_app_icon(display_icon: &str, install_location: &str) -> String {
-    let candidate = {
-        let parsed = parse_display_icon(display_icon);
-        let expanded = expand_env_path(&parsed);
-        if !expanded.is_empty() && Path::new(&expanded).exists() {
-            expanded
-        } else if !install_location.trim().is_empty() && Path::new(install_location.trim()).exists() {
-            install_location.trim().to_string()
-        } else {
-            return String::new();
+/// 取应用图标（data URL）。候选源有序（见 core::icon_candidates）：
+/// 安装目录主程序 exe > DisplayIcon exe/ico > 卸载目录主程序 > 卸载器图标；
+/// 逐个试存在性与提取，首个成功即用（真机 bug：Git 选到通用文档图标）。
+/// 结果落盘缓存 icons-v2（键含候选路径+大小+修改时间；v2 目录使旧错误图标失效），
+/// 全部候选失败写负缓存；前端失败回退字母头像。
+pub fn get_app_icon(
+    name: &str, display_icon: &str, install_location: &str, uninstall_command: &str,
+) -> String {
+    let candidates = icon_candidates(
+        name,
+        &expand_env_path(display_icon),
+        &expand_env_path(install_location),
+        &expand_env_path(uninstall_command),
+    );
+    let dir = app_data_dir().join("icons-v2");
+    for candidate in &candidates {
+        if !Path::new(candidate).is_file() { continue; }
+        let meta = std::fs::metadata(candidate).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta.as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64).unwrap_or(0);
+        let key = icon_cache_key(candidate, size, mtime);
+        let png_file = dir.join(format!("{key}.png"));
+        let none_file = dir.join(format!("{key}.none"));
+        if let Ok(bytes) = std::fs::read(&png_file) {
+            if !bytes.is_empty() {
+                return format!("data:image/png;base64,{}", base64_encode(&bytes));
+            }
         }
-    };
-    let meta = std::fs::metadata(&candidate).ok();
-    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-    let mtime = meta.as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64).unwrap_or(0);
-    let key = icon_cache_key(&candidate, size, mtime);
-    let dir = app_data_dir().join("icons");
-    let png_file = dir.join(format!("{key}.png"));
-    let none_file = dir.join(format!("{key}.none"));
-    if let Ok(bytes) = std::fs::read(&png_file) {
-        if !bytes.is_empty() {
-            return format!("data:image/png;base64,{}", base64_encode(&bytes));
+        if none_file.exists() { continue; }
+        let _ = std::fs::create_dir_all(&dir);
+        match extract_icon_png(candidate) {
+            Some(png) => {
+                let _ = std::fs::write(&png_file, &png);
+                return format!("data:image/png;base64,{}", base64_encode(&png));
+            }
+            None => {
+                let _ = std::fs::write(&none_file, b"");
+            }
         }
     }
-    if none_file.exists() {
-        return String::new();
-    }
-    let _ = std::fs::create_dir_all(&dir);
-    match extract_icon_png(&candidate) {
-        Some(png) => {
-            let _ = std::fs::write(&png_file, &png);
-            format!("data:image/png;base64,{}", base64_encode(&png))
-        }
-        None => {
-            let _ = std::fs::write(&none_file, b"");
-            String::new()
-        }
-    }
+    String::new()
 }
 
 fn expand_env_path(p: &str) -> String {

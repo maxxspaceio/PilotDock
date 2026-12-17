@@ -85,7 +85,10 @@ function AppIcon({ app, size = 36 }: { app: InstalledApp; size?: number }) {
     if (!el) return;
     let cancelled = false;
     const load = () => {
-      invoke<string>("get_app_icon", { displayIcon: app.display_icon, installLocation: app.install_location })
+      invoke<string>("get_app_icon", {
+        name: app.name, displayIcon: app.display_icon,
+        installLocation: app.install_location, uninstallCommand: app.uninstall_command,
+      })
         .then((url) => { iconCache.set(app.id, url || ""); if (!cancelled && url) setSrc(url); })
         .catch(() => { iconCache.set(app.id, ""); });
     };
@@ -564,9 +567,13 @@ function AppsPage({ settings, toast, nav }: {
   const quickAction = async (kind: "dir" | "locate" | "copy" | "url", app: InstalledApp) => {
     try {
       if (kind === "copy") {
-        const text = app.install_location || app.name;
-        await navigator.clipboard.writeText(text);
-        toast(`已复制路径：${text}`);
+        if (!app.install_location) { toast("未识别安装目录，无法复制路径"); return; }
+        await navigator.clipboard.writeText(app.install_location);
+        toast(`已复制路径：${app.install_location}`);
+        return;
+      }
+      if ((kind === "dir" || kind === "locate") && !app.install_location) {
+        toast("未识别安装目录，不打开任何目录");
         return;
       }
       if (!isTauri) { toast("演示模式：真实模式将在资源管理器/浏览器中打开"); return; }
@@ -828,11 +835,10 @@ const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, on
               onClick={() => onUpgrade(up)}>升级</button>
           )}
           <span className="flex flex-nowrap gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100">
-            {a.install_location && (
-              <button title="打开安装目录" aria-label="打开安装目录"
-                className="shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
-                onClick={() => onQuick("dir")}>目录</button>
-            )}
+            <button title={a.install_location ? `打开安装目录：${a.install_location}` : "未识别安装目录"}
+              aria-label="打开安装目录" disabled={!a.install_location}
+              className="shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF] disabled:cursor-not-allowed disabled:text-[#9AA3B2] disabled:hover:bg-transparent"
+              onClick={() => onQuick("dir")}>目录</button>
             {a.url && (
               <button title="打开官网" aria-label="打开官网"
                 className="shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
@@ -879,8 +885,10 @@ function AppDrawer({ app, assoc, loading, error, savedAt, onRescan, upgrade, onU
             {upgrade && (
               <button className={btnPrimary} onClick={() => onUpgrade(upgrade)}>一键升级到 {upgrade.available}</button>
             )}
-            {app.install_location && <button className={btnGhost} onClick={() => onQuick("dir")}>打开安装目录</button>}
-            {app.install_location && <button className={btnGhost} onClick={() => onQuick("copy")}>复制路径</button>}
+            <button className={btnGhost} disabled={!app.install_location}
+              title={app.install_location || "未识别安装目录"} onClick={() => onQuick("dir")}>打开安装目录</button>
+            <button className={btnGhost} disabled={!app.install_location}
+              title={app.install_location || "未识别安装目录"} onClick={() => onQuick("copy")}>复制路径</button>
             {app.url && <button className={btnGhost} onClick={() => onQuick("url")}>打开官网</button>}
           </div>
           <dl className="mt-4 grid grid-cols-[84px_1fr] gap-y-2 text-[12px]">

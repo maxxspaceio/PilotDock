@@ -1385,6 +1385,122 @@ pub fn parse_display_icon(raw: &str) -> String {
     raw.trim_matches('"').to_string()
 }
 
+/// Windows 路径父目录（纯字符串，不碰文件系统）：C:\Program Files\Git\cmd\git.exe -> C:\Program Files\Git\cmd
+pub fn win_parent_dir(path: &str) -> String {
+    let p = path.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+    match p.rfind(['\\', '/']) {
+        Some(pos) if pos > 0 => p[..pos].to_string(),
+        _ => String::new(),
+    }
+}
+
+fn win_file_name(path: &str) -> String {
+    let p = path.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+    p.rsplit(['\\', '/']).next().unwrap_or(p).to_string()
+}
+
+/// 是否用户 shell 文件夹（Documents/Desktop/Downloads 等）：
+/// 注册表 InstallLocation 误填这类目录时，「目录」按钮会打开文档文件夹（真机 bug），
+/// 不能当安装目录用。
+pub fn is_user_shell_folder(path: &str) -> bool {
+    let p = path.trim().trim_matches('"').trim_end_matches(['\\', '/']).to_lowercase();
+    let last = p.rsplit('\\').next().unwrap_or("");
+    matches!(last, "documents" | "desktop" | "downloads" | "pictures" | "music" | "videos")
+        && p.contains("\\users\\")
+}
+
+/// 是否卸载器/安装器 exe（图标通常是通用图标，不作图标首选源）
+pub fn is_uninstaller_exe(path: &str) -> bool {
+    let f = win_file_name(path).to_lowercase();
+    f.starts_with("unins") || f.starts_with("uninstall") || f == "setup.exe"
+        || f.starts_with("install") && f.ends_with(".exe")
+}
+
+/// 安装目录推导链：InstallLocation（非 shell 文件夹）→ DisplayIcon 所在目录
+/// → 卸载命令 exe 所在目录（排除 msiexec/System32）。
+/// 推导不出返回空串，前端禁用「目录」按钮，绝不打开错误目录。
+pub fn derive_install_dir(install_location: &str, display_icon: &str, uninstall_command: &str) -> String {
+    let loc = install_location.trim().trim_matches('"').trim_end_matches(['\\', '/']);
+    if !loc.is_empty() && !is_user_shell_folder(loc) {
+        return loc.to_string();
+    }
+    let icon = parse_display_icon(display_icon);
+    if !icon.is_empty() {
+        let dir = win_parent_dir(&icon);
+        if !dir.is_empty() && !is_user_shell_folder(&dir) {
+            return dir;
+        }
+    }
+    if let Some((program, _)) = parse_uninstall_command(uninstall_command) {
+        let lower = program.to_lowercase();
+        if !lower.contains("msiexec") && !lower.contains("\\system32\\") {
+            let dir = win_parent_dir(&program);
+            if !dir.is_empty() && !is_user_shell_folder(&dir) {
+                return dir;
+            }
+        }
+    }
+    String::new()
+}
+
+/// 应用名关键词（找主程序 exe 用）：Git -> [git]；Visual Studio Code -> [visual, studio, code]
+fn app_name_keywords(name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tok in name.split(|c: char| !c.is_alphanumeric()) {
+        let t = tok.to_lowercase();
+        if t.len() >= 2 && !t.chars().all(|c| c.is_ascii_digit()) && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    // 全名去空格形式也试（如 DockerDesktop.exe）
+    let joined: String = name.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    if joined.len() >= 3 && !out.contains(&joined) {
+        out.push(joined);
+    }
+    out
+}
+
+/// 图标候选源（有序，平台层逐个试存在性+提取，首个成功即用）：
+/// 1. 安装目录下与应用名匹配的主程序 exe（含 cmd/bin 子目录，如 Git\cmd\git.exe）
+/// 2. DisplayIcon 指向的 exe/ico/dll（非卸载器）
+/// 3. 卸载命令所在目录下匹配的主程序 exe
+/// 4. DisplayIcon 卸载器（最后兜底）
+/// 不把安装目录本身（文件夹图标）或通用文档图标当结果——宁可回退字母头像。
+pub fn icon_candidates(
+    name: &str, display_icon: &str, install_location: &str, uninstall_command: &str,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |p: String, out: &mut Vec<String>| {
+        if !p.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(&p)) {
+            out.push(p);
+        }
+    };
+    let install_dir = derive_install_dir(install_location, display_icon, uninstall_command);
+    let keywords = app_name_keywords(name);
+    let exe_in = |dir: &str, out: &mut Vec<String>| {
+        if dir.is_empty() { return; }
+        for kw in &keywords {
+            for sub in ["", "\\cmd", "\\bin", "\\mingw64\\bin"] {
+                push(format!("{dir}{sub}\\{kw}.exe"), out);
+            }
+        }
+    };
+    exe_in(&install_dir, &mut out);
+    let icon = parse_display_icon(display_icon);
+    let icon_lower = icon.to_lowercase();
+    let icon_is_image = [".exe", ".ico", ".dll"].iter().any(|e| icon_lower.ends_with(e));
+    if icon_is_image && !is_uninstaller_exe(&icon) {
+        push(icon.clone(), &mut out);
+    }
+    if let Some((program, _)) = parse_uninstall_command(uninstall_command) {
+        exe_in(&win_parent_dir(&program), &mut out);
+    }
+    if icon_is_image && is_uninstaller_exe(&icon) {
+        push(icon, &mut out);
+    }
+    out
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -1627,6 +1743,58 @@ mod tests {
         assert!(parse_appx_json("{}").is_empty());
         assert_eq!(prettify_store_name("Microsoft.ZuneMusic"), "Zune Music");
         assert_eq!(publisher_from_dn("CN=Foo, O=Bar Inc"), "Bar Inc");
+    }
+
+    #[test]
+    fn install_dir_derivation() {
+        // 正常 InstallLocation 直接用
+        assert_eq!(derive_install_dir("C:\\Program Files\\Git", "", ""), "C:\\Program Files\\Git");
+        // Git 真机情形：InstallLocation 为空，卸载命令在安装目录 -> 推导成功
+        assert_eq!(
+            derive_install_dir("", "", "\"C:\\Program Files\\Git\\unins000.exe\""),
+            "C:\\Program Files\\Git");
+        // InstallLocation 误填 Documents（真机打开文档文件夹 bug）-> 用卸载目录纠正
+        assert_eq!(
+            derive_install_dir("C:\\Users\\Administrator\\Documents", "",
+                "\"C:\\Program Files\\Git\\unins000.exe\" /SILENT"),
+            "C:\\Program Files\\Git");
+        // 只有 Documents 且无其他线索 -> 空（前端禁用按钮，不打开错误目录）
+        assert_eq!(derive_install_dir("C:\\Users\\Administrator\\Documents", "", ""), "");
+        // DisplayIcon 所在目录（带索引/引号）
+        assert_eq!(
+            derive_install_dir("", "\"C:\\Program Files\\Git\\cmd\\git.exe\",0", ""),
+            "C:\\Program Files\\Git\\cmd");
+        // msiexec 卸载命令不能推导（System32 不是安装目录）
+        assert_eq!(derive_install_dir("", "", "MsiExec.exe /I{7A3B2C10-0000-0000-0000-000000000001}"), "");
+        assert_eq!(derive_install_dir("", "", "\"C:\\Windows\\System32\\msiexec.exe\" /X{GUID}"), "");
+        // 无引号空格路径卸载命令
+        assert_eq!(
+            derive_install_dir("", "", "C:\\Program Files\\Foo App\\uninstall.exe /S"),
+            "C:\\Program Files\\Foo App");
+        assert!(is_user_shell_folder("C:\\Users\\Administrator\\Documents"));
+        assert!(!is_user_shell_folder("C:\\Program Files\\Git"));
+    }
+
+    #[test]
+    fn icon_candidate_order() {
+        // Git：主程序 exe（cmd 子目录）优先于卸载器 DisplayIcon
+        let c = icon_candidates("Git", "\"C:\\Program Files\\Git\\unins000.exe\"",
+            "", "\"C:\\Program Files\\Git\\unins000.exe\"");
+        assert_eq!(c[0], "C:\\Program Files\\Git\\git.exe");
+        assert!(c.contains(&"C:\\Program Files\\Git\\cmd\\git.exe".to_string()));
+        assert_eq!(c.last().unwrap(), "C:\\Program Files\\Git\\unins000.exe",
+            "uninstaller icon only as last resort");
+        // DisplayIcon .ico 在主程序候选之后、卸载器之前
+        let c = icon_candidates("Foo", "C:\\Foo\\foo.ico", "C:\\Foo", "");
+        assert_eq!(c[0], "C:\\Foo\\foo.exe");
+        assert!(c.contains(&"C:\\Foo\\foo.ico".to_string()));
+        // DisplayIcon 带索引 exe
+        let c = icon_candidates("Bar", "\"D:\\Bar\\bar.exe\",2", "", "");
+        assert!(c.contains(&"D:\\Bar\\bar.exe".to_string()));
+        // 无任何线索 -> 空候选（回退字母头像，不用文件夹/文档通用图标）
+        assert!(icon_candidates("Baz", "", "", "").is_empty());
+        assert!(is_uninstaller_exe("C:\\Git\\unins000.exe"));
+        assert!(!is_uninstaller_exe("C:\\Git\\cmd\\git.exe"));
     }
 
     #[test]
