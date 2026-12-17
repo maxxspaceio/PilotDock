@@ -212,6 +212,16 @@ fn clamp_main_window(app: &tauri::App) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // 单实例（真机教训：每次点桌面图标都新开窗口）。必须最先注册；
+        // 第二次启动只聚焦已有窗口（还原最小化 + 置前），不建新窗口、不触发重扫。
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            use tauri::Manager;
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .setup(|app| {
             clamp_main_window(app);
             Ok(())
