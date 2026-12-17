@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExterna
 import { createPortal } from "react-dom";
 import {
   APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
-  CATEGORIES, aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel,
+  CATEGORIES, aggregateDashboard, analyzePathEntries, appVersionStatus, buildUpgradeIndex, confidenceLabel,
   dedupeEnvEntries, diffEnvImport, effectiveCategory, filterApps, formatBytes, formatKb, isValidEnvName, matchUpgrade,
   matchUpgradeIndexed, parseEnvJson, parseEnvText, parseRuntimeDetailHash, pickBestRuntimeDir,
   resolveRuntimeDetailTab, runtimeBadge, runtimeDetailTabs, runtimeLatestLine, runtimePathLabel,
@@ -170,9 +170,10 @@ function Icon({ d, size = 18 }: { d: string; size?: number }) {
   return (<svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={d} /></svg>);
 }
 
-function Badge({ tone, dot, children }: {
+function Badge({ tone, dot, className = "", children }: {
   tone: "green" | "amber" | "red" | "gray" | "blue";
   dot?: "green" | "gray";
+  className?: string;
   children: React.ReactNode;
 }) {
   const cls = {
@@ -182,11 +183,19 @@ function Badge({ tone, dot, children }: {
   }[tone];
   // nowrap + shrink-0：徽标文字绝不竖排（真机教训：分类徽标被挤成竖排）
   return (
-    <span className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${cls}`}>
+    <span className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${cls} ${className}`}>
       {dot && <span aria-hidden className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot === "green" ? "bg-[#0E7C47]" : "bg-[#9AA3B2]"}`} />}
       {children}
     </span>
   );
+}
+
+/** 程序版本状态徽标：固定宽度居中，放版本号最前面时对齐成一列（新版本/无更新/未检测/检测失败） */
+function VersionStatusBadge({ hasUpgrade, checked, checkFailed }: {
+  hasUpgrade: boolean; checked: boolean; checkFailed?: boolean;
+}) {
+  const s = appVersionStatus(hasUpgrade, checked, checkFailed);
+  return <Badge tone={s.tone} className="w-[60px] justify-center">{s.label}</Badge>;
 }
 
 /** 运行时状态徽标：只显示已安装（绿点）/未安装（灰点），官方版本状态见正文「官方最新」行 */
@@ -329,7 +338,7 @@ export default function App() {
             <img src="/logo.png" alt="PilotDock" className="h-10 w-10 shrink-0 rounded-[10px]" />
             <div className="hidden lg:block">
               <div className="text-[15px] font-bold leading-tight">PilotDock</div>
-              <div className="text-[12px] text-[#434655]">领航台 · v0.1.5</div>
+              <div className="text-[12px] text-[#434655]">领航台 · v0.1.6</div>
             </div>
           </div>
           <nav className="mt-6 flex flex-col gap-1">
@@ -803,6 +812,7 @@ function AppsPage({ settings, toast, nav }: {
                     : tasks.queued.some((t) => t.id === `upgrade:${a.id}`) ? "queued" : undefined}
                   upgrade={upgradeIndex ? matchUpgradeIndexed(a, upgradeIndex) : undefined}
                   checked={!!upgrades}
+                  checkFailed={!!upgradesState.error}
                   selected={selected?.id === a.id}
                   onOpen={() => void openApp(a)}
                   onUpgrade={(u) => setUpgradeTarget({ app: a, upgrade: u })}
@@ -824,7 +834,7 @@ function AppsPage({ settings, toast, nav }: {
           )}
         </div>
       )}
-      <p className="mt-3 text-[12px] text-[#434655]">版本检测经 winget 官方源比对；不在 winget 源中的应用显示「无更新记录」，不代表厂商官网没有新版。Store 应用来自 Get-AppxPackage 枚举。</p>
+      <p className="mt-3 text-[12px] text-[#434655]">版本检测经 winget 官方源比对；不在 winget 源中的应用显示「无更新」，不代表厂商官网没有新版。Store 应用来自 Get-AppxPackage 枚举。</p>
 
       {selected && (
         <AppDrawer app={selected} assoc={assoc}
@@ -833,6 +843,8 @@ function AppsPage({ settings, toast, nav }: {
           savedAt={assocState?.savedAt ?? null}
           onRescan={() => void assocSlice(selected).refresh().catch((e) => toast(String(e)))}
           upgrade={upgradeIndex ? matchUpgradeIndexed(selected, upgradeIndex) : undefined}
+          checked={!!upgrades}
+          checkFailed={!!upgradesState.error}
           onUpgrade={(u) => setUpgradeTarget({ app: selected, upgrade: u })}
           onQuick={(kind) => void quickAction(kind, selected)}
           onMetaSave={(category, tags) => {
@@ -880,8 +892,8 @@ function AppsPage({ settings, toast, nav }: {
   );
 }
 
-const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, upgradeTask, onOpen, onUpgrade, onQuick }: {
-  app: InstalledApp; upgrade?: WingetUpgrade; checked: boolean; selected: boolean;
+const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, checkFailed, selected, upgradeTask, onOpen, onUpgrade, onQuick }: {
+  app: InstalledApp; upgrade?: WingetUpgrade; checked: boolean; checkFailed?: boolean; selected: boolean;
   upgradeTask?: "running" | "queued";
   onOpen: () => void;
   onUpgrade: (u: WingetUpgrade) => void;
@@ -911,16 +923,14 @@ const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, up
       </td>
       <td className="whitespace-nowrap px-3 py-3"><Badge tone="gray">{a.category}</Badge></td>
       <td className="mono whitespace-nowrap px-3 py-3 text-[12px]"
-        title={up ? `${a.version} → 官方 ${up.available}（winget）` : checked ? `${a.version}（winget 无更新记录）` : a.version}>
-        {/* flex：版本号可截断，徽标/状态文案完整横向显示不被省略号吃掉 */}
+        title={up ? `${a.version} → 官方 ${up.available}（winget）` : checked ? `${a.version}（winget 无更新）` : a.version}>
+        {/* 状态 badge 固定宽度放最前面对齐成列，版本号等宽左对齐可截断 */}
         <span className="flex items-center gap-2">
+          <VersionStatusBadge hasUpgrade={!!up} checked={checked} checkFailed={checkFailed} />
           <span className="min-w-0 truncate">
             {a.version || "—"}
             {up && <span className="text-[#9A4D00]"> → {up.available}</span>}
           </span>
-          {up
-            ? <Badge tone="amber">有新版本</Badge>
-            : <span className="shrink-0 text-[11px] text-[#434655]">{checked ? "无更新记录" : "未检测"}</span>}
         </span>
       </td>
       <td className="mono whitespace-nowrap px-3 py-3 text-[12px]">{a.install_date || "—"}</td>
@@ -952,9 +962,9 @@ const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, up
   );
 });
 
-function AppDrawer({ app, assoc, loading, error, savedAt, onRescan, upgrade, onUpgrade, onQuick, onMetaSave, onClose, onUninstall }: {
+function AppDrawer({ app, assoc, loading, error, savedAt, onRescan, upgrade, checked, checkFailed, onUpgrade, onQuick, onMetaSave, onClose, onUninstall }: {
   app: InstalledApp; assoc: AssocPath[]; loading: boolean; error: string; savedAt: number | null;
-  onRescan: () => void; upgrade?: WingetUpgrade;
+  onRescan: () => void; upgrade?: WingetUpgrade; checked: boolean; checkFailed?: boolean;
   onUpgrade: (u: WingetUpgrade) => void;
   onQuick: (kind: "dir" | "locate" | "copy" | "url") => void;
   onMetaSave: (category: string, tags: string[]) => void;
@@ -977,7 +987,10 @@ function AppDrawer({ app, assoc, loading, error, savedAt, onRescan, upgrade, onU
             <p className="truncate text-[12px] text-[#434655]" title={`${app.publisher} · ${app.category} · ${app.source}`}>
               {app.publisher || "未知发布者"} · {app.category} · {app.source}
             </p>
-            <p className="mono mt-1 text-[12px]">版本 {app.version || "—"}{upgrade && <span className="text-[#9A4D00]"> → 官方 {upgrade.available}（winget）</span>}</p>
+            <p className="mono mt-1 flex items-center gap-2 text-[12px]">
+              <VersionStatusBadge hasUpgrade={!!upgrade} checked={checked} checkFailed={checkFailed} />
+              <span>版本 {app.version || "—"}{upgrade && <span className="text-[#9A4D00]"> → 官方 {upgrade.available}（winget）</span>}</span>
+            </p>
           </div>
           <button onClick={onClose} aria-label="关闭详情（Esc）" title="关闭（Esc）" className="rounded-lg px-2 py-1 hover:bg-[#EFF4FF]">✕</button>
         </div>
@@ -1001,7 +1014,9 @@ function AppDrawer({ app, assoc, loading, error, savedAt, onRescan, upgrade, onU
               : (<><dt className="text-[#434655]">卸载命令</dt><dd className="mono break-all">{app.uninstall_command || "—"}</dd></>)}
             {app.url && (<><dt className="text-[#434655]">官网</dt><dd className="mono break-all">
               <button className="text-left text-[#185CE5] underline decoration-[#185CE5]/40 hover:decoration-[#185CE5]"
-                title="在浏览器中打开官网" onClick={() => onQuick("url")}>{app.url}</button></dd></>)}
+                title="在浏览器中打开官网" onClick={() => onQuick("url")}>{app.url}</button>
+              {app.url_source && <span className="ml-2 font-sans text-[11px] text-[#434655]">来源：{app.url_source === "注册表" ? "注册表 URLInfoAbout/HelpLink" : "内置规则库已知官网"}</span>}
+            </dd></>)}
           </dl>
 
           <div className="mt-5 rounded-xl bg-[#F8F9FF] p-3">
@@ -2320,7 +2335,7 @@ function SettingsPage({ settings, onSave, toast }: {
         <img src="/logo.png" alt="PilotDock" className="h-14 w-14 rounded-[14px]" />
         <div>
           <div className="text-[15px] font-bold">PilotDock 领航台</div>
-          <div className="text-[12px] text-[#434655]">版本 v0.1.5 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
+          <div className="text-[12px] text-[#434655]">版本 v0.1.6 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
           <div className="mono mt-1 text-[12px] text-[#434655]">Tauri 2 + React + Rust · Windows 优先</div>
         </div>
       </section>

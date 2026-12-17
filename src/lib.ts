@@ -3,6 +3,8 @@ export interface InstalledApp {
   install_date: string; estimated_size_kb: number; install_location: string;
   uninstall_command: string; quiet_uninstall_command: string;
   display_icon: string; url: string; source: string;
+  /** 官网来源：注册表 / 规则库 / 空（无官网不显示按钮） */
+  url_source?: string;
   system_component: boolean; category: string;
   /** Store/UWP 包全名（仅 source="Store" 时有值） */
   package_full_name?: string;
@@ -178,6 +180,23 @@ export function runtimeLatestLine(r: RuntimeInfo): RuntimeLatestLine {
   if (!r.latest && r.latest_error) return { text: "检测失败", highlight: false };
   if (!r.latest) return { text: "官方版本未检测", highlight: false };
   return { text: r.latest, highlight: false };
+}
+
+export interface AppVersionStatus {
+  label: "新版本" | "无更新" | "未检测" | "检测失败";
+  tone: "amber" | "gray" | "red";
+}
+
+/**
+ * 已安装程序版本状态徽标（Maxx 决策 v0.1.6）：badge 放版本号最前面固定宽度对齐成列，
+ * 文案简洁——有新版本→「新版本」、无更新记录→「无更新」。
+ * 检测失败与未检测分开，绝不把失败说成未检测；已有检测结果时失败不覆盖已知状态。
+ */
+export function appVersionStatus(hasUpgrade: boolean, checked: boolean, checkFailed = false): AppVersionStatus {
+  if (hasUpgrade) return { label: "新版本", tone: "amber" };
+  if (checked) return { label: "无更新", tone: "gray" };
+  if (checkFailed) return { label: "检测失败", tone: "red" };
+  return { label: "未检测", tone: "gray" };
 }
 
 /** 路径行文案：未安装/路径为空/含乱码替换符时明确显示未找到，绝不展示乱码。 */

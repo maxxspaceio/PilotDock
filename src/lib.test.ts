@@ -3,7 +3,7 @@ import {
   APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
   aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel, dedupeEnvEntries, diffEnvImport,
   effectiveCategory, filterApps, formatBytes, isValidEnvName, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
-  parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimeLatestLine, runtimePathLabel,
+  appVersionStatus, parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimeLatestLine, runtimePathLabel,
   runtimeUpdateUnknownCount,
   parseRuntimeDetailHash, resolveRuntimeDetailTab, runtimeDetailTabs, serializeEnvText, sortApps,
   stepRuntimeDetailTab, withMeta, type EnvVar, type InstalledApp, type RuntimeDetail, type RuntimeInfo,
@@ -256,6 +256,19 @@ describe("运行时徽标语义（真机「未检测」混淆回归）", () => {
   });
 });
 
+
+describe("已安装程序版本状态徽标（badge 前置对齐，文案简洁）", () => {
+  it("四态文案与色调：新版本高亮/无更新弱化/未检测弱化/检测失败红", () => {
+    expect(appVersionStatus(true, true)).toEqual({ label: "新版本", tone: "amber" });
+    expect(appVersionStatus(false, true)).toEqual({ label: "无更新", tone: "gray" });
+    expect(appVersionStatus(false, false)).toEqual({ label: "未检测", tone: "gray" });
+    expect(appVersionStatus(false, false, true)).toEqual({ label: "检测失败", tone: "red" });
+  });
+  it("已有检测结果时刷新失败不覆盖已知状态", () => {
+    expect(appVersionStatus(true, true, true).label).toBe("新版本");
+    expect(appVersionStatus(false, true, true).label).toBe("无更新");
+  });
+});
 
 describe("运行时详情抽屉页签", () => {
   const detail: RuntimeDetail = {
