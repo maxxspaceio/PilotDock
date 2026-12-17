@@ -67,12 +67,72 @@ fn quiet_command(program: &str) -> Command {
     cmd
 }
 
+/// 子进程输出统一解码（真机乱码根因：where/winget 等在中文 Windows 控制台
+/// 按 GBK 代码页输出，按 UTF-8 lossy 解码会变成 ◆◆/�）。
+/// 顺序：UTF-16 BOM → UTF-8 BOM → 严格 UTF-8 → Windows 本地代码页
+/// （OEMCP 优先，其次 ACP）→ lossy 兜底。所有子进程输出必须走这里。
+pub fn decode_console_output(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest.chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest.chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(windows)]
+    {
+        // CP_OEMCP=1（控制台代码页，中文系统通常 936/GBK），CP_ACP=0 兜底
+        for codepage in [1u32, 0u32] {
+            if let Some(s) = decode_with_codepage(bytes, codepage) {
+                return s;
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+#[cfg(windows)]
+fn decode_with_codepage(bytes: &[u8], codepage: u32) -> Option<String> {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    if bytes.is_empty() || bytes.len() > i32::MAX as usize {
+        return None;
+    }
+    unsafe {
+        let needed = MultiByteToWideChar(
+            codepage, 0, bytes.as_ptr(), bytes.len() as i32,
+            std::ptr::null_mut(), 0);
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            codepage, 0, bytes.as_ptr(), bytes.len() as i32,
+            wide.as_mut_ptr(), needed);
+        if written <= 0 {
+            return None;
+        }
+        wide.truncate(written as usize);
+        Some(String::from_utf16_lossy(&wide))
+    }
+}
+
+fn output_text(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut s = decode_console_output(stdout);
+    s.push_str(&decode_console_output(stderr));
+    s
+}
+
 fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
     let out = quiet_command(program).args(args).output()
         .map_err(|e| format!("无法运行 {program}：{e}"))?;
-    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
-    s.push_str(&String::from_utf8_lossy(&out.stderr));
-    Ok(s)
+    Ok(output_text(&out.stdout, &out.stderr))
 }
 
 /// 带超时的子进程捕获：PowerShell 等可能挂起的命令超时后杀掉，不拖死扫描。
@@ -97,25 +157,39 @@ fn run_capture_timeout(program: &str, args: &[&str], timeout_secs: u64) -> Resul
             Err(e) => return Err(format!("等待 {program} 失败：{e}")),
         }
     }
-    let mut out = String::new();
+    let mut stdout = Vec::new();
     if let Some(mut so) = child.stdout.take() {
-        let mut buf = Vec::new();
-        let _ = so.read_to_end(&mut buf);
-        out.push_str(&String::from_utf8_lossy(&buf));
+        let _ = so.read_to_end(&mut stdout);
     }
+    let mut stderr = Vec::new();
     if let Some(mut se) = child.stderr.take() {
-        let mut buf = Vec::new();
-        let _ = se.read_to_end(&mut buf);
-        out.push_str(&String::from_utf8_lossy(&buf));
+        let _ = se.read_to_end(&mut stderr);
     }
-    Ok(out)
+    Ok(output_text(&stdout, &stderr))
+}
+
+/// 解析 where/which 输出：只接受真实存在的路径行。
+/// 真机乱码根因：未安装时 where 把「找不到文件」报错（GBK）打到输出，
+/// 旧实现无条件取第一行当路径，解码后成 ◆◆ 显示在卡片路径行。
+pub fn parse_which_output(text: &str, exists: impl Fn(&str) -> bool) -> String {
+    for line in text.lines() {
+        let candidate = line.trim().trim_matches('"').trim();
+        if !candidate.is_empty() && exists(candidate) {
+            return candidate.to_string();
+        }
+    }
+    String::new()
 }
 
 fn which(cmd: &str) -> String {
     let finder = if cfg!(windows) { "where" } else { "which" };
-    run_capture(finder, &[cmd]).ok()
-        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
-        .unwrap_or_default()
+    let Ok(out) = quiet_command(finder).arg(cmd).output() else {
+        return String::new();
+    };
+    if !out.status.success() {
+        return String::new(); // 未找到：报错文本绝不当路径
+    }
+    parse_which_output(&decode_console_output(&out.stdout), |p| Path::new(p).exists())
 }
 
 // ---------------- 已安装程序 ----------------
@@ -425,8 +499,7 @@ pub fn winget_install(id: &str) -> Result<String, String> {
     let out = quiet_command("winget")
         .args(["install", "--id", id, "-e", "--accept-source-agreements", "--accept-package-agreements"])
         .output().map_err(|e| format!("启动 winget 失败：{e}"))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let text = output_text(&out.stdout, &out.stderr);
     if out.status.success() {
         log_history("一键安装", &format!("winget install {id} 成功"));
         Ok(text)
@@ -447,8 +520,7 @@ pub fn winget_upgrade(id: &str) -> Result<String, String> {
     let out = quiet_command("winget")
         .args(["upgrade", "--id", id, "-e", "--accept-source-agreements", "--accept-package-agreements"])
         .output().map_err(|e| format!("启动 winget 失败：{e}"))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    let text = output_text(&out.stdout, &out.stderr);
     if out.status.success() {
         log_history("升级应用", &format!("winget upgrade {id} 成功"));
         Ok(text)
@@ -1081,6 +1153,28 @@ mod tests {
             "NativeTls",
             "official agent must explicitly use NativeTls provider"
         );
+    }
+
+    #[test]
+    fn decode_console_output_handles_utf8_and_boms() {
+        assert_eq!(decode_console_output("go version go1.23".as_bytes()), "go version go1.23");
+        assert_eq!(decode_console_output(&[0xEF, 0xBB, 0xBF, b'o', b'k']), "ok");
+        // UTF-16LE BOM（PowerShell 重定向常见）
+        assert_eq!(decode_console_output(&[0xFF, 0xFE, b'o', 0, b'k', 0]), "ok");
+        // 非法 UTF-8 不 panic（Windows 上按本地代码页解，Linux 上 lossy 兜底）
+        let _ = decode_console_output(&[0xD5, 0xD2, 0xB2, 0xBB, 0xB5, 0xBD]);
+    }
+
+    #[test]
+    fn parse_which_output_rejects_error_text() {
+        // where 未找到时的报错行（解码后中文）不是路径，必须返回空
+        assert_eq!(parse_which_output("信息: 用提供的模式无法找到文件。", |_| false), "");
+        assert_eq!(parse_which_output("◆◆◆◆", |_| false), "");
+        assert_eq!(
+            parse_which_output("C:\\Program Files\\Git\\cmd\\git.exe\r\nC:\\other\\git.exe",
+                |p| p.contains("Git")),
+            "C:\\Program Files\\Git\\cmd\\git.exe");
+        assert_eq!(parse_which_output("", |_| true), "");
     }
 
     #[test]
