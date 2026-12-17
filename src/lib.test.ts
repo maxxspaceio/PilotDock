@@ -3,7 +3,8 @@ import {
   APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
   aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel, dedupeEnvEntries, diffEnvImport,
   effectiveCategory, filterApps, formatBytes, isValidEnvName, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
-  parseEnvText, pickBestRuntimeDir, serializeEnvText, sortApps, withMeta, type EnvVar, type InstalledApp,
+  parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimePathLabel, runtimeUpdateUnknownCount,
+  serializeEnvText, sortApps, withMeta, type EnvVar, type InstalledApp, type RuntimeInfo,
 } from "./lib";
 
 const app = (name: string, category: string, kb: number, date = "", sys = false): InstalledApp => ({
@@ -204,5 +205,47 @@ describe("第二轮审计回归", () => {
       { name: "java_home", value: "C:\\jdk21" },
       { name: "MAVEN_HOME", value: "D:\\maven" },
     ]);
+  });
+});
+
+
+describe("运行时徽标语义（真机「未检测」混淆回归）", () => {
+  const rt = (patch: Partial<RuntimeInfo>): RuntimeInfo => ({
+    key: "java", label: "Java", installed: true, version: "17.0.13", path: "C:\\jdk\\bin\\java.exe",
+    env_hint: "", extra_versions: [], winget_id: "", latest: "", latest_source: "",
+    latest_error: "", status: "unknown", ...patch,
+  });
+  it("已安装 × 未检测/失败/最新/可升级", () => {
+    expect(runtimeBadge(rt({}))).toEqual({ label: "官方版本未检测", tone: "gray" });
+    expect(runtimeBadge(rt({ latest_error: "请求官方源失败" })))
+      .toEqual({ label: "官方版本检测失败", tone: "red" });
+    expect(runtimeBadge(rt({ latest: "17.0.13", status: "latest" })))
+      .toEqual({ label: "已是最新", tone: "green" });
+    expect(runtimeBadge(rt({ latest: "21 LTS", status: "update" })))
+      .toEqual({ label: "可升级到 21 LTS", tone: "amber" });
+    // 部分降级（有可用版本号 + 附带错误说明）以比对结果为准，不误报失败
+    expect(runtimeBadge(rt({ latest: "21 LTS", status: "update", latest_error: "精确版降级" })).label)
+      .toBe("可升级到 21 LTS");
+  });
+  it("未安装保持未安装，不被官方版本状态覆盖", () => {
+    expect(runtimeBadge(rt({ installed: false, version: "", latest: "1.23.4", status: "missing" })))
+      .toEqual({ label: "未安装", tone: "red" });
+    expect(runtimeBadge(rt({ installed: false, version: "", latest_error: "失败", status: "missing" })).label)
+      .toBe("未安装");
+  });
+  it("路径行：未安装/空/乱码显示未找到", () => {
+    expect(runtimePathLabel(rt({ installed: false, path: "◆◆◆" }))).toBe("未在 PATH 中找到");
+    expect(runtimePathLabel(rt({ path: "" }))).toBe("未在 PATH 中找到");
+    expect(runtimePathLabel(rt({ path: "���" }))).toBe("未在 PATH 中找到");
+    expect(runtimePathLabel(rt({}))).toContain("java.exe");
+  });
+  it("总览可升级未知计数：检测失败不算 0 可升级", () => {
+    const list = [
+      rt({ key: "java" }),
+      rt({ key: "python", latest_error: "失败" }),
+      rt({ key: "node", latest: "22", status: "latest" }),
+      rt({ key: "go", installed: false, version: "", status: "missing" }),
+    ];
+    expect(runtimeUpdateUnknownCount(list)).toBe(2);
   });
 });

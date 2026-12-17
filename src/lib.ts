@@ -134,8 +134,41 @@ export function analyzePathEntries(value: string, vars: Record<string, string>, 
   });
 }
 
+export type RuntimeBadgeTone = "green" | "amber" | "red" | "gray";
+export interface RuntimeBadge { label: string; tone: RuntimeBadgeTone }
+
+/**
+ * 运行时徽标：安装状态与官方版本状态分开表达（真机教训：已安装卡片显示
+ * 「未检测」，读起来像应用没检测到，与下方本机版本自相矛盾）。
+ * 已安装时徽标只说官方版本比对结果；检测失败绝不显示成未检测。
+ */
+export function runtimeBadge(r: RuntimeInfo): RuntimeBadge {
+  if (!r.installed) return { label: "未安装", tone: "red" };
+  if (!r.latest && r.latest_error) return { label: "官方版本检测失败", tone: "red" };
+  if (r.status === "latest") return { label: "已是最新", tone: "green" };
+  if (r.status === "update") {
+    return { label: r.latest ? `可升级到 ${r.latest}` : "可升级", tone: "amber" };
+  }
+  if (!r.latest) return { label: "官方版本未检测", tone: "gray" };
+  return { label: "已安装", tone: "gray" };
+}
+
+/** 旧版 runtimeStatusLabel 保留兼容；新 UI 一律用 runtimeBadge。 */
 export function runtimeStatusLabel(status: string): string {
-  return { latest: "已是最新", update: "可升级", missing: "未安装", unknown: "未检测" }[status] || status;
+  return { latest: "已是最新", update: "可升级", missing: "未安装", unknown: "官方版本未检测" }[status] || status;
+}
+
+/** 路径行文案：未安装/路径为空/含乱码替换符时明确显示未找到，绝不展示乱码。 */
+export function runtimePathLabel(r: RuntimeInfo): string {
+  const path = r.path.trim();
+  if (!r.installed || !path || /[\uFFFD\u25C6]{2,}/.test(path)) return "未在 PATH 中找到";
+  return path;
+}
+
+/** 已安装但官方版本未知（未检测或检测失败且无可用版本号）的运行时数。 */
+export function runtimeUpdateUnknownCount(runtimes: RuntimeInfo[]): number {
+  return runtimes.filter((r) => r.installed
+    && r.status !== "latest" && r.status !== "update").length;
 }
 
 
@@ -241,6 +274,7 @@ export interface DashboardData {
   runtimeInstalled: number;
   runtimeTotal: number;
   runtimeUpdates: number;
+  runtimeUpdateUnknown: number; // 已安装但官方版本未检测/失败，可升级数未知
   runtimeMissing: string[];
   pathIssues: number | null; // null = 尚未检测
 }
@@ -269,6 +303,7 @@ export function aggregateDashboard(
     runtimeInstalled: runtimes.filter((r) => r.installed).length,
     runtimeTotal: runtimes.length,
     runtimeUpdates: runtimes.filter((r) => r.status === "update").length,
+    runtimeUpdateUnknown: runtimeUpdateUnknownCount(runtimes),
     runtimeMissing: runtimes.filter((r) => !r.installed).map((r) => r.label),
     pathIssues: pathEntries
       ? pathEntries.filter((e) => !e.exists || e.duplicate).length

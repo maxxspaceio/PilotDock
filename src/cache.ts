@@ -10,9 +10,10 @@
  * - 缓存文件损坏 / 版本不兼容：安全降级为首次扫描，不崩溃、不显示脏数据。
  */
 
-// v2（0.1.4）：Store 应用名称/发布者解析修正，旧缓存里有乱码名与 GUID 发布者，
-// bump 后升级首次启动自动重扫一次，之后恢复缓存秒开。
-export const CACHE_VERSION = 2;
+// v3（0.1.4）：Store 名称/发布者解析修正 + 子进程输出按本地代码页解码
+// （旧缓存可能有 GUID 发布者、where 报错乱码路径），bump 后升级首次
+// 启动自动重扫一次，之后恢复缓存秒开。
+export const CACHE_VERSION = 3;
 export const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 小时
 
 export interface CacheEnvelope<T> {
