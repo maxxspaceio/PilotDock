@@ -184,9 +184,38 @@ async fn fix_runtime_env(key: String, dir: String) -> Result<String, String> {
     blocking(move || platform::fix_runtime_env(&key, &dir)).await
 }
 
+/// 启动时把主窗口钳制到当前显示器工作区（扣除任务栏）内并按工作区居中。
+/// 真机教训：center 按全屏居中，缩放后工作区高度不足时窗口底部被任务栏盖住。
+/// 窗口在配置里 visible:false，这里钳制完再 show，避免先闪现越界位置。
+/// 最大化走原生 toggleMaximize，Windows 会停在工作区内不盖任务栏（真机待确认）。
+fn clamp_main_window(app: &tauri::App) {
+    use tauri::Manager;
+    let Some(window) = app.get_webview_window("main") else { return };
+    let monitor = window.current_monitor().ok().flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let work = monitor.work_area();
+        if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
+            let (x, y, w, h) = core::clamp_window_to_work_area(
+                pos.x, pos.y, size.width, size.height,
+                work.position.x, work.position.y, work.size.width, work.size.height,
+                true,
+            );
+            let _ = window.set_size(tauri::PhysicalSize::new(w, h));
+            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        }
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            clamp_main_window(app);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             list_apps, app_assoc, check_app_updates, run_uninstall, delete_paths,
             detect_runtimes, check_runtime_latest, install_runtime, winget_status,
