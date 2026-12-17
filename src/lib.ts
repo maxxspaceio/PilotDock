@@ -19,6 +19,15 @@ export interface RuntimeInfo {
   env_hint: string; extra_versions: string[]; winget_id: string;
   latest: string; latest_source: string; latest_error: string; status: string;
 }
+export interface RuntimeDetailItem {
+  label: string; value: string; path: string; exists: boolean; size_bytes: number | null;
+}
+export interface RuntimeDetailEntry { name: string; detail: string }
+export interface RuntimeDetailList { title: string; entries: RuntimeDetailEntry[]; total: number; note: string }
+export interface RuntimeDetail {
+  key: string; checked_at: string;
+  items: RuntimeDetailItem[]; lists: RuntimeDetailList[]; notes: string[];
+}
 export interface EnvVar { name: string; value: string; scope: string; expandable: boolean }
 export interface PathEntry { raw: string; expanded: string; exists: boolean; duplicate: boolean }
 

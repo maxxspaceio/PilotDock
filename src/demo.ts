@@ -1,4 +1,4 @@
-import type { AssocPath, EnvVar, InstalledApp, RuntimeInfo, WingetUpgrade } from "./lib";
+import type { AssocPath, EnvVar, InstalledApp, RuntimeDetail, RuntimeInfo, WingetUpgrade } from "./lib";
 
 /** 仅浏览器预览的演示数据；Tauri 真实模式绝不使用。界面有明确「演示数据」标注。 */
 const mk = (p: Partial<InstalledApp> & { name: string }): InstalledApp => ({
@@ -80,3 +80,77 @@ export const DEMO_HISTORY = [
   { time: "2026-12-14 21:03:11", action: "残留移入回收站", detail: "C:\\Users\\Maxx\\AppData\\Roaming\\OldApp" },
   { time: "2026-12-14 20:41:52", action: "修改环境变量", detail: "user JAVA_HOME=C:\\Program Files\\Eclipse Adoptium\\jdk-21", backup: "env-20261214-204152.json" },
 ];
+
+
+const ditem = (label: string, value: string, size: number | null = null) => ({
+  label, value, path: value.startsWith("C:") ? value : "", exists: value.startsWith("C:"), size_bytes: size,
+});
+
+/** 运行时详情演示数据（浏览器预览，界面有演示标注） */
+export const DEMO_RUNTIME_DETAILS: Record<string, RuntimeDetail> = {
+  python: {
+    key: "python", checked_at: "演示检测",
+    items: [
+      ditem("site-packages（库安装目录）", "C:\\Users\\Maxx\\AppData\\Local\\Programs\\Python\\Python312\\Lib\\site-packages", 1_240_000_000),
+      ditem("Scripts 目录", "C:\\Users\\Maxx\\AppData\\Local\\Programs\\Python\\Python312\\Scripts", 18_000_000),
+      ditem("pip 配置文件", "C:\\Users\\Maxx\\AppData\\Roaming\\pip\\pip.ini", 120),
+      ditem("pip 镜像源（index-url）", "https://pypi.tuna.tsinghua.edu.cn/simple"),
+      ditem("pip 缓存目录", "C:\\Users\\Maxx\\AppData\\Local\\pip\\Cache", 860_000_000),
+      ditem("当前虚拟环境（VIRTUAL_ENV）", "未检测到激活的 venv"),
+    ],
+    lists: [
+      { title: "已安装的库（pip list）", total: 5, note: "点下方「检查可更新库」联网比对最新版（手动触发）。",
+        entries: [
+          { name: "numpy", detail: "2.0.0" }, { name: "pandas", detail: "2.2.3" },
+          { name: "pip", detail: "24.3.1" }, { name: "requests", detail: "2.32.3" },
+          { name: "torch", detail: "2.5.1" },
+        ] },
+      { title: "py 启动器多版本", total: 2, note: "",
+        entries: [
+          { name: "-V:3.12 * C:\\Users\\Maxx\\AppData\\Local\\Programs\\Python\\Python312\\python.exe", detail: "" },
+          { name: "-V:3.11 C:\\Users\\Maxx\\AppData\\Local\\Programs\\Python\\Python311\\python.exe", detail: "" },
+        ] },
+    ],
+    notes: [],
+  },
+  java: {
+    key: "java", checked_at: "演示检测",
+    items: [
+      ditem("JAVA_HOME", "C:\\Program Files\\Eclipse Adoptium\\jdk-17（有效）"),
+      ditem("Maven 本地仓库 ~/.m2/repository", "C:\\Users\\Maxx\\.m2\\repository", 3_400_000_000),
+      ditem("Maven 镜像源", "https://maven.aliyun.com/repository/public"),
+      ditem("Gradle 缓存 ~/.gradle", "C:\\Users\\Maxx\\.gradle", 2_100_000_000),
+      ditem("keytool 工具", "C:\\Program Files\\Eclipse Adoptium\\jdk-17\\bin\\keytool.exe"),
+    ],
+    lists: [{ title: "已安装的 JDK 目录", total: 2, note: "", entries: [
+      { name: "C:\\Program Files\\Eclipse Adoptium\\jdk-17", detail: "jdk-17" },
+      { name: "C:\\Program Files\\Java\\jdk1.8.0_422", detail: "jdk1.8.0_422" },
+    ] }],
+    notes: [],
+  },
+  node: {
+    key: "node", checked_at: "演示检测",
+    items: [
+      ditem("npm 缓存目录", "C:\\Users\\Maxx\\AppData\\Local\\npm-cache", 1_900_000_000),
+      ditem("npm registry 镜像源", "https://registry.npmmirror.com/"),
+      ditem("全局 bin 是否在 PATH", "是"),
+    ],
+    lists: [{ title: "npm 全局包", total: 3, note: "", entries: [
+      { name: "@vue/cli", detail: "5.0.8" }, { name: "pnpm", detail: "9.15.0" },
+      { name: "typescript", detail: "5.7.2" },
+    ] }],
+    notes: [],
+  },
+  git: {
+    key: "git", checked_at: "演示检测",
+    items: [
+      ditem("全局配置文件 ~/.gitconfig", "C:\\Users\\Maxx\\.gitconfig", 640),
+      ditem("user.name", "Maxx"),
+      ditem("user.email", "maxx@example.com"),
+      ditem("credential helper", "manager"),
+      ditem("默认分支（init.defaultBranch）", "main"),
+      ditem("http.proxy 代理主机", "127.0.0.1:7890"),
+    ],
+    lists: [], notes: [],
+  },
+};

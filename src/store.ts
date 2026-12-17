@@ -3,7 +3,7 @@
  * 切页不卸载数据；写操作只失效相关切片。
  */
 import { CachedSlice, type PersistAdapter } from "./cache";
-import type { AppMetaMap, AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeInfo, WingetUpgrade } from "./lib";
+import type { AppMetaMap, AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeDetail, RuntimeInfo, WingetUpgrade } from "./lib";
 import { DEMO_APPS, DEMO_ENV, DEMO_HISTORY, DEMO_RUNTIMES, DEMO_UPGRADES, demoAssoc } from "./demo";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -157,6 +157,16 @@ export function assocSlice(app: InstalledApp): CachedSlice<AssocPath[]> {
 }
 
 /** 卸载/删除残留后：只失效程序列表、版本检测、该应用关联与历史 */
+/** 运行时详情缓存：点开卡片才懒加载检测，结果落盘，手动刷新；不自动扫描 */
+export const runtimeDetailsSlice = new CachedSlice<Record<string, RuntimeDetail>>({
+  key: "runtime-details",
+  stage: "正在检测运行时详情…",
+  persist,
+  autoLoad: false,
+  ttlMs: Number.MAX_SAFE_INTEGER,
+  loader: async () => ({}),
+});
+
 export function invalidateAfterUninstall(appId?: string) {
   appsSlice.invalidate();
   upgradesSlice.invalidate();
@@ -166,6 +176,7 @@ export function invalidateAfterUninstall(appId?: string) {
 
 /** 安装/升级运行时后：失效环境检测、官方版本、程序列表（新装的运行时会出现在程序列表）与历史 */
 export function invalidateAfterInstall() {
+  runtimeDetailsSlice.invalidate();
   runtimesSlice.invalidate();
   latestSlice.invalidate();
   appsSlice.invalidate();

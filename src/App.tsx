@@ -7,15 +7,16 @@ import {
   matchUpgradeIndexed, parseEnvJson, parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimePathLabel,
   runtimeUpdateUnknownCount, sortApps, withMeta,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
-  type PathEntry, type RuntimeInfo, type SortKey, type WingetUpgrade,
+  type PathEntry, type RuntimeDetail, type RuntimeDetailEntry, type RuntimeDetailList, type RuntimeInfo,
+  type SortKey, type WingetUpgrade,
 } from "./lib";
-import { DEMO_APPS } from "./demo";
+import { DEMO_APPS, DEMO_RUNTIME_DETAILS } from "./demo";
 import { busy, formatScanTime, type CachedSlice } from "./cache";
 import { taskQueue } from "./tasks";
 import {
   appMetaSlice, appsSlice, assocSlice, envVarsSlice, historySlice, invalidateAfterEnvChange,
   invalidateAfterInstall, invalidateAfterUninstall, invoke, isTauri, latestSlice,
-  pathHealthSlice, runtimesSlice, upgradesSlice,
+  pathHealthSlice, runtimeDetailsSlice, runtimesSlice, upgradesSlice,
 } from "./store";
 
 /** 订阅缓存切片：切页回来直接拿到上次数据，不重扫 */
@@ -1221,6 +1222,163 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone, onResca
   );
 }
 
+
+/** 运行时详情展开区：懒加载（点开才检测）、结果缓存、手动刷新；不拖慢环境页首屏 */
+function RuntimeDetailPanel({ runtime: r, toast }: { runtime: RuntimeInfo; toast: (m: string) => void }) {
+  const detailsState = useSlice(runtimeDetailsSlice);
+  const detail = detailsState.data?.[r.key] ?? null;
+  const [open, setOpen] = useState(() => !isTauri && location.hash.includes(`detail=${r.key}`));
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [outdated, setOutdated] = useState<RuntimeDetailEntry[] | null>(null);
+  const [outdatedLoading, setOutdatedLoading] = useState(false);
+
+  const load = useCallback(async (force: boolean) => {
+    if (!force && detail) return;
+    setLoading(true); setError("");
+    busy.begin(`detail:${r.key}`, `正在检测 ${r.label} 详情…`);
+    try {
+      const data = !isTauri
+        ? (DEMO_RUNTIME_DETAILS[r.key] ?? { key: r.key, checked_at: "演示检测", items: [], lists: [], notes: ["演示模式暂无此运行时详情示例。"] })
+        : await invoke<RuntimeDetail>("get_runtime_details", { key: r.key });
+      runtimeDetailsSlice.update({ ...(detailsState.data ?? {}), [r.key]: data });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLoading(false);
+      busy.end(`detail:${r.key}`);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [r.key, r.label, detail]);
+
+  useEffect(() => { if (open) void load(false); }, [open, load]);
+
+  const checkOutdated = async () => {
+    setOutdatedLoading(true);
+    busy.begin("pip-outdated", "正在联网检查可更新的 Python 库…");
+    try {
+      const entries = !isTauri
+        ? [{ name: "numpy", detail: "2.0.0 → 2.1.3" }, { name: "requests", detail: "2.32.3 → 2.33.0" }]
+        : await invoke<RuntimeDetailEntry[]>("check_pip_outdated");
+      setOutdated(entries);
+      toast(entries.length ? `有 ${entries.length} 个库可更新` : "全部库已是最新");
+    } catch (e) {
+      toast(`检查可更新库失败：${String(e)}`);
+    } finally {
+      setOutdatedLoading(false);
+      busy.end("pip-outdated");
+    }
+  };
+
+  const openDir = async (path: string) => {
+    if (!isTauri) { toast(`演示模式：将打开 ${path}`); return; }
+    try { await invoke("open_path", { path, select: false }); }
+    catch (e) { toast(String(e)); }
+  };
+  const copyPath = async (path: string) => {
+    try { await navigator.clipboard.writeText(path); toast("路径已复制"); }
+    catch { toast("复制失败"); }
+  };
+
+  return (
+    <div className="mt-3 border-t border-[#C3C6D7]/50 pt-3">
+      <button className="text-[13px] font-semibold text-[#185CE5] hover:underline"
+        aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        {open ? "收起详情" : "详情：目录 / 配置 / 已装列表"}
+      </button>
+      {open && (
+        <div className="mt-3">
+          {loading && !detail && (
+            <p className="flex items-center gap-2 text-[12px] text-[#0045B9]" role="status">
+              <Spinner /> 正在检测 {r.label} 详情（目录大小/配置/列表），界面可继续操作…
+            </p>
+          )}
+          {error && <p className="rounded-lg bg-[#FFDAD6] p-3 text-[12px] text-[#93000A]" role="alert">详情检测失败：{error}</p>}
+          {detail && (
+            <>
+              <div className="flex items-center gap-2 text-[12px] text-[#434655]">
+                <span>检测于 {detail.checked_at}（缓存，手动刷新）</span>
+                <button className="ml-auto whitespace-nowrap font-semibold text-[#185CE5] hover:underline"
+                  disabled={loading} onClick={() => void load(true)}>
+                  {loading ? "刷新中…" : "刷新详情"}
+                </button>
+              </div>
+              <dl className="mt-2 flex flex-col gap-1.5">
+                {detail.items.map((it) => (
+                  <div key={it.label} className="flex items-start gap-2 rounded-lg bg-[#F8F9FF] px-3 py-2 text-[12px]">
+                    <dt className="w-[132px] shrink-0 font-medium text-[#434655]">{it.label}</dt>
+                    <dd className="mono min-w-0 flex-1 break-all">
+                      {it.value}
+                      {it.size_bytes !== null && <span className="ml-2 font-sans text-[#434655]">约 {formatBytes(it.size_bytes)}</span>}
+                    </dd>
+                    {it.path && (
+                      <span className="flex shrink-0 gap-1">
+                        <button className="whitespace-nowrap rounded-md px-2 py-0.5 font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                          onClick={() => void openDir(it.path)}>打开目录</button>
+                        <button className="whitespace-nowrap rounded-md px-2 py-0.5 font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                          onClick={() => void copyPath(it.path)}>复制路径</button>
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </dl>
+              {detail.lists.map((list) => (
+                <DetailListView key={list.title} list={list} />
+              ))}
+              {r.key === "python" && (
+                <div className="mt-3">
+                  <button className={btnGhost} disabled={outdatedLoading} onClick={() => void checkOutdated()}>
+                    {outdatedLoading ? <><Spinner /> 正在联网检查可更新库…</> : "检查可更新库（pip list --outdated）"}
+                  </button>
+                  {outdated && (
+                    <DetailListView list={{
+                      title: "可更新的库", entries: outdated, total: outdated.length,
+                      note: outdated.length === 0 ? "全部库已是最新。" : "",
+                    }} />
+                  )}
+                </div>
+              )}
+              {detail.notes.map((n) => (
+                <p key={n} className="mt-2 text-[12px] text-[#434655]">{n}</p>
+              ))}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DetailListView({ list }: { list: RuntimeDetailList }) {
+  const [query, setQuery] = useState("");
+  const filtered = query
+    ? list.entries.filter((e) => e.name.toLowerCase().includes(query.toLowerCase()))
+    : list.entries;
+  return (
+    <div className="mt-3 rounded-lg bg-[#F8F9FF] p-3">
+      <div className="flex items-center gap-2">
+        <span className="text-[12px] font-semibold">{list.title}（共 {list.total} 项）</span>
+        {list.total > 8 && (
+          <input value={query} onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索…" aria-label={`搜索${list.title}`}
+            className="ml-auto w-[160px] rounded-md border border-[#C3C6D7] bg-white px-2 py-1 text-[12px] outline-none focus:border-[#185CE5]" />
+        )}
+      </div>
+      {list.note && <p className="mt-1 text-[12px] text-[#434655]">{list.note}</p>}
+      <div className="mt-2 max-h-[220px] overflow-y-auto">
+        {filtered.slice(0, 300).map((e, i) => (
+          <p key={`${e.name}-${i}`} className="mono flex gap-3 py-0.5 text-[12px]">
+            <span className="min-w-0 flex-1 break-all">{e.name}</span>
+            {e.detail && <span className="shrink-0 text-[#434655]">{e.detail}</span>}
+          </p>
+        ))}
+        {filtered.length === 0 && <p className="py-1 text-[12px] text-[#434655]">无匹配项。</p>}
+        {filtered.length > 300 && <p className="py-1 text-[12px] text-[#434655]">仅显示前 300 项，用搜索缩小范围。</p>}
+      </div>
+    </div>
+  );
+}
+
 // ---------------- 开发环境 ----------------
 function EnvsPage({ toast }: { toast: (m: string) => void }) {
   const runtimesState = useSlice(runtimesSlice);
@@ -1395,6 +1553,7 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
                   : r.installed ? (r.status === "update" ? "一键升级到官方版" : "重新安装官方版") : "一键安装"}
               </button>
             </div>
+            <RuntimeDetailPanel runtime={r} toast={toast} />
           </section>
         ))}
       </div>
