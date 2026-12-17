@@ -2449,7 +2449,7 @@ dependencies = [
 
 [[package]]
 name = "pilotdock"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "pilotdock-core",
  "serde_json",
@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "pilotdock-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "serde",
