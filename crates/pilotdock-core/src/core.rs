@@ -1501,6 +1501,207 @@ pub fn icon_candidates(
     out
 }
 
+
+// ---------- 图标选源打分（v0.1.5：猜路径升级为打分制） ----------
+// 真机教训：钉钉主 exe 在 DingDing\main\current\DingTalk.exe，旧规则只猜
+// 安装目录/cmd/bin 下「应用名.exe」，中文名无英文关键词、子目录深度不够，
+// 最终选到卸载器/通用文档图标。现改为：平台层收集真实存在的候选
+// （DisplayIcon、安装目录浅层递归扫描 exe、卸载目录 exe、开始菜单快捷方式
+// 目标），按文件名匹配/来源/位置/体积打分，辅助程序重罚，最高分先提取。
+
+/// 已知中文应用的英文 exe 名（只做文件名匹配，不写死路径）。
+/// 顺序重要：长名在前（企业微信先于微信、QQ音乐先于 QQ）。
+const KNOWN_EXE_STEMS: &[(&str, &[&str])] = &[
+    ("企业微信", &["wxwork"]),
+    ("腾讯会议", &["wemeet"]),
+    ("百度网盘", &["baidunetdisk"]),
+    ("网易云音乐", &["cloudmusic"]),
+    ("哔哩哔哩", &["bilibili"]),
+    ("bilibili", &["bilibili"]),
+    ("qq音乐", &["qqmusic"]),
+    ("爱奇艺", &["qyclient", "iqiyi"]),
+    ("钉钉", &["dingtalk"]),
+    ("dingding", &["dingtalk"]),
+    ("微信", &["wechat", "weixin"]),
+    ("飞书", &["feishu", "lark"]),
+    ("迅雷", &["thunder"]),
+    ("优酷", &["youku"]),
+    ("抖音", &["douyin"]),
+    ("向日葵", &["sunloginclient", "sunlogin"]),
+    ("有道", &["youdaodict", "youdao"]),
+    ("阿里旺旺", &["aliworkbench"]),
+    ("360安全卫士", &["360safe"]),
+    ("wps", &["wps", "wpsoffice"]),
+    ("qq", &["qq"]),
+];
+
+/// 应用名对应的已知英文 exe 主名（小写）。无映射返回空。
+pub fn known_exe_stems(app_name: &str) -> Vec<String> {
+    let lower = app_name.to_lowercase();
+    for (key, stems) in KNOWN_EXE_STEMS {
+        if lower.contains(key) {
+            return stems.iter().map(|s| s.to_string()).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// 是否辅助程序 exe（更新器/崩溃转储/助手/服务等）：图标多为通用图，
+/// 选源时重罚，只在无其他候选时才可能被选。
+pub fn is_helper_exe(path: &str) -> bool {
+    let f = win_file_name(path).to_lowercase();
+    let stem = f.strip_suffix(".exe").unwrap_or(&f);
+    const HELPER_TOKENS: &[&str] = &[
+        "crash", "dump", "updater", "update", "helper", "setup", "installer",
+        "uninstall", "unins", "repair", "diagnostic", "feedback", "report",
+        "service", "daemon", "tray", "notify", "launcher_helper",
+    ];
+    HELPER_TOKENS.iter().any(|t| stem.contains(t))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconSource {
+    /// 注册表 DisplayIcon 指向的文件
+    DisplayIcon,
+    /// 安装目录浅层递归扫描到的真实 exe
+    ScannedExe,
+    /// 按应用名猜测的路径（旧规则候选）
+    GuessedExe,
+    /// 卸载命令所在目录扫描到的 exe
+    UninstallDirExe,
+    /// 开始菜单快捷方式目标
+    StartMenuShortcut,
+}
+
+#[derive(Debug, Clone)]
+pub struct IconCandidateInput {
+    pub path: String,
+    pub size: u64,
+    pub source: IconSource,
+}
+
+/// 单个图标候选打分（越高越像主程序）。install_dir 用于算相对深度与 current 目录加分。
+pub fn score_icon_candidate(
+    app_name: &str, install_dir: &str, cand: &IconCandidateInput,
+) -> i32 {
+    let path = cand.path.trim().trim_matches('"');
+    let lower = path.to_lowercase().replace('/', "\\");
+    let file = win_file_name(path).to_lowercase();
+    let stem = file.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or(file.clone());
+    let mut score: i32 = 0;
+
+    // 文件名匹配：已知英文名 > 应用名关键词全等 > 包含
+    let known = known_exe_stems(app_name);
+    let keywords = app_name_keywords(app_name);
+    if known.iter().any(|k| k == &stem) {
+        score += 100;
+    } else if keywords.iter().any(|k| k == &stem) {
+        score += 90;
+    } else if keywords.iter().any(|k| k.len() >= 3 && (stem.contains(k) || k.contains(&stem))) {
+        score += 50;
+    } else if known.iter().any(|k| stem.contains(k) || k.contains(&stem)) {
+        score += 60;
+    }
+
+    // 来源可信度
+    score += match cand.source {
+        IconSource::StartMenuShortcut => 40,
+        IconSource::DisplayIcon => 35,
+        IconSource::GuessedExe => 15,
+        IconSource::ScannedExe => 10,
+        IconSource::UninstallDirExe => 5,
+    };
+
+    // 位置：current 子目录多为当前版本主程序（钉钉 main\current、VS Code 等）
+    if lower.contains("\\current\\") { score += 25; }
+    if lower.contains("\\bin\\") || lower.ends_with("\\bin") { score += 5; }
+    let install_lower = install_dir.trim().trim_matches('"').trim_end_matches('\\').to_lowercase();
+    if !install_lower.is_empty() && lower.starts_with(&install_lower) {
+        let rel = &lower[install_lower.len()..];
+        let depth = rel.matches('\\').count().saturating_sub(1);
+        score += match depth { 0 => 10, 1 => 6, 2 => 3, _ => 0 };
+    }
+
+    // 体积：主程序通常体积大，辅助小工具体积小
+    score += match cand.size {
+        s if s >= 50_000_000 => 20,
+        s if s >= 10_000_000 => 15,
+        s if s >= 1_000_000 => 10,
+        s if s >= 100_000 => 5,
+        s if s > 0 && s < 20_000 => -10,
+        _ => 0,
+    };
+
+    // 文件类型：.ico 是专用图标文件加分；.dll 资源图标次之
+    if file.ends_with(".ico") { score += 30; }
+    if file.ends_with(".dll") { score -= 10; }
+
+    // 辅助/卸载程序重罚：排到最后，宁可回退字母头像也不先用通用图标
+    if is_uninstaller_exe(path) { score -= 300; }
+    else if is_helper_exe(path) { score -= 200; }
+
+    score
+}
+
+/// 候选排序：去重（大小写不敏感，保留高分来源）、按分数降序。
+/// 返回有序路径列表，平台层逐个提取，首个成功即用。
+pub fn rank_icon_candidates(
+    app_name: &str, install_dir: &str, candidates: Vec<IconCandidateInput>,
+) -> Vec<String> {
+    let mut scored: Vec<(i32, String)> = Vec::new();
+    for cand in candidates {
+        if cand.path.trim().is_empty() { continue; }
+        let score = score_icon_candidate(app_name, install_dir, &cand);
+        if let Some(existing) = scored.iter_mut()
+            .find(|(_, p)| p.eq_ignore_ascii_case(&cand.path)) {
+            if score > existing.0 { existing.0 = score; }
+        } else {
+            scored.push((score, cand.path));
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, p)| p).collect()
+}
+
+/// 从 .lnk 快捷方式字节里提取可能的 exe 目标路径（UTF-16LE 字符串扫描）。
+/// 只做候选收集，平台层再校验文件存在；提取不到返回空，不报错。
+pub fn extract_lnk_exe_targets(bytes: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // UTF-16LE 可打印字符串扫描
+    let mut cur: Vec<u16> = Vec::new();
+    let mut flush = |cur: &mut Vec<u16>, out: &mut Vec<String>| {
+        if cur.len() >= 8 {
+            if let Ok(s) = String::from_utf16(cur) {
+                let lower = s.to_lowercase();
+                if lower.ends_with(".exe") && s.contains(":\\") {
+                    // 截到盘符处，去掉前导垃圾字符
+                    if let Some(pos) = s.find(":\\") {
+                        let start = pos.saturating_sub(1);
+                        let path = s[start..].trim().to_string();
+                        if !out.iter().any(|e| e.eq_ignore_ascii_case(&path)) {
+                            out.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        cur.clear();
+    };
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let unit = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        if (0x20..=0x7e).contains(&unit) || unit >= 0x4e00 {
+            cur.push(unit);
+            i += 2;
+        } else {
+            flush(&mut cur, &mut out);
+            i += 1;
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -2042,6 +2243,90 @@ mod tests {
         assert!(icon_candidates("Baz", "", "", "").is_empty());
         assert!(is_uninstaller_exe("C:\\Git\\unins000.exe"));
         assert!(!is_uninstaller_exe("C:\\Git\\cmd\\git.exe"));
+    }
+
+    #[test]
+    fn icon_scoring_dingtalk_layout() {
+        // 钉钉式结构：主 exe 在 main\current 子目录，旁边有 CrashDumper/卸载器
+        let install = "C:\\Program Files (x86)\\DingDing";
+        let cands = vec![
+            IconCandidateInput { path: format!("{install}\\DingDingUninstaller.exe"), size: 2_000_000, source: IconSource::ScannedExe },
+            IconCandidateInput { path: format!("{install}\\main\\current\\CrashDumper.exe"), size: 500_000, source: IconSource::ScannedExe },
+            IconCandidateInput { path: format!("{install}\\main\\current\\DingTalk.exe"), size: 180_000_000, source: IconSource::ScannedExe },
+            IconCandidateInput { path: format!("{install}\\main\\current\\DingTalkUpdater.exe"), size: 3_000_000, source: IconSource::ScannedExe },
+        ];
+        let ranked = rank_icon_candidates("钉钉", install, cands);
+        assert_eq!(ranked[0], format!("{install}\\main\\current\\DingTalk.exe"),
+            "known stem + current dir + large size wins");
+        assert!(ranked.last().unwrap().contains("Uninstaller"),
+            "uninstaller ranked last");
+        let crash_pos = ranked.iter().position(|p| p.contains("CrashDumper")).unwrap();
+        let updater_pos = ranked.iter().position(|p| p.contains("Updater")).unwrap();
+        assert!(crash_pos > 0 && updater_pos > 0, "helpers never first");
+    }
+
+    #[test]
+    fn icon_scoring_display_icon_fallback_and_helpers() {
+        // DisplayIcon 指向卸载器时，扫描到的主程序应排在它前面（失效/通用回退）
+        let install = "C:\\Program Files\\Git";
+        let cands = vec![
+            IconCandidateInput { path: format!("{install}\\unins000.exe"), size: 1_000_000, source: IconSource::DisplayIcon },
+            IconCandidateInput { path: format!("{install}\\cmd\\git.exe"), size: 200_000, source: IconSource::ScannedExe },
+        ];
+        let ranked = rank_icon_candidates("Git", install, cands);
+        assert_eq!(ranked[0], format!("{install}\\cmd\\git.exe"));
+        // DisplayIcon .ico 专用图标文件优先于无关小 exe
+        let cands = vec![
+            IconCandidateInput { path: "C:\\Foo\\helper.exe".into(), size: 50_000, source: IconSource::ScannedExe },
+            IconCandidateInput { path: "C:\\Foo\\foo.ico".into(), size: 10_000, source: IconSource::DisplayIcon },
+        ];
+        assert_eq!(rank_icon_candidates("Foo", "C:\\Foo", cands)[0], "C:\\Foo\\foo.ico");
+        // 辅助程序识别
+        assert!(is_helper_exe("C:\\App\\CrashDumper.exe"));
+        assert!(is_helper_exe("C:\\App\\AppUpdater.exe"));
+        assert!(is_helper_exe("C:\\App\\setup.exe"));
+        assert!(!is_helper_exe("C:\\App\\DingTalk.exe"));
+        assert!(!is_helper_exe("C:\\App\\WeChat.exe"));
+        // 去重保留高分来源
+        let dup = vec![
+            IconCandidateInput { path: "C:\\App\\app.exe".into(), size: 100, source: IconSource::ScannedExe },
+            IconCandidateInput { path: "c:\\app\\APP.EXE".into(), size: 100, source: IconSource::StartMenuShortcut },
+        ];
+        assert_eq!(rank_icon_candidates("App", "C:\\App", dup).len(), 1);
+    }
+
+    #[test]
+    fn icon_known_chinese_stems() {
+        assert_eq!(known_exe_stems("钉钉"), vec!["dingtalk"]);
+        assert_eq!(known_exe_stems("微信"), vec!["wechat", "weixin"]);
+        assert_eq!(known_exe_stems("企业微信"), vec!["wxwork"], "long name wins over 微信");
+        assert_eq!(known_exe_stems("QQ音乐"), vec!["qqmusic"], "QQ音乐 wins over QQ");
+        assert_eq!(known_exe_stems("QQ"), vec!["qq"]);
+        assert_eq!(known_exe_stems("飞书"), vec!["feishu", "lark"]);
+        assert_eq!(known_exe_stems("腾讯会议"), vec!["wemeet"]);
+        assert_eq!(known_exe_stems("百度网盘"), vec!["baidunetdisk"]);
+        assert_eq!(known_exe_stems("网易云音乐"), vec!["cloudmusic"]);
+        assert_eq!(known_exe_stems("哔哩哔哩"), vec!["bilibili"]);
+        assert!(known_exe_stems("Visual Studio Code").is_empty());
+        // 微信新版 Weixin.exe 与旧版 WeChat.exe 都能命中
+        let install = "C:\\Program Files\\Tencent\\Weixin";
+        let cands = vec![
+            IconCandidateInput { path: format!("{install}\\Weixin.exe"), size: 150_000_000, source: IconSource::ScannedExe },
+            IconCandidateInput { path: format!("{install}\\WeChatAppEx.exe"), size: 20_000_000, source: IconSource::ScannedExe },
+        ];
+        assert!(rank_icon_candidates("微信", install, cands)[0].ends_with("Weixin.exe"));
+    }
+
+    #[test]
+    fn lnk_target_extraction() {
+        // 构造含 UTF-16LE 目标路径的假 .lnk 字节
+        let target = "C:\\Program Files (x86)\\DingDing\\main\\current\\DingTalk.exe";
+        let mut bytes: Vec<u8> = vec![0x4c, 0x00, 0x00, 0x00];
+        for u in target.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()); }
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        let out = extract_lnk_exe_targets(&bytes);
+        assert_eq!(out, vec![target.to_string()]);
+        assert!(extract_lnk_exe_targets(&[0u8; 64]).is_empty());
     }
 
     #[test]

@@ -1642,50 +1642,194 @@ mod cache_tests {
 
 
 // ---------------- 应用图标 ----------------
-/// 取应用图标（data URL）。候选源有序（见 core::icon_candidates）：
-/// 安装目录主程序 exe > DisplayIcon exe/ico > 卸载目录主程序 > 卸载器图标；
-/// 逐个试存在性与提取，首个成功即用（真机 bug：Git 选到通用文档图标）。
-/// 结果落盘缓存 icons-v2（键含候选路径+大小+修改时间；v2 目录使旧错误图标失效），
-/// 全部候选失败写负缓存；前端失败回退字母头像。
-pub fn get_app_icon(
-    name: &str, display_icon: &str, install_location: &str, uninstall_command: &str,
-) -> String {
-    let candidates = icon_candidates(
-        name,
-        &expand_env_path(display_icon),
-        &expand_env_path(install_location),
-        &expand_env_path(uninstall_command),
-    );
-    let dir = app_data_dir().join("icons-v2");
-    for candidate in &candidates {
-        if !Path::new(candidate).is_file() { continue; }
-        let meta = std::fs::metadata(candidate).ok();
-        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let mtime = meta.as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64).unwrap_or(0);
-        let key = icon_cache_key(candidate, size, mtime);
-        let png_file = dir.join(format!("{key}.png"));
-        let none_file = dir.join(format!("{key}.none"));
-        if let Ok(bytes) = std::fs::read(&png_file) {
-            if !bytes.is_empty() {
-                return format!("data:image/png;base64,{}", base64_encode(&bytes));
-            }
-        }
-        if none_file.exists() { continue; }
-        let _ = std::fs::create_dir_all(&dir);
-        match extract_icon_png(candidate) {
-            Some(png) => {
-                let _ = std::fs::write(&png_file, &png);
-                return format!("data:image/png;base64,{}", base64_encode(&png));
-            }
-            None => {
-                let _ = std::fs::write(&none_file, b"");
+/// 浅层递归扫描目录下 exe（深度/条目预算双限，跳过符号链接与无关大目录）。
+fn scan_exe_candidates(
+    root: &str, max_depth: usize, budget: usize, source: IconSource,
+    out: &mut Vec<IconCandidateInput>,
+) {
+    if root.is_empty() { return; }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(PathBuf::from(root), 0)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > budget { return; }
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_dir() && !ft.is_symlink() && depth < max_depth {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if matches!(name.as_str(), "node_modules" | ".git" | "__pycache__" | "cache" | "caches") {
+                    continue;
+                }
+                stack.push((path, depth + 1));
+            } else if ft.is_file()
+                && path.extension().map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(false)
+            {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(IconCandidateInput {
+                    path: path.to_string_lossy().to_string(), size, source,
+                });
             }
         }
     }
+}
+
+/// 开始菜单快捷方式目标（回退来源）：只看文件名与应用名/已知英文名匹配的 .lnk，
+/// 解析目标 exe 路径并校验存在。扫描有条目预算，不拖慢列表。
+fn start_menu_candidates(name: &str) -> Vec<IconCandidateInput> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(pd) = std::env::var("ProgramData") {
+        roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(ad) = std::env::var("APPDATA") {
+        roots.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    let known = known_exe_stems(name);
+    let name_lower = name.to_lowercase();
+    let mut out: Vec<IconCandidateInput> = Vec::new();
+    let mut seen = 0usize;
+    for root in roots {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root, 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                seen += 1;
+                if seen > 1200 { return out; }
+                let Ok(ft) = entry.file_type() else { continue };
+                let path = entry.path();
+                if ft.is_dir() && !ft.is_symlink() && depth < 3 {
+                    stack.push((path, depth + 1));
+                } else if ft.is_file()
+                    && path.extension().map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false)
+                {
+                    let stem = path.file_stem()
+                        .map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    let matched = stem.contains(&name_lower)
+                        || known.iter().any(|k| stem.contains(k));
+                    if !matched { continue; }
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        for target in extract_lnk_exe_targets(&bytes) {
+                            if Path::new(&target).is_file() {
+                                let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+                                out.push(IconCandidateInput {
+                                    path: target, size, source: IconSource::StartMenuShortcut,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 取应用图标（data URL）。选源打分制（见 core::score_icon_candidate）：
+/// 候选 = DisplayIcon + 安装目录浅层扫描 exe（深度 3）+ 猜测路径 +
+/// 卸载目录 exe，必要时加开始菜单快捷方式目标；按文件名匹配（已知中文
+/// 应用英文名优先）/来源/current 目录/体积打分，辅助与卸载程序重罚。
+/// 结果落盘缓存 icons-v3（规则升级使旧错误图标与负缓存失效），
+/// 另有 per-app 选源索引避免每次启动重扫目录；全部失败回退字母头像。
+pub fn get_app_icon(
+    name: &str, display_icon: &str, install_location: &str, uninstall_command: &str,
+) -> String {
+    let display_icon = expand_env_path(display_icon);
+    let install_location = expand_env_path(install_location);
+    let uninstall_command = expand_env_path(uninstall_command);
+    let install_dir = derive_install_dir(&install_location, &display_icon, &uninstall_command);
+    let dir = app_data_dir().join("icons-v3");
+    let _ = std::fs::create_dir_all(&dir);
+
+    // per-app 选源索引：命中且源文件还在，直接用，不重扫目录
+    let app_key = icon_cache_key(
+        &format!("{name}|{install_dir}|{display_icon}|{uninstall_command}"), 0, 0);
+    let src_file = dir.join(format!("{app_key}.src"));
+    if let Ok(chosen) = std::fs::read_to_string(&src_file) {
+        let chosen = chosen.trim().to_string();
+        if !chosen.is_empty() && Path::new(&chosen).is_file() {
+            if let Some(url) = icon_from_candidate(&dir, &chosen) {
+                return url;
+            }
+            let _ = std::fs::remove_file(&src_file);
+        }
+    }
+
+    let mut candidates: Vec<IconCandidateInput> = Vec::new();
+    let icon = parse_display_icon(&display_icon);
+    if !icon.is_empty() && Path::new(&icon).is_file() {
+        let size = std::fs::metadata(&icon).map(|m| m.len()).unwrap_or(0);
+        candidates.push(IconCandidateInput { path: icon, size, source: IconSource::DisplayIcon });
+    }
+    for guessed in icon_candidates(name, &display_icon, &install_location, &uninstall_command) {
+        if Path::new(&guessed).is_file() {
+            let size = std::fs::metadata(&guessed).map(|m| m.len()).unwrap_or(0);
+            candidates.push(IconCandidateInput { path: guessed, size, source: IconSource::GuessedExe });
+        }
+    }
+    scan_exe_candidates(&install_dir, 3, 2000, IconSource::ScannedExe, &mut candidates);
+    if let Some((program, _)) = parse_uninstall_command(&uninstall_command) {
+        let udir = win_parent_dir(&program);
+        if !udir.is_empty() && !udir.eq_ignore_ascii_case(&install_dir) {
+            scan_exe_candidates(&udir, 2, 800, IconSource::UninstallDirExe, &mut candidates);
+        }
+    }
+
+    let mut ranked = rank_icon_candidates(name, &install_dir, candidates.clone());
+    // 回退：无候选 / 第一名是辅助或卸载程序 / 已知英文名无一命中时，
+    // 再扫开始菜单快捷方式（成本较高，只在需要时做）
+    let known = known_exe_stems(name);
+    let known_hit = ranked.iter().any(|p| {
+        let f = p.rsplit(['\\', '/']).next().unwrap_or(p).to_lowercase();
+        known.iter().any(|k| f == format!("{k}.exe"))
+    });
+    let weak_first = ranked.first()
+        .map(|p| is_helper_exe(p) || is_uninstaller_exe(p)).unwrap_or(true);
+    if weak_first || (!known.is_empty() && !known_hit) {
+        let shortcuts = start_menu_candidates(name);
+        if !shortcuts.is_empty() {
+            candidates.extend(shortcuts);
+            ranked = rank_icon_candidates(name, &install_dir, candidates);
+        }
+    }
+
+    for candidate in &ranked {
+        if let Some(url) = icon_from_candidate(&dir, candidate) {
+            let _ = std::fs::write(&src_file, candidate);
+            return url;
+        }
+    }
     String::new()
+}
+
+/// 单候选提取（带 png/负缓存）；失败返回 None，调用方试下一候选。
+fn icon_from_candidate(dir: &Path, candidate: &str) -> Option<String> {
+    if !Path::new(candidate).is_file() { return None; }
+    let meta = std::fs::metadata(candidate).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta.as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64).unwrap_or(0);
+    let key = icon_cache_key(candidate, size, mtime);
+    let png_file = dir.join(format!("{key}.png"));
+    let none_file = dir.join(format!("{key}.none"));
+    if let Ok(bytes) = std::fs::read(&png_file) {
+        if !bytes.is_empty() {
+            return Some(format!("data:image/png;base64,{}", base64_encode(&bytes)));
+        }
+    }
+    if none_file.exists() { return None; }
+    match extract_icon_png(candidate) {
+        Some(png) if png.len() > 100 => {
+            let _ = std::fs::write(&png_file, &png);
+            Some(format!("data:image/png;base64,{}", base64_encode(&png)))
+        }
+        _ => {
+            let _ = std::fs::write(&none_file, b"");
+            None
+        }
+    }
 }
 
 fn expand_env_path(p: &str) -> String {
