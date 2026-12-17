@@ -696,6 +696,9 @@ pub fn official_agent() -> ureq::Agent {
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
+                // 用操作系统根证书（Windows schannel 内置根），不用 webpki 自定义根集：
+                // CI Windows 冒烟在 webpki 根集下失败，系统根更贴合真机环境
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         )
         .build();
