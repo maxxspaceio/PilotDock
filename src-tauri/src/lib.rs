@@ -1,5 +1,5 @@
 use pilotdock_core::{core, platform};
-use core::{AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeInfo, WingetUpgrade};
+use core::{AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, WingetUpgrade};
 
 // 所有命令一律 async + spawn_blocking：同步命令在 Tauri 2 主线程执行，
 // 注册表枚举/winget/网络/目录遍历会阻塞 UI 事件循环（扫描时菜单卡死、
@@ -53,6 +53,16 @@ async fn check_runtime_latest() -> serde_json::Value {
         "checked_at": platform::now_str(),
         "runtimes": platform::check_runtime_latest()
     })).await
+}
+
+#[tauri::command]
+async fn get_runtime_details(key: String) -> Result<RuntimeDetail, String> {
+    blocking(move || platform::runtime_details(&key)).await
+}
+
+#[tauri::command]
+async fn check_pip_outdated() -> Result<Vec<RuntimeDetailEntry>, String> {
+    blocking(platform::check_pip_outdated).await
 }
 
 #[tauri::command]
@@ -228,7 +238,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_apps, app_assoc, check_app_updates, run_uninstall, delete_paths,
-            detect_runtimes, check_runtime_latest, install_runtime, winget_status,
+            detect_runtimes, check_runtime_latest, get_runtime_details, check_pip_outdated,
+            install_runtime, winget_status,
             get_env_vars, set_env_var, delete_env_var, path_analysis,
             list_env_backups, backup_env_now, restore_env_backup,
             restart_as_admin, get_history, get_settings, save_settings,

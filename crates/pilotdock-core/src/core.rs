@@ -1587,9 +1587,256 @@ pub fn icon_cache_key(path: &str, size: u64, mtime_secs: i64) -> String {
 }
 
 
+
+// ---------- 运行时详情（开发环境卡片展开区） ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeDetailItem {
+    pub label: String,
+    pub value: String,
+    /// 可打开/复制的路径（目录或文件），空 = 无
+    pub path: String,
+    pub exists: bool,
+    /// 目录大小估算（字节），None = 未估算/不存在
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeDetailEntry {
+    pub name: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeDetailList {
+    pub title: String,
+    pub entries: Vec<RuntimeDetailEntry>,
+    pub total: usize,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeDetail {
+    pub key: String,
+    pub checked_at: String,
+    pub items: Vec<RuntimeDetailItem>,
+    pub lists: Vec<RuntimeDetailList>,
+    pub notes: Vec<String>,
+}
+
+fn entry(name: impl Into<String>, detail: impl Into<String>) -> RuntimeDetailEntry {
+    RuntimeDetailEntry { name: name.into(), detail: detail.into() }
+}
+
+/// 敏感键识别：配置文件只展示镜像源/代理主机等非敏感项，token/密码永不展示。
+pub fn is_sensitive_key(key: &str) -> bool {
+    let k = key.to_lowercase();
+    ["token", "password", "passwd", "secret", "credential", "auth", "_key", "apikey", "api_key"]
+        .iter().any(|s| k.contains(s))
+}
+
+/// URL 凭据脱敏：http://user:pass@host:port/path → http://host:port/path
+pub fn redact_url_credentials(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else { return url.to_string() };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    match authority.rfind('@') {
+        Some(at) => format!("{}://{}{}", &url[..scheme_end], &authority[at + 1..], &rest[authority_end..]),
+        None => url.to_string(),
+    }
+}
+
+/// 代理 URL 只展示主机（脱敏后取 authority）。
+pub fn url_host(url: &str) -> String {
+    let redacted = redact_url_credentials(url.trim());
+    let rest = redacted.split("://").nth(1).unwrap_or(&redacted);
+    rest.split(['/', '?', '#']).next().unwrap_or("").to_string()
+}
+
+/// 解析 pip list --format=json / --outdated --format=json。
+pub fn parse_pip_list_json(text: &str, outdated: bool) -> Vec<RuntimeDetailEntry> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) else { return vec![] };
+    let Some(arr) = v.as_array() else { return vec![] };
+    arr.iter().filter_map(|o| {
+        let name = o.get("name")?.as_str()?.to_string();
+        let version = o.get("version").and_then(|x| x.as_str()).unwrap_or("");
+        let detail = if outdated {
+            let latest = o.get("latest_version").and_then(|x| x.as_str()).unwrap_or("");
+            format!("{version} → {latest}")
+        } else {
+            version.to_string()
+        };
+        Some(entry(name, detail))
+    }).collect()
+}
+
+/// 解析 npm list -g --depth=0 --json 的 dependencies。
+pub fn parse_npm_global_json(text: &str) -> Vec<RuntimeDetailEntry> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) else { return vec![] };
+    let Some(deps) = v.get("dependencies").and_then(|d| d.as_object()) else { return vec![] };
+    let mut out: Vec<_> = deps.iter().map(|(name, info)| {
+        entry(name.clone(), info.get("version").and_then(|x| x.as_str()).unwrap_or("").to_string())
+    }).collect();
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// 解析 dotnet --list-sdks / --list-runtimes 行：`8.0.100 [C:\Program Files\dotnet\sdk]`
+pub fn parse_dotnet_list(text: &str) -> Vec<RuntimeDetailEntry> {
+    text.lines().filter_map(|line| {
+        let line = line.trim();
+        if line.is_empty() { return None; }
+        match line.rfind('[') {
+            Some(i) => Some(entry(line[..i].trim().to_string(),
+                line[i..].trim_matches(['[', ']']).to_string())),
+            None => Some(entry(line.to_string(), "")),
+        }
+    }).collect()
+}
+
+/// 解析 go env -json。
+pub fn parse_go_env_json(text: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+        if let Some(obj) = v.as_object() {
+            for (k, val) in obj {
+                if let Some(s) = val.as_str() { map.insert(k.clone(), s.to_string()); }
+            }
+        }
+    }
+    map
+}
+
+/// 从 ini/conf/.npmrc/properties 文本提取键值（大小写不敏感，跳过注释与敏感键）。
+pub fn parse_config_value(text: &str, key: &str) -> Option<String> {
+    if is_sensitive_key(key) { return None; }
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+            continue;
+        }
+        let Some(eq) = line.find('=') else { continue };
+        let (k, v) = (line[..eq].trim(), line[eq + 1..].trim().trim_matches('"').trim_matches('\''));
+        if k.eq_ignore_ascii_case(key) && !v.is_empty() {
+            return Some(redact_url_credentials(v));
+        }
+    }
+    None
+}
+
+/// 提取 Maven settings.xml / NuGet nuget.config 中的源 URL（脱敏）。
+pub fn parse_xml_source_urls(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // Maven settings.xml: <url>https://...</url>
+    let mut rest = text;
+    while let Some(i) = rest.find("<url>") {
+        rest = &rest[i + 5..];
+        if let Some(end) = rest.find("</url>") {
+            let v = rest[..end].trim();
+            if v.starts_with("http") { out.push(redact_url_credentials(v)); }
+            rest = &rest[end + 6..];
+        } else { break; }
+    }
+    // NuGet nuget.config: <add key="..." value="https://..." />
+    let mut rest = text;
+    while let Some(i) = rest.find("value=\"") {
+        rest = &rest[i + 7..];
+        if let Some(end) = rest.find('"') {
+            let v = rest[..end].trim();
+            if v.starts_with("http") { out.push(redact_url_credentials(v)); }
+            rest = &rest[end + 1..];
+        } else { break; }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 解析 rustup toolchain list / component list --installed 行。
+pub fn parse_rustup_lines(text: &str) -> Vec<RuntimeDetailEntry> {
+    text.lines().map(|l| l.trim()).filter(|l| !l.is_empty())
+        .map(|l| {
+            let mut parts = l.splitn(2, char::is_whitespace);
+            entry(parts.next().unwrap_or(l).to_string(),
+                parts.next().unwrap_or("").trim().to_string())
+        }).collect()
+}
+
+/// 解析 git config --global --list（key=value 行），敏感键与代理凭据脱敏。
+pub fn parse_git_config_list(text: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for line in text.lines() {
+        let Some(eq) = line.find('=') else { continue };
+        let (k, v) = (line[..eq].trim().to_lowercase(), line[eq + 1..].trim().to_string());
+        if is_sensitive_key(&k) { continue; }
+        let v = if k.contains("proxy") { url_host(&v) } else { redact_url_credentials(&v) };
+        map.insert(k, v);
+    }
+    map
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn runtime_detail_parsers() {
+        let pip = parse_pip_list_json(
+            r#"[{"name":"requests","version":"2.32.3"},{"name":"numpy","version":"2.0.0"}]"#, false);
+        assert_eq!(pip.len(), 2);
+        assert_eq!(pip[0].detail, "2.32.3");
+        let out = parse_pip_list_json(
+            r#"[{"name":"requests","version":"2.32.3","latest_version":"2.33.0"}]"#, true);
+        assert_eq!(out[0].detail, "2.32.3 → 2.33.0");
+        assert!(parse_pip_list_json("not json", false).is_empty());
+
+        let npm = parse_npm_global_json(
+            r#"{"dependencies":{"typescript":{"version":"5.7.2"},"@vue/cli":{"version":"5.0.8"}}}"#);
+        assert_eq!(npm.len(), 2);
+        assert_eq!(npm[1].name, "typescript");
+
+        let sdks = parse_dotnet_list("8.0.100 [C:\\Program Files\\dotnet\\sdk]\n9.0.100 [C:\\Program Files\\dotnet\\sdk]");
+        assert_eq!(sdks.len(), 2);
+        assert_eq!(sdks[0].name, "8.0.100");
+
+        let go = parse_go_env_json(r#"{"GOPATH":"C:\\Users\\Maxx\\go","GOPROXY":"https://goproxy.cn,direct"}"#);
+        assert_eq!(go["GOPROXY"], "https://goproxy.cn,direct");
+
+        let tc = parse_rustup_lines("stable-x86_64-pc-windows-msvc (default)\nnightly-x86_64-pc-windows-msvc");
+        assert_eq!(tc.len(), 2);
+        assert_eq!(tc[0].detail, "(default)");
+    }
+
+    #[test]
+    fn runtime_detail_config_and_redaction() {
+        let pip_ini = "[global]\nindex-url = https://user:pass@pypi.example.com/simple\n";
+        assert_eq!(parse_config_value(pip_ini, "index-url").unwrap(),
+            "https://pypi.example.com/simple");
+        let npmrc = "registry=https://registry.npmmirror.com/\n//registry.npmjs.org/:_authToken=SECRET\n";
+        assert_eq!(parse_config_value(npmrc, "registry").unwrap(),
+            "https://registry.npmmirror.com/");
+        assert!(parse_config_value(npmrc, "_authToken").is_none());
+        assert!(is_sensitive_key("systemProp.http.proxyPassword"));
+
+        assert_eq!(redact_url_credentials("http://u:p@127.0.0.1:7890"), "http://127.0.0.1:7890");
+        assert_eq!(url_host("http://u:p@proxy.example.com:8080/path"), "proxy.example.com:8080");
+
+        let settings = "<mirror><url>https://maven.aliyun.com/repository/public</url></mirror>";
+        assert_eq!(parse_xml_source_urls(settings),
+            vec!["https://maven.aliyun.com/repository/public"]);
+        let nuget = r#"<add key="nuget.org" value="https://api.nuget.org/v3/index.json" />"#;
+        assert_eq!(parse_xml_source_urls(nuget),
+            vec!["https://api.nuget.org/v3/index.json"]);
+
+        let git = parse_git_config_list(
+            "user.name=Maxx\nhttp.proxy=http://u:secret@127.0.0.1:7890\ncredential.helper=manager\n");
+        assert_eq!(git["user.name"], "Maxx");
+        assert_eq!(git["http.proxy"], "127.0.0.1:7890");
+        assert!(!format!("{git:?}").contains("secret"));
+    }
 
     #[test]
     fn classify_categories() {

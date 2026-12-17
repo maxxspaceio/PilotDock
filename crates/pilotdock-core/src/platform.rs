@@ -973,6 +973,376 @@ mod win_env {
     }
 }
 
+
+// ---------------- 运行时详情（懒加载：点开卡片才检测） ----------------
+
+fn home_dir() -> PathBuf {
+    std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from).unwrap_or_default()
+}
+
+fn detail_item(label: &str, value: String) -> RuntimeDetailItem {
+    RuntimeDetailItem { label: label.into(), value, path: String::new(), exists: false, size_bytes: None }
+}
+
+/// 目录/文件项：存在时估算大小（条目预算封顶，超大缓存不拖死详情加载）。
+fn detail_path_item(label: &str, path: &Path) -> RuntimeDetailItem {
+    let exists = path.exists();
+    let size = if exists && path.is_dir() {
+        let mut budget = 80_000u64;
+        Some(dir_size(path, &mut budget))
+    } else if exists {
+        std::fs::metadata(path).map(|m| m.len()).ok()
+    } else { None };
+    RuntimeDetailItem {
+        label: label.into(),
+        value: if exists { path.to_string_lossy().to_string() } else { "未找到".into() },
+        path: if exists { path.to_string_lossy().to_string() } else { String::new() },
+        exists,
+        size_bytes: size,
+    }
+}
+
+fn read_config_text(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let capped = &bytes[..bytes.len().min(256 * 1024)];
+    Some(decode_console_output(capped))
+}
+
+fn detail_list(title: &str, entries: Vec<RuntimeDetailEntry>, note: &str) -> RuntimeDetailList {
+    RuntimeDetailList { title: title.into(), total: entries.len(), entries, note: note.into() }
+}
+
+fn count_files_with_ext(root: &Path, ext: &str, budget: &mut u64) -> u64 {
+    let mut count = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.filter_map(|r| r.ok()) {
+            if *budget == 0 { return count; }
+            *budget -= 1;
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() { continue; }
+            if ft.is_dir() { stack.push(e.path()); }
+            else if e.path().extension().map(|x| x == ext).unwrap_or(false) { count += 1; }
+        }
+    }
+    count
+}
+
+fn subdir_names(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root).map(|rd| {
+        rd.filter_map(|r| r.ok()).filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect()
+    }).unwrap_or_default();
+    names.sort();
+    names
+}
+
+pub fn check_pip_outdated() -> Result<Vec<RuntimeDetailEntry>, String> {
+    let out = run_capture_timeout("python",
+        &["-m", "pip", "list", "--outdated", "--format=json"], 60)?;
+    let entries = parse_pip_list_json(&out, true);
+    if entries.is_empty() && !out.trim().starts_with('[') {
+        return Err(format!("pip list --outdated 未返回可解析结果：{}", out.trim().chars().take(300).collect::<String>()));
+    }
+    Ok(entries)
+}
+
+pub fn runtime_details(key: &str) -> Result<RuntimeDetail, String> {
+    if !RUNTIMES.iter().any(|r| r.key == key) {
+        return Err(format!("未知运行时：{key}"));
+    }
+    let home = home_dir();
+    let mut items: Vec<RuntimeDetailItem> = Vec::new();
+    let mut lists: Vec<RuntimeDetailList> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    match key {
+        "python" => {
+            // sysconfig 路径：site-packages（库安装目录）/ scripts / prefix
+            let script = "import sysconfig,sys,json;print(json.dumps({'purelib':sysconfig.get_paths().get('purelib',''),'scripts':sysconfig.get_paths().get('scripts',''),'prefix':sys.prefix,'executable':sys.executable}))";
+            if let Ok(out) = run_capture_timeout("python", &["-c", script], 15) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(out.trim()) {
+                    for (label, field) in [("site-packages（库安装目录）", "purelib"),
+                                           ("Scripts 目录", "scripts"), ("Python 前缀目录", "prefix")] {
+                        if let Some(p) = v.get(field).and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                            items.push(detail_path_item(label, Path::new(p)));
+                        }
+                    }
+                }
+            } else {
+                notes.push("未能运行 python 读取 sysconfig 路径（可能未安装或不在 PATH）。".into());
+            }
+            // pip 配置与镜像源（只展示 index-url，脱敏）
+            let pip_ini_candidates = [
+                std::env::var("APPDATA").map(|d| PathBuf::from(d).join("pip").join("pip.ini")).unwrap_or_default(),
+                home.join("pip").join("pip.ini"),
+                home.join(".config").join("pip").join("pip.conf"),
+            ];
+            let pip_ini = pip_ini_candidates.iter().find(|p| p.exists());
+            match pip_ini {
+                Some(p) => {
+                    items.push(detail_path_item("pip 配置文件", p));
+                    let index = read_config_text(p)
+                        .and_then(|t| parse_config_value(&t, "index-url"));
+                    items.push(detail_item("pip 镜像源（index-url）",
+                        index.unwrap_or_else(|| "未配置（使用官方 PyPI）".into())));
+                }
+                None => {
+                    items.push(detail_item("pip 配置文件", "未找到（使用默认配置）".into()));
+                    items.push(detail_item("pip 镜像源（index-url）", "未配置（使用官方 PyPI）".into()));
+                }
+            }
+            if let Ok(out) = run_capture_timeout("python", &["-m", "pip", "cache", "dir"], 15) {
+                let p = out.trim().lines().next().unwrap_or("").trim();
+                if !p.is_empty() { items.push(detail_path_item("pip 缓存目录", Path::new(p))); }
+            }
+            match run_capture_timeout("python", &["-m", "pip", "list", "--format=json"], 30) {
+                Ok(out) => {
+                    let entries = parse_pip_list_json(&out, false);
+                    lists.push(detail_list("已安装的库（pip list）", entries,
+                        "点下方「检查可更新库」联网比对最新版（手动触发）。"));
+                }
+                Err(e) => notes.push(format!("pip list 失败：{e}")),
+            }
+            if let Ok(out) = run_capture_timeout("py", &["-0p"], 10) {
+                let entries: Vec<_> = out.lines().map(|l| l.trim()).filter(|l| !l.is_empty())
+                    .map(|l| RuntimeDetailEntry { name: l.to_string(), detail: String::new() }).collect();
+                if !entries.is_empty() {
+                    lists.push(detail_list("py 启动器多版本", entries, ""));
+                }
+            }
+            let venv = std::env::var("VIRTUAL_ENV").unwrap_or_default();
+            items.push(detail_item("当前虚拟环境（VIRTUAL_ENV）",
+                if venv.is_empty() { "未检测到激活的 venv".into() } else { venv }));
+            let venvs = subdir_names(&home.join(".venvs"));
+            if !venvs.is_empty() {
+                lists.push(detail_list("~/.venvs 下的虚拟环境",
+                    venvs.into_iter().map(|n| RuntimeDetailEntry { name: n, detail: String::new() }).collect(), ""));
+            }
+        }
+        "java" => {
+            let java_home = std::env::var("JAVA_HOME").unwrap_or_default();
+            if java_home.is_empty() {
+                items.push(detail_item("JAVA_HOME", "未设置".into()));
+            } else {
+                let valid = Path::new(&java_home).join("bin").join("java.exe").exists()
+                    || Path::new(&java_home).join("bin").join("java").exists();
+                let mut it = detail_path_item("JAVA_HOME", Path::new(&java_home));
+                it.value = format!("{}（{}）", java_home, if valid { "有效" } else { "无效：bin/java 不存在" });
+                items.push(it);
+            }
+            let mut jdks: Vec<RuntimeDetailEntry> = Vec::new();
+            for root in ["C:\\Program Files\\Eclipse Adoptium", "C:\\Program Files\\Java",
+                         "C:\\Program Files\\Microsoft", "C:\\Program Files\\Amazon Corretto",
+                         "C:\\Program Files\\Zulu"] {
+                for name in subdir_names(Path::new(root)) {
+                    let dir = Path::new(root).join(&name);
+                    if dir.join("bin").join("java.exe").exists() {
+                        jdks.push(RuntimeDetailEntry {
+                            name: dir.to_string_lossy().to_string(), detail: name });
+                    }
+                }
+            }
+            for name in subdir_names(&home.join(".jdks")) {
+                let dir = home.join(".jdks").join(&name);
+                if dir.join("bin").join("java.exe").exists() {
+                    jdks.push(RuntimeDetailEntry { name: dir.to_string_lossy().to_string(), detail: name });
+                }
+            }
+            lists.push(detail_list("已安装的 JDK 目录", jdks, ""));
+            let m2 = home.join(".m2");
+            items.push(detail_path_item("Maven 本地仓库 ~/.m2/repository", &m2.join("repository")));
+            let settings = m2.join("settings.xml");
+            items.push(detail_path_item("Maven 配置 ~/.m2/settings.xml", &settings));
+            if let Some(text) = read_config_text(&settings) {
+                let urls = parse_xml_source_urls(&text);
+                items.push(detail_item("Maven 镜像源",
+                    if urls.is_empty() { "未配置镜像（使用 Maven Central）".into() } else { urls.join("；") }));
+            }
+            let gradle = home.join(".gradle");
+            items.push(detail_path_item("Gradle 缓存 ~/.gradle", &gradle));
+            let gprops = gradle.join("gradle.properties");
+            items.push(detail_path_item("Gradle 配置 gradle.properties", &gprops));
+            if let Some(text) = read_config_text(&gprops) {
+                let proxy = parse_config_value(&text, "systemProp.http.proxyHost")
+                    .or_else(|| parse_config_value(&text, "systemProp.https.proxyHost"));
+                items.push(detail_item("Gradle 代理主机",
+                    proxy.unwrap_or_else(|| "未配置".into())));
+            }
+            for tool in ["keytool", "mvn", "gradle"] {
+                let p = which(tool);
+                items.push(detail_item(&format!("{tool} 工具"),
+                    if p.is_empty() { "未在 PATH 中找到".into() } else { p }));
+            }
+        }
+        "node" => {
+            let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+            match run_capture_timeout(npm, &["list", "-g", "--depth=0", "--json"], 30) {
+                Ok(out) => lists.push(detail_list("npm 全局包", parse_npm_global_json(&out), "")),
+                Err(e) => notes.push(format!("npm list -g 失败：{e}")),
+            }
+            let mut prefix = String::new();
+            for (label, cfg) in [("npm 缓存目录", "cache"), ("npm 全局前缀（bin 目录）", "prefix"),
+                                 ("npm registry 镜像源", "registry")] {
+                if let Ok(out) = run_capture_timeout(npm, &["config", "get", cfg], 15) {
+                    let v = out.trim().lines().next().unwrap_or("").trim().to_string();
+                    if v.is_empty() || v == "undefined" { continue; }
+                    if cfg == "registry" {
+                        items.push(detail_item(label, redact_url_credentials(&v)));
+                    } else {
+                        if cfg == "prefix" { prefix = v.clone(); }
+                        items.push(detail_path_item(label, Path::new(&v)));
+                    }
+                }
+            }
+            if !prefix.is_empty() {
+                let path_var = std::env::var("PATH").unwrap_or_default();
+                let in_path = path_var.split(';').any(|p| {
+                    p.trim().trim_end_matches('\\').eq_ignore_ascii_case(prefix.trim_end_matches('\\'))
+                });
+                items.push(detail_item("全局 bin 是否在 PATH",
+                    if in_path { "是".into() } else { "否（全局命令可能无法直接运行）".into() }));
+            }
+            let npmrc = home.join(".npmrc");
+            items.push(detail_path_item(".npmrc 配置文件", &npmrc));
+            if let Some(text) = read_config_text(&npmrc) {
+                if let Some(reg) = parse_config_value(&text, "registry") {
+                    items.push(detail_item(".npmrc 中的 registry", reg));
+                }
+                if text.to_lowercase().contains("authtoken") {
+                    notes.push(".npmrc 含 auth token 配置（已过滤，不展示）。".into());
+                }
+            }
+            let nvm_root = std::env::var("NVM_HOME").map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::var("APPDATA").map(|d| PathBuf::from(d).join("nvm")).unwrap_or_default());
+            let versions: Vec<_> = subdir_names(&nvm_root).into_iter()
+                .filter(|n| n.starts_with('v'))
+                .map(|n| RuntimeDetailEntry { name: n, detail: String::new() }).collect();
+            if !versions.is_empty() {
+                lists.push(detail_list("nvm 已安装版本", versions, ""));
+            } else {
+                items.push(detail_item("nvm 已安装版本", "未检测到 nvm 目录".into()));
+            }
+        }
+        "go" => {
+            match run_capture_timeout("go", &["env", "-json"], 15) {
+                Ok(out) => {
+                    let env = parse_go_env_json(&out);
+                    for (label, field) in [("GOPATH", "GOPATH"), ("GOMODCACHE（模块缓存）", "GOMODCACHE"),
+                                           ("GOCACHE（构建缓存）", "GOCACHE"), ("GOROOT", "GOROOT")] {
+                        if let Some(p) = env.get(field).filter(|s| !s.is_empty()) {
+                            items.push(detail_path_item(label, Path::new(p)));
+                        }
+                    }
+                    items.push(detail_item("GOPROXY 代理配置",
+                        env.get("GOPROXY").cloned().unwrap_or_else(|| "未获取".into())));
+                    if let Some(cache) = env.get("GOMODCACHE") {
+                        let download = Path::new(cache).join("cache").join("download");
+                        let mut budget = 120_000u64;
+                        let count = count_files_with_ext(&download, "info", &mut budget);
+                        items.push(detail_item("已下载模块数量（估算）",
+                            if budget == 0 { format!("≥{count} 个（目录过大，估算下限）") }
+                            else { format!("{count} 个") }));
+                    }
+                }
+                Err(e) => notes.push(format!("go env 失败（可能未安装）：{e}")),
+            }
+        }
+        "rust" => {
+            match run_capture_timeout("rustup", &["toolchain", "list"], 15) {
+                Ok(out) => lists.push(detail_list("rustup 工具链", parse_rustup_lines(&out), "")),
+                Err(e) => notes.push(format!("rustup toolchain list 失败：{e}")),
+            }
+            match run_capture_timeout("rustup", &["component", "list", "--installed"], 15) {
+                Ok(out) => {
+                    let comps = parse_rustup_lines(&out);
+                    let has = |n: &str| comps.iter().any(|c| c.name.starts_with(n));
+                    items.push(detail_item("rustfmt 组件", if has("rustfmt") { "已安装".into() } else { "未安装".into() }));
+                    items.push(detail_item("clippy 组件", if has("clippy") { "已安装".into() } else { "未安装".into() }));
+                    lists.push(detail_list("已安装组件", comps, ""));
+                }
+                Err(e) => notes.push(format!("rustup component list 失败：{e}")),
+            }
+            let cargo_home = std::env::var("CARGO_HOME").map(PathBuf::from)
+                .unwrap_or_else(|_| home.join(".cargo"));
+            items.push(detail_path_item("CARGO_HOME", &cargo_home));
+            items.push(detail_path_item("Cargo registry 缓存", &cargo_home.join("registry")));
+            let bin = cargo_home.join("bin");
+            let mut bins: Vec<_> = std::fs::read_dir(&bin).map(|rd| {
+                rd.filter_map(|r| r.ok()).filter(|e| e.path().is_file())
+                    .map(|e| RuntimeDetailEntry {
+                        name: e.file_name().to_string_lossy().to_string(), detail: String::new() })
+                    .collect::<Vec<_>>()
+            }).unwrap_or_default();
+            bins.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            lists.push(detail_list("cargo 已安装二进制（~/.cargo/bin）", bins, ""));
+        }
+        "dotnet" => {
+            match run_capture_timeout("dotnet", &["--list-sdks"], 15) {
+                Ok(out) => lists.push(detail_list("已安装 SDK", parse_dotnet_list(&out), "")),
+                Err(e) => notes.push(format!("dotnet --list-sdks 失败：{e}")),
+            }
+            match run_capture_timeout("dotnet", &["--list-runtimes"], 15) {
+                Ok(out) => lists.push(detail_list("已安装运行时", parse_dotnet_list(&out), "")),
+                Err(e) => notes.push(format!("dotnet --list-runtimes 失败：{e}")),
+            }
+            let mut nuget_cache: Option<PathBuf> = None;
+            if let Ok(out) = run_capture_timeout("dotnet", &["nuget", "locals", "global-packages", "--list"], 15) {
+                if let Some(idx) = out.find(':') {
+                    let p = out[idx + 1..].trim().lines().next().unwrap_or("").trim();
+                    if !p.is_empty() { nuget_cache = Some(PathBuf::from(p)); }
+                }
+            }
+            let nuget_cache = nuget_cache.unwrap_or_else(|| home.join(".nuget").join("packages"));
+            items.push(detail_path_item("NuGet 全局包缓存", &nuget_cache));
+            let config_candidates = [
+                std::env::var("APPDATA").map(|d| PathBuf::from(d).join("NuGet").join("NuGet.Config")).unwrap_or_default(),
+                home.join(".nuget").join("NuGet").join("NuGet.Config"),
+            ];
+            match config_candidates.iter().find(|p| p.exists()) {
+                Some(p) => {
+                    items.push(detail_path_item("nuget.config 配置文件", p));
+                    if let Some(text) = read_config_text(p) {
+                        let urls = parse_xml_source_urls(&text);
+                        items.push(detail_item("NuGet 包源",
+                            if urls.is_empty() { "未解析到包源".into() } else { urls.join("；") }));
+                    }
+                }
+                None => items.push(detail_item("nuget.config 配置文件", "未找到（使用默认 nuget.org）".into())),
+            }
+        }
+        "git" => {
+            let gitconfig = home.join(".gitconfig");
+            items.push(detail_path_item("全局配置文件 ~/.gitconfig", &gitconfig));
+            match run_capture_timeout("git", &["config", "--global", "--list"], 10) {
+                Ok(out) => {
+                    let cfg = parse_git_config_list(&out);
+                    let get = |k: &str| cfg.get(k).cloned();
+                    items.push(detail_item("user.name",
+                        get("user.name").unwrap_or_else(|| "未设置".into())));
+                    items.push(detail_item("user.email",
+                        get("user.email").unwrap_or_else(|| "未设置".into())));
+                    items.push(detail_item("credential helper",
+                        get("credential.helper").unwrap_or_else(|| "未设置".into())));
+                    items.push(detail_item("默认分支（init.defaultBranch）",
+                        get("init.defaultbranch").unwrap_or_else(|| "未设置（Git 默认）".into())));
+                    items.push(detail_item("http.proxy 代理主机",
+                        get("http.proxy").unwrap_or_else(|| "未设置".into())));
+                    items.push(detail_item("https.proxy 代理主机",
+                        get("https.proxy").unwrap_or_else(|| "未设置".into())));
+                }
+                Err(e) => notes.push(format!("git config 读取失败：{e}")),
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(RuntimeDetail { key: key.into(), checked_at: now_str(), items, lists, notes })
+}
+
+
 #[cfg(windows)]
 pub fn get_env_vars() -> Result<Vec<EnvVar>, String> {
     let mut v = win_env::read_scope("user");
@@ -1192,7 +1562,7 @@ mod tests {
 // {v, saved_at, data} 信封存到应用数据目录 cache/ 下；重启后先显示
 // 缓存、手动或过期（>24h）才后台刷新。后端只做文件 IO 与名称白名单，
 // 信封校验（损坏/版本不兼容降级）在前端 cache.ts。
-const CACHE_NAMES: &[&str] = &["apps", "upgrades", "runtimes", "runtime-latest", "env-vars", "app-meta", "path-health"];
+const CACHE_NAMES: &[&str] = &["apps", "upgrades", "runtimes", "runtime-latest", "env-vars", "app-meta", "path-health", "runtime-details"];
 
 fn cache_file_in(dir: &Path, name: &str) -> Result<PathBuf, String> {
     if !CACHE_NAMES.contains(&name) {
