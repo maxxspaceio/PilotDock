@@ -144,27 +144,40 @@ export function analyzePathEntries(value: string, vars: Record<string, string>, 
 }
 
 export type RuntimeBadgeTone = "green" | "amber" | "red" | "gray";
-export interface RuntimeBadge { label: string; tone: RuntimeBadgeTone }
-
-/**
- * 运行时徽标：安装状态与官方版本状态分开表达（真机教训：已安装卡片显示
- * 「未检测」，读起来像应用没检测到，与下方本机版本自相矛盾）。
- * 已安装时徽标只说官方版本比对结果；检测失败绝不显示成未检测。
- */
-export function runtimeBadge(r: RuntimeInfo): RuntimeBadge {
-  if (!r.installed) return { label: "未安装", tone: "red" };
-  if (!r.latest && r.latest_error) return { label: "官方版本检测失败", tone: "red" };
-  if (r.status === "latest") return { label: "已是最新", tone: "green" };
-  if (r.status === "update") {
-    return { label: r.latest ? `可升级到 ${r.latest}` : "可升级", tone: "amber" };
-  }
-  if (!r.latest) return { label: "官方版本未检测", tone: "gray" };
-  return { label: "已安装", tone: "gray" };
+export interface RuntimeBadge {
+  label: "已安装" | "未安装";
+  tone: RuntimeBadgeTone;
+  /** 状态点颜色：已安装绿点，未安装灰点弱化 */
+  dot: "green" | "gray";
 }
 
-/** 旧版 runtimeStatusLabel 保留兼容；新 UI 一律用 runtimeBadge。 */
-export function runtimeStatusLabel(status: string): string {
-  return { latest: "已是最新", update: "可升级", missing: "未安装", unknown: "官方版本未检测" }[status] || status;
+/**
+ * 运行时徽标只表达安装状态（Maxx 决策 v0.1.5）：已安装（绿点）/未安装（灰点）。
+ * 官方版本状态（未检测/检测失败/已是最新/可升级）不在徽标重复表达，
+ * 由卡片正文「官方最新」行与抽屉详情承载（见 runtimeLatestLine）。
+ */
+export function runtimeBadge(r: RuntimeInfo): RuntimeBadge {
+  return r.installed
+    ? { label: "已安装", tone: "green", dot: "green" }
+    : { label: "未安装", tone: "gray", dot: "gray" };
+}
+
+export interface RuntimeLatestLine { text: string; highlight: boolean }
+
+/**
+ * 「官方最新」行文案：可升级时高亮「可升级到 x」保证一眼可见（徽标不再承载），
+ * 已是最新/检测失败/未检测如实标注，绝不把失败说成未检测。
+ */
+export function runtimeLatestLine(r: RuntimeInfo): RuntimeLatestLine {
+  if (r.installed && r.status === "update") {
+    return { text: r.latest ? `可升级到 ${r.latest}` : "可升级", highlight: true };
+  }
+  if (r.installed && r.status === "latest" && r.latest) {
+    return { text: `${r.latest} · 已是最新`, highlight: false };
+  }
+  if (!r.latest && r.latest_error) return { text: "检测失败", highlight: false };
+  if (!r.latest) return { text: "官方版本未检测", highlight: false };
+  return { text: r.latest, highlight: false };
 }
 
 /** 路径行文案：未安装/路径为空/含乱码替换符时明确显示未找到，绝不展示乱码。 */

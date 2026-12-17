@@ -5,7 +5,7 @@ import {
   CATEGORIES, aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel,
   dedupeEnvEntries, diffEnvImport, effectiveCategory, filterApps, formatBytes, formatKb, isValidEnvName, matchUpgrade,
   matchUpgradeIndexed, parseEnvJson, parseEnvText, parseRuntimeDetailHash, pickBestRuntimeDir,
-  resolveRuntimeDetailTab, runtimeBadge, runtimeDetailTabs, runtimePathLabel,
+  resolveRuntimeDetailTab, runtimeBadge, runtimeDetailTabs, runtimeLatestLine, runtimePathLabel,
   runtimeUpdateUnknownCount, sortApps, stepRuntimeDetailTab, withMeta,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
   type PathEntry, type RuntimeDetail, type RuntimeDetailEntry, type RuntimeDetailList, type RuntimeDetailTab,
@@ -170,14 +170,29 @@ function Icon({ d, size = 18 }: { d: string; size?: number }) {
   return (<svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={d} /></svg>);
 }
 
-function Badge({ tone, children }: { tone: "green" | "amber" | "red" | "gray" | "blue"; children: React.ReactNode }) {
+function Badge({ tone, dot, children }: {
+  tone: "green" | "amber" | "red" | "gray" | "blue";
+  dot?: "green" | "gray";
+  children: React.ReactNode;
+}) {
   const cls = {
     green: "bg-[#DCFCE7] text-[#064E2B]", amber: "bg-[#FEF3C7] text-[#78350F]",
     red: "bg-[#FFDAD6] text-[#93000A]", gray: "bg-[#E5EEFF] text-[#434655]",
     blue: "bg-[#185CE5] text-white",
   }[tone];
   // nowrap + shrink-0：徽标文字绝不竖排（真机教训：分类徽标被挤成竖排）
-  return <span className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${cls}`}>{children}</span>;
+  return (
+    <span className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${cls}`}>
+      {dot && <span aria-hidden className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot === "green" ? "bg-[#0E7C47]" : "bg-[#9AA3B2]"}`} />}
+      {children}
+    </span>
+  );
+}
+
+/** 运行时状态徽标：只显示已安装（绿点）/未安装（灰点），官方版本状态见正文「官方最新」行 */
+function RuntimeStatusBadge({ runtime }: { runtime: RuntimeInfo }) {
+  const b = runtimeBadge(runtime);
+  return <Badge tone={b.tone} dot={b.dot}>{b.label}</Badge>;
 }
 
 export default function App() {
@@ -520,7 +535,7 @@ function OverviewPage({ settings, toast, go, goApps }: {
                   className="inline-flex items-center gap-2 rounded-full bg-[#F8F9FF] py-1 pl-3 pr-1.5 ring-1 ring-[#C3C6D7]/60 hover:bg-[#EFF4FF]">
                   <span className="text-[12px] font-semibold">{r.label}</span>
                   <span className="mono text-[12px] text-[#434655]">{r.installed ? r.version : "未安装"}</span>
-                  <Badge tone={runtimeBadge(r).tone}>{runtimeBadge(r).label}</Badge>
+                  <RuntimeStatusBadge runtime={r} />
                 </button>
               ))}
               {runtimes.length === 0 && <p className="text-[12px] text-[#434655]">尚未检测开发环境。</p>}
@@ -1319,7 +1334,7 @@ function RuntimeDrawer({ runtime: r, runtimes, tab, onTabChange, onSwitch, onClo
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <h2 className="truncate text-[17px] font-bold" title={r.label}>{r.label}</h2>
-                <Badge tone={runtimeBadge(r).tone}>{runtimeBadge(r).label}</Badge>
+                <RuntimeStatusBadge runtime={r} />
               </div>
               <p className="mono truncate text-[12px] text-[#434655]" title={runtimePathLabel(r)}>{runtimePathLabel(r)}</p>
               <p className="mt-0.5 text-[12px] text-[#434655]">
@@ -1375,7 +1390,9 @@ function RuntimeDrawer({ runtime: r, runtimes, tab, onTabChange, onSwitch, onClo
                 <dd className="mono">{r.installed ? r.version : "未安装"}</dd>
                 <dt className="text-[#434655]">官方最新</dt>
                 <dd className="mono min-w-0">
-                  {r.latest || (r.latest_error ? "检测失败" : "官方版本未检测")}
+                  <span className={runtimeLatestLine(r).highlight ? "rounded bg-[#FEF3C7] px-1.5 py-0.5 font-sans font-semibold text-[#78350F]" : undefined}>
+                    {runtimeLatestLine(r).text}
+                  </span>
                   <span className="block truncate font-sans text-[#434655]" title={r.latest_source}>来源：{r.latest_source}</span>
                 </dd>
                 <dt className="text-[#434655]">可执行路径</dt>
@@ -1654,13 +1671,16 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
                 <h2 className="text-[15px] font-bold">{r.label}</h2>
                 <p className="mono truncate text-[12px] text-[#434655]" title={runtimePathLabel(r)}>{runtimePathLabel(r)}</p>
               </div>
-              <Badge tone={runtimeBadge(r).tone}>{runtimeBadge(r).label}</Badge>
+              <RuntimeStatusBadge runtime={r} />
             </div>
             <dl className="mt-4 grid grid-cols-[96px_minmax(0,1fr)] gap-y-2 text-[12px]">
               <dt className="text-[#434655]">本机版本</dt>
               <dd className="mono">{r.installed ? r.version : "未安装"}</dd>
               <dt className="text-[#434655]">官方最新</dt>
-              <dd className="mono min-w-0 truncate" title={r.latest_source}>{r.latest || (r.latest_error ? "检测失败" : "官方版本未检测")}
+              <dd className="mono min-w-0 truncate" title={r.latest_source}>
+                <span className={runtimeLatestLine(r).highlight ? "rounded bg-[#FEF3C7] px-1.5 py-0.5 font-sans font-semibold text-[#78350F]" : undefined}>
+                  {runtimeLatestLine(r).text}
+                </span>
                 <span className="ml-2 font-sans text-[#434655]">来源：{r.latest_source}</span></dd>
               {r.env_hint && (<><dt className="text-[#434655]">关键变量</dt><dd className="mono min-w-0 truncate" title={r.env_hint}>{r.env_hint}</dd></>)}
               <dt className="text-[#434655]">winget 包</dt><dd className="mono">{r.winget_id}</dd>

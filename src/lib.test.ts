@@ -3,7 +3,8 @@ import {
   APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
   aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel, dedupeEnvEntries, diffEnvImport,
   effectiveCategory, filterApps, formatBytes, isValidEnvName, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
-  parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimePathLabel, runtimeUpdateUnknownCount,
+  parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimeLatestLine, runtimePathLabel,
+  runtimeUpdateUnknownCount,
   parseRuntimeDetailHash, resolveRuntimeDetailTab, runtimeDetailTabs, serializeEnvText, sortApps,
   stepRuntimeDetailTab, withMeta, type EnvVar, type InstalledApp, type RuntimeDetail, type RuntimeInfo,
 } from "./lib";
@@ -216,23 +217,27 @@ describe("运行时徽标语义（真机「未检测」混淆回归）", () => {
     env_hint: "", extra_versions: [], winget_id: "", latest: "", latest_source: "",
     latest_error: "", status: "unknown", ...patch,
   });
-  it("已安装 × 未检测/失败/最新/可升级", () => {
-    expect(runtimeBadge(rt({}))).toEqual({ label: "官方版本未检测", tone: "gray" });
-    expect(runtimeBadge(rt({ latest_error: "请求官方源失败" })))
-      .toEqual({ label: "官方版本检测失败", tone: "red" });
-    expect(runtimeBadge(rt({ latest: "17.0.13", status: "latest" })))
-      .toEqual({ label: "已是最新", tone: "green" });
-    expect(runtimeBadge(rt({ latest: "21 LTS", status: "update" })))
-      .toEqual({ label: "可升级到 21 LTS", tone: "amber" });
-    // 部分降级（有可用版本号 + 附带错误说明）以比对结果为准，不误报失败
-    expect(runtimeBadge(rt({ latest: "21 LTS", status: "update", latest_error: "精确版降级" })).label)
-      .toBe("可升级到 21 LTS");
-  });
-  it("未安装保持未安装，不被官方版本状态覆盖", () => {
+  it("徽标只表达安装状态：已安装绿点/未安装灰点，与官方检测状态无关", () => {
+    const installed = { label: "已安装", tone: "green", dot: "green" };
+    expect(runtimeBadge(rt({}))).toEqual(installed);
+    expect(runtimeBadge(rt({ latest_error: "请求官方源失败" }))).toEqual(installed);
+    expect(runtimeBadge(rt({ latest: "17.0.13", status: "latest" }))).toEqual(installed);
+    expect(runtimeBadge(rt({ latest: "21 LTS", status: "update" }))).toEqual(installed);
     expect(runtimeBadge(rt({ installed: false, version: "", latest: "1.23.4", status: "missing" })))
-      .toEqual({ label: "未安装", tone: "red" });
-    expect(runtimeBadge(rt({ installed: false, version: "", latest_error: "失败", status: "missing" })).label)
-      .toBe("未安装");
+      .toEqual({ label: "未安装", tone: "gray", dot: "gray" });
+    expect(runtimeBadge(rt({ installed: false, version: "", latest_error: "失败", status: "missing" })))
+      .toEqual({ label: "未安装", tone: "gray", dot: "gray" });
+  });
+  it("官方最新行：可升级高亮，失败不说成未检测", () => {
+    expect(runtimeLatestLine(rt({ latest: "21 LTS", status: "update" })))
+      .toEqual({ text: "可升级到 21 LTS", highlight: true });
+    expect(runtimeLatestLine(rt({ latest: "17.0.13", status: "latest" })))
+      .toEqual({ text: "17.0.13 · 已是最新", highlight: false });
+    expect(runtimeLatestLine(rt({ latest_error: "请求官方源失败" })))
+      .toEqual({ text: "检测失败", highlight: false });
+    expect(runtimeLatestLine(rt({}))).toEqual({ text: "官方版本未检测", highlight: false });
+    expect(runtimeLatestLine(rt({ installed: false, version: "", latest: "1.23.4", status: "missing" })))
+      .toEqual({ text: "1.23.4", highlight: false });
   });
   it("路径行：未安装/空/乱码显示未找到", () => {
     expect(runtimePathLabel(rt({ installed: false, path: "◆◆◆" }))).toBe("未在 PATH 中找到");
