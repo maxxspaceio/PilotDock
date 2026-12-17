@@ -656,11 +656,37 @@ fn detect_one_runtime(def: &RuntimeDef) -> RuntimeInfo {
 /// 官方源单请求超时：慢源 8 秒内必须返回，失败诚实报错，不拖死整批检测。
 pub const LATEST_TIMEOUT_SECS: u64 = 8;
 
-fn http_get(url: &str) -> Result<String, String> {
+/// 构造官方源请求 Agent。
+/// 根因（真机 bug）：ureq 3 默认 TLS provider 是 Rustls，native-tls 永远不会被
+/// 自动选为默认，必须在 Agent 的 TlsConfig 里显式指定 TlsProvider::NativeTls，
+/// 否则 https 请求时线程 panic，全部官方源一起报「请求线程异常」。
+/// 本仓只启用 native-tls feature（避开 aws-lc 交叉编译成本），故必须显式配置。
+pub fn official_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(LATEST_TIMEOUT_SECS)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .build(),
+        )
         .build();
-    let agent = ureq::Agent::new_with_config(config);
+    ureq::Agent::new_with_config(config)
+}
+
+/// 线程 panic 时提取具体内容，错误信息带运行时名称，不只报「线程异常」。
+fn join_err(name: &str, payload: Box<dyn std::any::Any + Send>) -> String {
+    let detail = if let Some(s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic".to_string()
+    };
+    format!("{name} 官方源请求线程异常：{detail}")
+}
+
+pub fn http_get(url: &str) -> Result<String, String> {
+    let agent = official_agent();
     let mut resp = agent.get(url)
         .header("User-Agent", "PilotDock")
         .call().map_err(|e| format!("请求官方源失败（{LATEST_TIMEOUT_SECS}s 超时上限）：{e}"))?;
@@ -688,9 +714,9 @@ fn fetch_java_latest(def: &RuntimeDef, local_version: &str) -> LatestFetch {
         });
         LatestFetch::Java {
             lts: lts_handle.join()
-                .unwrap_or_else(|_| Err("官方源请求线程异常".to_string())),
+                .unwrap_or_else(|p| Err(join_err("Java (Adoptium LTS)", p))),
             exact: exact_handle.map(|h| h.join()
-                .unwrap_or_else(|_| Err("官方源请求线程异常".to_string()))),
+                .unwrap_or_else(|p| Err(join_err("Java (Adoptium 精确版)", p)))),
         }
     })
 }
@@ -709,9 +735,9 @@ pub fn check_runtime_latest() -> Vec<RuntimeInfo> {
                 }
             }))
             .collect();
-        handles.into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| {
-                LatestFetch::Simple(Err("官方源请求线程异常".to_string()))
+        handles.into_iter().zip(RUNTIMES.iter())
+            .map(|(h, def)| h.join().unwrap_or_else(|p| {
+                LatestFetch::Simple(Err(join_err(def.label, p)))
             }))
             .collect()
     });
@@ -1011,6 +1037,27 @@ mod tests {
     fn latest_timeout_is_bounded() {
         // 官方源超时必须有限且不太长：一个慢源不能拖死整批检测
         assert!(LATEST_TIMEOUT_SECS >= 3 && LATEST_TIMEOUT_SECS <= 10);
+    }
+
+    #[test]
+    fn official_agent_uses_native_tls_provider() {
+        // 真机 bug 回归：ureq 默认 provider 是 Rustls，只启用 native-tls feature 时
+        // 不显式配置会在 https 请求时 panic。构造 agent 并核对 provider 已切到 NativeTls。
+        let agent = official_agent();
+        assert_eq!(
+            format!("{:?}", agent.config().tls_config().provider()),
+            "NativeTls",
+            "official agent must explicitly use NativeTls provider"
+        );
+    }
+
+    #[test]
+    fn join_err_carries_runtime_name_and_panic_detail() {
+        let handle = std::thread::spawn(|| panic!("tls provider missing"));
+        let err = handle.join().unwrap_err();
+        let msg = join_err("Node.js", err);
+        assert!(msg.contains("Node.js"), "{msg}");
+        assert!(msg.contains("tls provider missing"), "{msg}");
     }
 }
 
