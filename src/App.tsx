@@ -1,14 +1,17 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 import {
   APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
   CATEGORIES, aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel,
   dedupeEnvEntries, diffEnvImport, effectiveCategory, filterApps, formatBytes, formatKb, isValidEnvName, matchUpgrade,
-  matchUpgradeIndexed, parseEnvJson, parseEnvText, pickBestRuntimeDir, runtimeStatusLabel, sortApps, withMeta,
+  matchUpgradeIndexed, parseEnvJson, parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimePathLabel,
+  runtimeUpdateUnknownCount, sortApps, withMeta,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
   type PathEntry, type RuntimeInfo, type SortKey, type WingetUpgrade,
 } from "./lib";
 import { DEMO_APPS } from "./demo";
 import { busy, formatScanTime, type CachedSlice } from "./cache";
+import { taskQueue } from "./tasks";
 import {
   appMetaSlice, appsSlice, assocSlice, envVarsSlice, historySlice, invalidateAfterEnvChange,
   invalidateAfterInstall, invalidateAfterUninstall, invoke, isTauri, latestSlice,
@@ -20,6 +23,11 @@ function useSlice<T>(slice: CachedSlice<T>) {
   const state = useSyncExternalStore(slice.subscribe, slice.getSnapshot);
   useEffect(() => { void slice.ensure().catch(() => {}); }, [slice]);
   return state;
+}
+
+/** 后台任务队列快照：升级/安装等长操作后台串行执行，界面不锁死 */
+function useTasks() {
+  return useSyncExternalStore(taskQueue.subscribe, taskQueue.getSnapshot);
 }
 
 /** 搜索防抖：输入即时响应，过滤计算等 120ms，避免每次按键重算大列表 */
@@ -180,6 +188,13 @@ export default function App() {
   // 总览深链：带分类筛选 / 指定应用跳到程序页
   const [appsNav, setAppsNav] = useState<{ category?: string; appId?: string; nonce: number }>({ nonce: 0 });
   const busyState = useSyncExternalStore(busy.subscribe, busy.getSnapshot);
+  const tasks = useTasks();
+  const [taskPanelOpen, setTaskPanelOpen] = useState(false);
+  // 页面保活：访问过的页面不卸载，卸载对话框/搜索状态切页回来还在（首次访问才挂载扫描）
+  const [visited, setVisited] = useState<Set<Page>>(() => new Set([page]));
+  useEffect(() => {
+    setVisited((prev) => (prev.has(page) ? prev : new Set(prev).add(page)));
+  }, [page]);
   // 截图演示：#apps&busy=1 静态展示扫描进度条
   const demoBusy = !isTauri && location.hash.includes("busy=1");
 
@@ -247,14 +262,45 @@ export default function App() {
       </header>
 
       {/* 非阻塞进度指示：扫描/检测进行中显示不定进度条 + 阶段文案，菜单始终可点 */}
-      {(busyState.busy || demoBusy) && (
+      {(busyState.busy || demoBusy || tasks.running || tasks.queued.length > 0) && (
         <div className="relative h-[26px] shrink-0 border-b border-[#C3C6D7]/60 bg-[#EFF4FF]" role="status" aria-live="polite">
           <div className="progress-track"><div className="progress-bar" /></div>
           <div className="flex h-full items-center gap-2 px-4 text-[12px] font-medium text-[#0045B9]">
             <Spinner />
-            <span>{demoBusy ? "正在通过 winget 检测全部官方版本…（演示）" : busyState.stage}</span>
-            <span className="font-normal text-[#434655]">后台进行中，可切换页面，不影响操作</span>
+            <span className="min-w-0 truncate">
+              {tasks.running
+                ? `后台任务：${tasks.running.label}${tasks.queued.length ? `（队列中还有 ${tasks.queued.length} 个）` : ""}`
+                : demoBusy ? "正在通过 winget 检测全部官方版本…（演示）" : busyState.stage}
+            </span>
+            <span className="shrink-0 font-normal text-[#434655]">后台进行中，可切换页面，不影响操作</span>
+            <button className="ml-auto shrink-0 font-semibold text-[#185CE5] hover:underline"
+              onClick={() => setTaskPanelOpen((v) => !v)}>
+              任务{tasks.recent.length ? `（${tasks.recent.length}）` : ""}
+            </button>
           </div>
+          {taskPanelOpen && (
+            <div className="absolute right-3 top-[30px] z-[70] w-[420px] max-w-[92vw] rounded-xl bg-white p-3 shadow-2xl ring-1 ring-[#C3C6D7]">
+              <div className="flex items-center">
+                <span className="text-[13px] font-bold">后台任务</span>
+                <button className="ml-auto text-[12px] text-[#434655]" onClick={() => setTaskPanelOpen(false)}>关闭</button>
+              </div>
+              {tasks.running && <p className="mt-2 text-[12px]"><Spinner /> 执行中：{tasks.running.label}</p>}
+              {tasks.queued.map((t) => <p key={t.id} className="mt-1 text-[12px] text-[#434655]">排队中：{t.label}</p>)}
+              {tasks.recent.length === 0 && !tasks.running && tasks.queued.length === 0 &&
+                <p className="mt-2 text-[12px] text-[#434655]">暂无已完成任务。升级/安装在后台串行执行，完成后在这里看结果与错误详情。</p>}
+              {tasks.recent.map((t) => (
+                <div key={`${t.id}-${t.finishedAt}`} className="mt-2 rounded-lg bg-[#F8F9FF] p-2">
+                  <p className="text-[12px] font-medium">
+                    {t.status === "done" ? "✓" : "✕"} {t.label}
+                    <span className="ml-2 font-normal text-[#434655]">
+                      {t.finishedAt ? new Date(t.finishedAt).toLocaleTimeString() : ""}
+                    </span>
+                  </p>
+                  {t.detail && <p className="mono mt-1 max-h-[120px] overflow-auto whitespace-pre-wrap break-all text-[11px] text-[#434655]">{t.detail}</p>}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -283,16 +329,33 @@ export default function App() {
         </aside>
 
         <main className="min-w-0 flex-1 overflow-y-auto p-6">
-          {page === "overview" && <OverviewPage settings={settings} toast={showToast}
-            go={(p) => { setPage(p); location.hash = p; }}
-            goApps={(category, appId) => {
-              setAppsNav({ category, appId, nonce: Date.now() });
-              setPage("apps"); location.hash = "apps";
-            }} />}
-          {page === "apps" && <AppsPage settings={settings} toast={showToast} nav={appsNav} />}
-          {page === "envs" && <EnvsPage toast={showToast} />}
-          {page === "vars" && <VarsPage toast={showToast} />}
-          {page === "settings" && <SettingsPage settings={settings} onSave={saveSettings} toast={showToast} />}
+          {/* 保活：访问过的页面只隐藏不卸载，卸载残留步骤/搜索状态切页回来继续 */}
+          {visited.has("overview") && (
+            <div className={page === "overview" ? "" : "hidden"}>
+              <OverviewPage settings={settings} toast={showToast}
+                go={(p) => { setPage(p); location.hash = p; }}
+                goApps={(category, appId) => {
+                  setAppsNav({ category, appId, nonce: Date.now() });
+                  setPage("apps"); location.hash = "apps";
+                }} />
+            </div>
+          )}
+          {visited.has("apps") && (
+            <div className={page === "apps" ? "" : "hidden"}>
+              <AppsPage settings={settings} toast={showToast} nav={appsNav} />
+            </div>
+          )}
+          {visited.has("envs") && (
+            <div className={page === "envs" ? "" : "hidden"}><EnvsPage toast={showToast} /></div>
+          )}
+          {visited.has("vars") && (
+            <div className={page === "vars" ? "" : "hidden"}><VarsPage toast={showToast} /></div>
+          )}
+          {visited.has("settings") && (
+            <div className={page === "settings" ? "" : "hidden"}>
+              <SettingsPage settings={settings} onSave={saveSettings} toast={showToast} />
+            </div>
+          )}
         </main>
       </div>
 
@@ -385,6 +448,11 @@ function OverviewPage({ settings, toast, go, goApps }: {
               <div className="mono mt-1 text-[28px] font-bold leading-none">{data.runtimeInstalled}<span className="text-[16px] text-[#434655]"> / {data.runtimeTotal}</span></div>
               <div className="mt-2 text-[12px] text-[#434655]">
                 {data.runtimeUpdates > 0 && <span className="text-[#9A4D00]">{data.runtimeUpdates} 项可升级 · </span>}
+                {data.runtimeUpdateUnknown > 0 && (
+                  <span className="text-[#93000A]">
+                    {data.runtimeUpdates === 0 ? "可升级项未知" : "另有"}（{data.runtimeUpdateUnknown} 项官方版本未检测/检测失败） ·{" "}
+                  </span>
+                )}
                 {data.runtimeMissing.length > 0 ? `未安装：${data.runtimeMissing.join("、")}` : "基本环境齐全"}
               </div>
             </section>
@@ -449,9 +517,7 @@ function OverviewPage({ settings, toast, go, goApps }: {
                   className="inline-flex items-center gap-2 rounded-full bg-[#F8F9FF] py-1 pl-3 pr-1.5 ring-1 ring-[#C3C6D7]/60 hover:bg-[#EFF4FF]">
                   <span className="text-[12px] font-semibold">{r.label}</span>
                   <span className="mono text-[12px] text-[#434655]">{r.installed ? r.version : "未安装"}</span>
-                  <Badge tone={r.status === "latest" ? "green" : r.status === "update" ? "amber" : r.status === "missing" ? "red" : "gray"}>
-                    {runtimeStatusLabel(r.status)}
-                  </Badge>
+                  <Badge tone={runtimeBadge(r).tone}>{runtimeBadge(r).label}</Badge>
                 </button>
               ))}
               {runtimes.length === 0 && <p className="text-[12px] text-[#434655]">尚未检测开发环境。</p>}
@@ -490,7 +556,7 @@ function AppsPage({ settings, toast, nav }: {
   const [selected, setSelected] = useState<InstalledApp | null>(null);
   const [uninstallOpen, setUninstallOpen] = useState(false);
   const [upgradeTarget, setUpgradeTarget] = useState<{ app: InstalledApp; upgrade: WingetUpgrade } | null>(null);
-  const [upgrading, setUpgrading] = useState(false);
+  const tasks = useTasks();
   const [visibleCount, setVisibleCount] = useState(ROW_CHUNK);
   const assocState = useSyncExternalStore(
     selected ? assocSlice(selected).subscribe : () => () => {},
@@ -508,6 +574,13 @@ function AppsPage({ settings, toast, nav }: {
     const params = new URLSearchParams(location.hash.split("&").slice(1).join("&"));
     // 截图演示：#apps&upgrades=1 直接展示检测后的升级按钮状态
     if (params.get("upgrades")) void upgradesSlice.refresh().catch(() => {});
+    // 截图演示：#apps&upgrades=1&task=1 后台升级进行中（界面可操作）
+    if (params.get("task")) {
+      taskQueue.enqueue("upgrade:百度网盘", "升级 百度网盘 到 8.11.2",
+        () => new Promise<string>((r) => setTimeout(() => r("演示升级完成"), 60000)));
+      taskQueue.enqueue("upgrade:Docker Desktop", "升级 Docker Desktop 到 4.36.0",
+        () => new Promise<string>((r) => setTimeout(() => r("演示升级完成"), 60000)));
+    }
     const open = params.get("open");
     if (open) {
       const app = DEMO_APPS.find((a) => a.name.toLowerCase().includes(open.toLowerCase()));
@@ -543,25 +616,30 @@ function AppsPage({ settings, toast, nav }: {
     } catch (e) { toast(String(e)); }
   };
 
-  const doUpgrade = async () => {
+  // 确认后立即关对话框，升级进后台串行队列：界面不锁死，可切页/搜索/点其他应用
+  const doUpgrade = () => {
     if (!upgradeTarget) return;
     const { app, upgrade } = upgradeTarget;
+    setUpgradeTarget(null);
     if (!isTauri) {
       toast(`演示模式：将执行 winget upgrade --id ${upgrade.id}（未真正升级）`);
-      setUpgradeTarget(null);
       return;
     }
-    setUpgrading(true);
-    busy.begin("upgrade-app", `正在通过 winget 升级 ${app.name} 到 ${upgrade.available}…`);
-    try {
-      const out = await invoke<string>("upgrade_app", { wingetId: upgrade.id });
-      toast(`${app.name} 升级完成\n${out.trim().split("\n").slice(-2).join("\n")}`);
-      setUpgradeTarget(null);
-      invalidateAfterInstall(); // 只失效程序/版本/历史等相关缓存
-      void appsSlice.refresh().catch(() => {});
-      void upgradesSlice.refresh().catch(() => {});
-    } catch (e) { toast(String(e)); }
-    finally { setUpgrading(false); busy.end("upgrade-app"); }
+    const accepted = taskQueue.enqueue(
+      `upgrade:${app.id}`,
+      `升级 ${app.name} 到 ${upgrade.available}`,
+      () => invoke<string>("upgrade_app", { wingetId: upgrade.id }),
+      (out) => {
+        toast(`${app.name} 升级完成\n${out.trim().split("\n").slice(-2).join("\n")}`);
+        invalidateAfterInstall(); // 只失效程序/版本/历史等相关缓存
+        void appsSlice.refresh().catch(() => {});
+        void upgradesSlice.refresh().catch(() => {});
+      },
+      (error) => toast(`${app.name} 升级失败：${error}（详情见顶部「任务」）`),
+    );
+    toast(accepted
+      ? `${app.name} 已加入后台升级队列，可继续操作其他页面`
+      : `${app.name} 已在升级队列中，请勿重复点击`);
   };
 
   const quickAction = async (kind: "dir" | "locate" | "copy" | "url", app: InstalledApp) => {
@@ -703,6 +781,8 @@ function AppsPage({ settings, toast, nav }: {
             <tbody>
               {shown.map((a) => (
                 <AppRow key={a.id} app={a}
+                  upgradeTask={tasks.running?.id === `upgrade:${a.id}` ? "running"
+                    : tasks.queued.some((t) => t.id === `upgrade:${a.id}`) ? "queued" : undefined}
                   upgrade={upgradeIndex ? matchUpgradeIndexed(a, upgradeIndex) : undefined}
                   checked={!!upgrades}
                   selected={selected?.id === a.id}
@@ -774,8 +854,7 @@ function AppsPage({ settings, toast, nav }: {
             将通过 winget 官方源升级：<span className="mono">{upgradeTarget.upgrade.current || upgradeTarget.app.version} → {upgradeTarget.upgrade.available}</span>
             （包 <span className="mono">{upgradeTarget.upgrade.id}</span>）。升级可能弹出 UAC 或安装器界面，完成后自动局部刷新列表。
           </>}
-          confirmLabel="确认升级"
-          busy={upgrading}
+          confirmLabel="确认升级（后台执行）"
           onCancel={() => setUpgradeTarget(null)}
           onConfirm={() => void doUpgrade()} />
       )}
@@ -783,8 +862,9 @@ function AppsPage({ settings, toast, nav }: {
   );
 }
 
-const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, onOpen, onUpgrade, onQuick }: {
+const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, upgradeTask, onOpen, onUpgrade, onQuick }: {
   app: InstalledApp; upgrade?: WingetUpgrade; checked: boolean; selected: boolean;
+  upgradeTask?: "running" | "queued";
   onOpen: () => void;
   onUpgrade: (u: WingetUpgrade) => void;
   onQuick: (kind: "dir" | "locate" | "copy" | "url") => void;
@@ -830,11 +910,14 @@ const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, on
       <td className="whitespace-nowrap px-3 py-3" onClick={(e) => e.stopPropagation()}>
         <div className="flex flex-nowrap items-center justify-end gap-1">
           {up && (
-            <button title={`升级到 ${up.available}`} aria-label="一键升级"
-              className="shrink-0 whitespace-nowrap rounded-md bg-[#FEF3C7] px-2 py-1 text-[12px] font-semibold text-[#78350F] hover:bg-[#FDE68A]"
-              onClick={() => onUpgrade(up)}>升级</button>
+            <button title={upgradeTask ? "已在后台升级队列中" : `升级到 ${up.available}（后台执行，不锁界面）`}
+              aria-label="一键升级" disabled={!!upgradeTask}
+              className="shrink-0 whitespace-nowrap rounded-md bg-[#FEF3C7] px-2 py-1 text-[12px] font-semibold text-[#78350F] hover:bg-[#FDE68A] disabled:cursor-not-allowed disabled:opacity-70"
+              onClick={() => onUpgrade(up)}>
+              {upgradeTask === "running" ? "升级中…" : upgradeTask === "queued" ? "排队中" : "升级"}
+            </button>
           )}
-          <span className="flex flex-nowrap gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100">
+          <span className="flex flex-nowrap gap-1">
             <button title={a.install_location ? `打开安装目录：${a.install_location}` : "未识别安装目录"}
               aria-label="打开安装目录" disabled={!a.install_location}
               className="shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF] disabled:cursor-not-allowed disabled:text-[#9AA3B2] disabled:hover:bg-transparent"
@@ -981,7 +1064,15 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone, onResca
   const [stage, setStage] = useState<"confirm" | "running" | "residual" | "done">("confirm");
   const [message, setMessage] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
-  useEscape(() => onClose(stage === "residual"), stage !== "running");
+  // 后台等待：卸载器运行期间可收起对话框切页操作，回来继续残留步骤，不锁死界面
+  const [minimized, setMinimized] = useState(false);
+  useEscape(() => onClose(stage === "residual"), stage !== "running" && !minimized);
+  useEffect(() => {
+    if (minimized && stage === "residual") {
+      toast(`${app.name} 卸载已结束：点右下角按钮回来勾选残留文件夹`);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage]);
   // 原生卸载后重扫残留：勾选重置为仍存在路径的默认勾选，避免删已不存在的路径
   const assocKey = assoc.map((a) => a.path).join("\n");
   useEffect(() => {
@@ -1027,7 +1118,22 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone, onResca
     finally { busy.end("delete-paths"); }
   };
 
-  return (
+  if (minimized) {
+    // Portal 到 body：切到其他页面（程序页保活隐藏）时悬浮按钮仍可见可点
+    return createPortal(
+      <button onClick={() => setMinimized(false)}
+        className="fixed bottom-5 right-5 z-[75] flex items-center gap-2 rounded-full bg-[#0B1C30] px-4 py-2.5 text-[13px] font-semibold text-white shadow-2xl hover:bg-[#185CE5]">
+        {stage === "running" && <Spinner />}
+        {stage === "running"
+          ? `正在卸载 ${app.name}… 点击查看`
+          : stage === "residual"
+            ? `${app.name} 卸载已结束 · 勾选残留`
+            : `继续卸载 ${app.name}`}
+      </button>,
+      document.body,
+    );
+  }
+  return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
       onClick={() => { if (stage !== "running") onClose(stage === "residual"); }}>
       <div className="modal flex max-h-[92vh] w-[640px] max-w-full flex-col rounded-2xl bg-white shadow-2xl" role="alertdialog" aria-label={`卸载 ${app.name}`}
@@ -1036,7 +1142,7 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone, onResca
           <h2 className="text-[17px] font-bold">{isStore ? "卸载 Store 应用" : "深度卸载"} {app.name}</h2>
           <p className="mt-1 text-[12px] text-[#434655]">
             {stage === "confirm" && "先预览：执行原生卸载命令后，再由你逐项勾选要清理的关联文件夹。"}
-            {stage === "running" && "正在执行，请勿关闭窗口…"}
+            {stage === "running" && "正在执行。可点「后台等待」收起对话框切换页面操作，卸载结束后回来继续残留步骤。"}
             {stage === "residual" && "原生卸载已结束。勾选要清理的残留文件夹，删除前请再次核对路径。"}
           </p>
         </div>
@@ -1095,14 +1201,23 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone, onResca
             </button>
           )}
           {stage === "residual" && (
-            <button className={btnPrimary} disabled={chosen.length === 0} onClick={() => void doDelete()}>
-              {settings.use_trash ? `将勾选的 ${chosen.length} 个文件夹移入回收站` : `删除勾选的 ${chosen.length} 个文件夹`}
-            </button>
+            <>
+              <button className={btnGhost} onClick={() => setMinimized(true)}>稍后处理</button>
+              <button className={btnPrimary} disabled={chosen.length === 0} onClick={() => void doDelete()}>
+                {settings.use_trash ? `将勾选的 ${chosen.length} 个文件夹移入回收站` : `删除勾选的 ${chosen.length} 个文件夹`}
+              </button>
+            </>
           )}
-          {stage === "running" && <button className={btnGhost} disabled>执行中…</button>}
+          {stage === "running" && (
+            <>
+              <button className={btnPrimary} onClick={() => setMinimized(true)}>后台等待（可切换页面）</button>
+              <button className={btnGhost} disabled><Spinner /> 执行中…</button>
+            </>
+          )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -1114,7 +1229,7 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
   const runtimes = latestState.data?.runtimes ?? runtimesState.data?.runtimes ?? [];
   const wingetOk = runtimesState.data?.wingetOk ?? null;
   const checkedAt = latestState.data?.checked_at ?? "";
-  const [installing, setInstalling] = useState("");
+  const tasks = useTasks();
   const [output, setOutput] = useState("");
   const [fixTarget, setFixTarget] = useState<{ runtime: RuntimeInfo; dir: string; varName: string } | null>(null);
   const [installTarget, setInstallTarget] = useState<RuntimeInfo | null>(null);
@@ -1122,7 +1237,6 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
   useEffect(() => {
     if (output) outputRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }, [output]);
-  const [fixing, setFixing] = useState(false);
 
   // JAVA_HOME/GOROOT 候选目录：多版本目录优先，其次由可执行文件路径推导
   const fixCandidate = (r: RuntimeInfo): { dir: string; varName: string } | null => {
@@ -1137,21 +1251,26 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
     return { dir, varName };
   };
 
-  const doFix = async () => {
+  const doFix = () => {
     if (!fixTarget) return;
+    const target = fixTarget;
+    setFixTarget(null);
     if (!isTauri) {
-      toast(`演示模式：将设置 ${fixTarget.varName}=${fixTarget.dir} 并补 PATH（未写入注册表）`);
-      setFixTarget(null);
+      toast(`演示模式：将设置 ${target.varName}=${target.dir} 并补 PATH（未写入注册表）`);
       return;
     }
-    setFixing(true);
-    try {
-      toast(await invoke<string>("fix_runtime_env", { key: fixTarget.runtime.key, dir: fixTarget.dir }));
-      setFixTarget(null);
-      invalidateAfterEnvChange();
-      void runtimesSlice.refresh().catch(() => {});
-    } catch (e) { toast(String(e)); }
-    finally { setFixing(false); }
+    taskQueue.enqueue(
+      `fix-env:${target.runtime.key}`,
+      `设置 ${target.varName}`,
+      () => invoke<string>("fix_runtime_env", { key: target.runtime.key, dir: target.dir }),
+      (msg) => {
+        toast(msg);
+        invalidateAfterEnvChange();
+        void runtimesSlice.refresh().catch(() => {});
+      },
+      (error) => toast(`设置 ${target.varName} 失败：${error}（详情见顶部「任务」）`),
+    );
+    toast(`已加入后台队列：设置 ${target.varName}，可继续操作`);
   };
 
   const detect = async () => {
@@ -1166,30 +1285,45 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
     } catch (e) { toast(String(e)); }
   };
 
-  const install = async (r: RuntimeInfo) => {
+  // 确认后进后台串行队列（与应用升级同一队列，避免 winget 并发冲突），界面不锁死
+  const install = (r: RuntimeInfo) => {
     if (!isTauri) { setOutput(`演示模式：将执行 winget install --id ${r.winget_id} -e（未真正安装）`); return; }
-    setInstalling(r.key); setOutput(`正在通过 winget 安装 ${r.label}（${r.winget_id}），可能需要几分钟并弹出 UAC…`);
-    busy.begin("install", `正在通过 winget 安装 ${r.label}…`);
-    try {
-      const out = await invoke<string>("install_runtime", { wingetId: r.winget_id });
-      setOutput(out.trim() || "安装完成，正在复检…");
-      toast(`${r.label} 安装完成，正在自动复检`);
-      invalidateAfterInstall();
-      await latestSlice.refresh().catch(() => {});
-      void runtimesSlice.refresh().catch(() => {});
-    } catch (e) { setOutput(String(e)); }
-    finally { setInstalling(""); busy.end("install"); }
+    const accepted = taskQueue.enqueue(
+      `install:${r.key}`,
+      `安装 ${r.label}（${r.winget_id}）`,
+      () => invoke<string>("install_runtime", { wingetId: r.winget_id }),
+      (out) => {
+        setOutput(out.trim() || "安装完成，正在复检…");
+        toast(`${r.label} 安装完成，正在自动复检`);
+        invalidateAfterInstall();
+        void latestSlice.refresh().catch(() => {});
+        void runtimesSlice.refresh().catch(() => {});
+      },
+      (error) => {
+        setOutput(error);
+        toast(`${r.label} 安装失败：${error}（详情见顶部「任务」）`);
+      },
+    );
+    if (accepted) {
+      setOutput(`已加入后台队列：通过 winget 安装 ${r.label}（${r.winget_id}），可能需要几分钟并弹出 UAC，期间可切换页面。`);
+      toast(`${r.label} 已加入后台安装队列，可继续操作其他页面`);
+    } else {
+      toast(`${r.label} 已在安装队列中，请勿重复点击`);
+    }
   };
 
   const installedCount = runtimes.filter((r) => r.installed).length;
   const updateCount = runtimes.filter((r) => r.status === "update").length;
+  const updateUnknownCount = runtimeUpdateUnknownCount(runtimes);
 
   return (
     <div>
       <div className="flex flex-wrap items-center gap-3">
         <div>
           <h1 className="text-[22px] font-bold">开发环境</h1>
-          <p className="text-[12px] text-[#434655]">已安装 {installedCount} / {runtimes.length} · 可升级 {updateCount} 项 · {formatScanTime(runtimesState.savedAt)}
+          <p className="text-[12px] text-[#434655]">已安装 {installedCount} / {runtimes.length} · {updateUnknownCount > 0
+              ? `可升级 ${updateCount > 0 ? `${updateCount} 项，另有 ` : "项未知（"}${updateUnknownCount} 项官方版本未检测/检测失败${updateCount > 0 ? "" : "）"}`
+              : `可升级 ${updateCount} 项`} · {formatScanTime(runtimesState.savedAt)}
             {checkedAt && ` · 官方检测 ${checkedAt}`}</p>
         </div>
         <div className="ml-auto flex gap-2">
@@ -1225,17 +1359,15 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
               <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#EFF4FF] text-[15px] font-bold text-[#185CE5]">{{java:"J",python:"Py",node:"N",go:"Go",rust:"R",dotnet:".NET",git:"Git"}[r.key] || r.label.charAt(0)}</span>
               <div className="min-w-0 flex-1">
                 <h2 className="text-[15px] font-bold">{r.label}</h2>
-                <p className="mono truncate text-[12px] text-[#434655]" title={r.path || undefined}>{r.path || "PATH 中未找到"}</p>
+                <p className="mono truncate text-[12px] text-[#434655]" title={runtimePathLabel(r)}>{runtimePathLabel(r)}</p>
               </div>
-              <Badge tone={r.status === "latest" ? "green" : r.status === "update" ? "amber" : r.status === "missing" ? "red" : "gray"}>
-                {runtimeStatusLabel(r.status)}
-              </Badge>
+              <Badge tone={runtimeBadge(r).tone}>{runtimeBadge(r).label}</Badge>
             </div>
             <dl className="mt-4 grid grid-cols-[96px_1fr] gap-y-2 text-[12px]">
               <dt className="text-[#434655]">本机版本</dt>
               <dd className="mono">{r.installed ? r.version : "未安装"}</dd>
               <dt className="text-[#434655]">官方最新</dt>
-              <dd className="mono">{r.latest || (r.latest_error ? "检测失败" : "未检测")}
+              <dd className="mono">{r.latest || (r.latest_error ? "检测失败" : "官方版本未检测")}
                 <span className="ml-2 font-sans text-[#434655]">来源：{r.latest_source}</span></dd>
               {r.env_hint && (<><dt className="text-[#434655]">关键变量</dt><dd className="mono break-all">{r.env_hint}</dd></>)}
               <dt className="text-[#434655]">winget 包</dt><dd className="mono">{r.winget_id}</dd>
@@ -1255,10 +1387,12 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
                 </button>
               )}
               <button className={r.installed && r.status !== "update" ? btnGhost : btnPrimary}
-                disabled={installing !== "" || wingetOk === false}
+                disabled={taskQueue.statusOf(`install:${r.key}`) !== undefined || wingetOk === false}
                 title={wingetOk === false ? "未检测到 winget，无法一键安装" : undefined}
                 onClick={() => setInstallTarget(r)}>
-                {installing === r.key ? <><Spinner /> 正在安装…</> : r.installed ? (r.status === "update" ? "一键升级到官方版" : "重新安装官方版") : "一键安装"}
+                {tasks.running?.id === `install:${r.key}` ? <><Spinner /> 后台安装中…</>
+                  : tasks.queued.some((t) => t.id === `install:${r.key}`) ? "排队中"
+                  : r.installed ? (r.status === "update" ? "一键升级到官方版" : "重新安装官方版") : "一键安装"}
               </button>
             </div>
           </section>
@@ -1271,7 +1405,7 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
             将通过 winget 官方源{installTarget.installed ? "升级/重装" : "安装"}
             <span className="mono"> {installTarget.winget_id}</span>
             {installTarget.latest && <>（官方最新 <span className="mono">{installTarget.latest}</span>）</>}。
-            过程可能需要几分钟并弹出 UAC，输出显示在本页下方，完成后自动复检。
+            过程可能需要几分钟并弹出 UAC；确认后在后台串行执行，不锁界面，可切换页面，完成后通知并自动复检。
           </>}
           confirmLabel={installTarget.installed && installTarget.status === "update" ? "确认升级" : "确认安装"}
           onCancel={() => setInstallTarget(null)}
@@ -1285,10 +1419,9 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
             并确保用户 PATH 含 <span className="mono">%{fixTarget.varName}%\bin</span>。
             写入前自动备份，可在环境变量页恢复；新开终端生效。
           </>}
-          confirmLabel={`确认设置 ${fixTarget.varName}`}
-          busy={fixing}
+          confirmLabel={`确认设置 ${fixTarget.varName}（后台执行）`}
           onCancel={() => setFixTarget(null)}
-          onConfirm={() => void doFix()} />
+          onConfirm={doFix} />
       )}
       {output && (
         <div ref={outputRef} className="mt-4 rounded-xl bg-[#0B1C30] p-4">
@@ -1515,7 +1648,6 @@ function ImportEnvDialog({ vars, toast, onClose, onDone }: {
     ? "JAVA_HOME=C:\\Program Files\\Eclipse Adoptium\\jdk-21\nMAVEN_HOME=D:\\apache-maven-3.9.9\nPath=%JAVA_HOME%\\bin;C:\\Windows\\system32"
     : ""));
   const [scope, setScope] = useState<"user" | "system">("user");
-  const [applying, setApplying] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const parsed = useMemo(() => {
     if (!text.trim()) return { entries: [], skipped: 0 };
@@ -1528,25 +1660,33 @@ function ImportEnvDialog({ vars, toast, onClose, onDone }: {
     () => diffEnvImport(parsed.entries, vars, scope), [parsed, vars, scope]);
   const actionable = diff.filter((d) => d.kind !== "相同");
 
-  const apply = async () => {
+  const apply = () => {
     if (!isTauri) {
       toast(`演示模式：将导入 ${actionable.length} 个变量到${scope === "user" ? "用户" : "系统"}变量（未写入注册表）`);
       onDone();
       return;
     }
-    setApplying(true);
-    try {
-      const entries = actionable.map((d) => [d.name, d.value] as [string, string]);
-      toast(await invoke<string>("import_env_vars", { scope, entries }));
-      invalidateAfterEnvChange();
-      onDone();
-    } catch (e) { toast(String(e)); }
-    finally { setApplying(false); }
+    const entries = actionable.map((d) => [d.name, d.value] as [string, string]);
+    const scopeLabel = scope === "user" ? "用户" : "系统";
+    // 确认后立即关对话框，后台写入，界面不锁死
+    onClose();
+    taskQueue.enqueue(
+      `import-env:${scope}:${Date.now()}`,
+      `导入 ${entries.length} 个${scopeLabel}环境变量`,
+      () => invoke<string>("import_env_vars", { scope, entries }),
+      (msg) => {
+        toast(msg);
+        invalidateAfterEnvChange();
+        onDone();
+      },
+      (error) => toast(`环境变量导入失败：${error}（详情见顶部「任务」）`),
+    );
+    toast(`已加入后台队列：导入 ${entries.length} 个${scopeLabel}变量，可继续操作`);
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4"
-      onClick={() => { if (!applying) onClose(); }}>
+      onClick={onClose}>
       <div className="modal flex max-h-[92vh] w-[680px] max-w-full flex-col rounded-2xl bg-white shadow-2xl" role="dialog" aria-label="导入环境变量"
         onClick={(e) => e.stopPropagation()}>
         <div className="border-b border-[#C3C6D7]/60 p-5">
@@ -1599,10 +1739,10 @@ function ImportEnvDialog({ vars, toast, onClose, onDone }: {
           )}
         </div>
         <div className="flex gap-2 border-t border-[#C3C6D7]/60 p-4">
-          <button className={btnGhost} onClick={onClose} disabled={applying}>取消</button>
+          <button className={btnGhost} onClick={onClose}>取消</button>
           <div className="flex-1" />
-          <button className={btnPrimary} disabled={applying || actionable.length === 0} onClick={() => void apply()}>
-            {applying ? <><Spinner /> 正在导入…</> : `确认导入 ${actionable.length} 个变量（先备份）`}
+          <button className={btnPrimary} disabled={actionable.length === 0} onClick={apply}>
+            {`确认导入 ${actionable.length} 个变量（先备份，后台执行）`}
           </button>
         </div>
       </div>
@@ -1760,7 +1900,6 @@ function SettingsPage({ settings, onSave, toast }: {
   const history = historyState.data ?? [];
   const [expanded, setExpanded] = useState<number | null>(null);
   const [rollbackTarget, setRollbackTarget] = useState<{ action: string; backup: string } | null>(null);
-  const [rollingBack, setRollingBack] = useState(false);
   const toggle = (key: keyof Settings) => {
     const next = { ...settings, [key]: !settings[key] };
     onSave(next);
@@ -1863,19 +2002,24 @@ function SettingsPage({ settings, onSave, toast }: {
             <span className="mono"> {rollbackTarget.backup}</span>。
             恢复前会再备份当前状态，回滚本身也可撤销。
           </>}
-          confirmLabel="确认回滚"
-          busy={rollingBack}
+          confirmLabel="确认回滚（后台执行）"
           onCancel={() => setRollbackTarget(null)}
-          onConfirm={async () => {
-            if (!isTauri) { toast("演示模式：真实模式将恢复该备份"); setRollbackTarget(null); return; }
-            setRollingBack(true);
-            try {
-              toast(await invoke<string>("restore_env_backup", { id: rollbackTarget.backup }));
-              setRollbackTarget(null);
-              invalidateAfterEnvChange();
-              void historySlice.refresh().catch(() => {});
-            } catch (e) { toast(String(e)); }
-            finally { setRollingBack(false); }
+          onConfirm={() => {
+            const target = rollbackTarget;
+            setRollbackTarget(null);
+            if (!isTauri) { toast("演示模式：真实模式将恢复该备份"); return; }
+            taskQueue.enqueue(
+              `rollback:${target.backup}`,
+              "回滚环境变量",
+              () => invoke<string>("restore_env_backup", { id: target.backup }),
+              (msg) => {
+                toast(msg);
+                invalidateAfterEnvChange();
+                void historySlice.refresh().catch(() => {});
+              },
+              (error) => toast(`回滚失败：${error}（详情见顶部「任务」）`),
+            );
+            toast("已加入后台队列：回滚环境变量，可继续操作");
           }} />
       )}
     </div>
