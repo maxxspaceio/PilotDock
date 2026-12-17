@@ -174,11 +174,28 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
     Ok(dedupe_apps(apps))
 }
 
-/// Store/UWP 枚举：PowerShell Get-AppxPackage -> JSON -> 纯函数解析。
+/// Store/UWP 枚举：PowerShell Get-AppxPackage + Get-StartApps -> JSON -> 纯函数解析。
+/// 名称解析（真机教训：包名可能是 04LTS/49937325EFC59 这类标识串、发布者是 GUID）：
+/// 开始菜单名（本地化）由解析层按包族名匹配；仅当包名疑似标识串或发布者为 GUID 时
+/// 才额外读该包清单的 DisplayName/PublisherDisplayName，避免逐包读清单拖慢扫描。
 /// 30s 超时保护；失败返回空（程序页仍有注册表结果，不造假）。
 #[cfg(windows)]
 fn list_store_apps() -> Vec<InstalledApp> {
-    let script = "Get-AppxPackage | Select-Object Name,PackageFullName,Publisher,Version,InstallLocation,IsFramework,IsResourcePackage,@{n='SignatureKind';e={$_.SignatureKind.ToString()}} | ConvertTo-Json -Compress";
+    let script = concat!(
+        "$guid='[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}';",
+        "$pkgs=@(Get-AppxPackage | ForEach-Object {",
+        " $dn=''; $pdn='';",
+        " if ($_.Name -match '^[0-9]' -or $_.Publisher -match $guid) {",
+        "  try { $props=(Get-AppxPackageManifest $_).Package.Properties;",
+        "        $dn=[string]$props.DisplayName; $pdn=[string]$props.PublisherDisplayName } catch {} }",
+        " [pscustomobject]@{Name=$_.Name;PackageFullName=$_.PackageFullName;",
+        "  PackageFamilyName=$_.PackageFamilyName;Publisher=$_.Publisher;",
+        "  Version=$_.Version.ToString();InstallLocation=$_.InstallLocation;",
+        "  IsFramework=$_.IsFramework;IsResourcePackage=$_.IsResourcePackage;",
+        "  SignatureKind=$_.SignatureKind.ToString();DisplayName=$dn;PublisherDisplayName=$pdn} });",
+        "$start=@(); try { $start=@(Get-StartApps | Select-Object Name,AppID) } catch {};",
+        "[pscustomobject]@{packages=$pkgs;start_apps=$start} | ConvertTo-Json -Depth 4 -Compress"
+    );
     match run_capture_timeout("powershell",
         &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], 30) {
         Ok(out) => parse_appx_json(&out),

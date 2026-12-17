@@ -71,6 +71,29 @@ pub struct EnvVar {
 }
 
 // ---------- 分类 ----------
+/// 窗口钳制到显示器工作区（扣除任务栏后的区域），返回 (x, y, w, h)，物理像素。
+/// 真机教训：默认窗口按全屏居中，缩放后工作区高度不足时底部被任务栏盖住。
+/// - 尺寸不超过工作区（窗口比工作区大时缩小到工作区大小）
+/// - center=true 时按工作区居中；否则把位置钳回工作区内（恢复位置越界时）
+/// 任务栏在底部/侧边/顶部都由 work_area 的原点与尺寸体现，这里统一处理。
+pub fn clamp_window_to_work_area(
+    win_x: i32, win_y: i32, win_w: u32, win_h: u32,
+    work_x: i32, work_y: i32, work_w: u32, work_h: u32,
+    center: bool,
+) -> (i32, i32, u32, u32) {
+    let w = win_w.min(work_w).max(1);
+    let h = win_h.min(work_h).max(1);
+    if center {
+        let x = work_x + (work_w.saturating_sub(w) / 2) as i32;
+        let y = work_y + (work_h.saturating_sub(h) / 2) as i32;
+        (x, y, w, h)
+    } else {
+        let max_x = work_x + work_w.saturating_sub(w) as i32;
+        let max_y = work_y + work_h.saturating_sub(h) as i32;
+        (win_x.clamp(work_x, max_x), win_y.clamp(work_y, max_y), w, h)
+    }
+}
+
 pub fn classify(name: &str, publisher: &str) -> &'static str {
     let n = name.to_lowercase();
     let p = publisher.to_lowercase();
@@ -1197,6 +1220,74 @@ pub fn publisher_from_dn(dn: &str) -> String {
     dn.trim().to_string()
 }
 
+/// 是否 GUID 形态：8-4-4-4-12 十六进制（可带花括号）。
+/// 真机出现过发布者 CN=<GUID>、包名本身是数字串的情况，这类标识不能当名称展示。
+pub fn is_guid_like(s: &str) -> bool {
+    let t = s.trim().trim_matches(|c| c == '{' || c == '}');
+    let parts: Vec<&str> = t.split('-').collect();
+    parts.len() == 5
+        && [8usize, 4, 4, 4, 12].iter().zip(&parts).all(|(len, p)| {
+            p.len() == *len && p.chars().all(|c| c.is_ascii_hexdigit())
+        })
+}
+
+/// 名称是否「乱码标识」：纯数字/十六进制串或数字占比过高（如 49937325EFC59、04LTS）。
+/// 这类包名不是人类可读名，应优先用开始菜单名 / 清单 DisplayName 替代。
+pub fn is_gibberish_name(s: &str) -> bool {
+    let t: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if t.is_empty() || is_guid_like(&t) { return true; }
+    let total = t.chars().count();
+    let digits = t.chars().filter(|c| c.is_ascii_digit()).count();
+    // 全为十六进制字符且含数字 -> 标识串；数字过半 -> 同样不可读
+    let all_hex = t.chars().all(|c| c.is_ascii_hexdigit());
+    // 04LTS 这类「数字+全大写缩写」同样是标识串（7-Zip/3DMark 含小写或连字符，不误伤）
+    let digit_caps_id = t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        && digits >= 2 && total <= 8
+        && !t.chars().any(|c| c.is_ascii_lowercase());
+    (all_hex && digits > 0 && total >= 6) || digits * 2 > total || digit_caps_id
+}
+
+/// 清理后的发布者展示：DN 提取 -> PublisherDisplayName 优先；
+/// GUID / ms-resource 引用 / 空一律显示「Store」，绝不把 GUID 展示给用户。
+pub fn clean_store_publisher(dn: &str, publisher_display_name: &str) -> String {
+    for cand in [publisher_display_name.trim(), &publisher_from_dn(dn)] {
+        let c = cand.trim();
+        if !c.is_empty() && !is_guid_like(c) && !c.to_lowercase().starts_with("ms-resource:") {
+            return c.to_string();
+        }
+    }
+    "Store".to_string()
+}
+
+/// Store 显示名解析，优先级：
+/// 开始菜单名（Get-StartApps，本地化）> 清单 DisplayName（非 ms-resource 引用）
+/// > 已知包名映射 > 包名去前缀分词。乱码/GUID 候选一律跳过。
+pub fn resolve_store_display_name(
+    package_name: &str,
+    manifest_display_name: &str,
+    start_app_name: &str,
+) -> String {
+    for cand in [start_app_name.trim(), manifest_display_name.trim()] {
+        if !cand.is_empty()
+            && !cand.to_lowercase().starts_with("ms-resource:")
+            && !is_gibberish_name(cand)
+        {
+            return cand.to_string();
+        }
+    }
+    // 已知包名映射：分词结果不自然的常用包
+    let known = match package_name {
+        "Microsoft.WindowsStore" => Some("Microsoft Store"),
+        "Microsoft.WindowsCalculator" => Some("Windows Calculator"),
+        "Microsoft.WindowsTerminal" => Some("Windows Terminal"),
+        "Microsoft.Paint" => Some("Paint"),
+        "Microsoft.WindowsNotepad" => Some("Notepad"),
+        _ => None,
+    };
+    if let Some(k) = known { return k.to_string(); }
+    prettify_store_name(package_name)
+}
+
 /// 包全名 -> 包族名：Name_Version_Arch__PublisherHash -> Name_PublisherHash
 pub fn package_family_name(full: &str) -> String {
     let parts: Vec<&str> = full.split('_').collect();
@@ -1207,12 +1298,35 @@ pub fn package_family_name(full: &str) -> String {
     }
 }
 
-/// 解析 Get-AppxPackage 的 ConvertTo-Json 输出（对象或数组）。
+/// 解析 Store 枚举 JSON。两种形态都接受：
+/// - 新形态 {packages:[...], start_apps:[{Name,AppID}]}：start_apps 提供本地化开始菜单名，
+///   packages 可带 DisplayName/PublisherDisplayName（清单 Properties，仅乱码包名时取）。
+/// - 旧形态：Get-AppxPackage 的数组/单对象（兼容与测试）。
 /// 过滤框架包与资源包；系统签名包标记 system_component 默认隐藏。
 pub fn parse_appx_json(json_text: &str) -> Vec<InstalledApp> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json_text.trim()) else { return Vec::new() };
+    // 开始菜单名映射：AppID = <PackageFamilyName>!<AppId>，按包族名索引
+    let mut start_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let items: Vec<serde_json::Value> = match v {
         serde_json::Value::Array(a) => a,
+        serde_json::Value::Object(ref o) if o.contains_key("packages") => {
+            if let Some(start) = o.get("start_apps").and_then(|s| s.as_array()) {
+                for s in start {
+                    let app_id = s["AppID"].as_str().unwrap_or("");
+                    let display = s["Name"].as_str().unwrap_or("").trim();
+                    if let Some((family, _)) = app_id.split_once('!') {
+                        if !family.is_empty() && !display.is_empty() {
+                            start_names.entry(family.to_string()).or_insert_with(|| display.to_string());
+                        }
+                    }
+                }
+            }
+            match o.get("packages") {
+                Some(serde_json::Value::Array(a)) => a.clone(),
+                Some(serde_json::Value::Object(_)) => vec![o["packages"].clone()],
+                _ => return Vec::new(),
+            }
+        }
         serde_json::Value::Object(_) => vec![v],
         _ => return Vec::new(),
     };
@@ -1225,8 +1339,13 @@ pub fn parse_appx_json(json_text: &str) -> Vec<InstalledApp> {
         if item["IsFramework"].as_bool() == Some(true) { continue; }
         if item["IsResourcePackage"].as_bool() == Some(true) { continue; }
         let signature = get("SignatureKind");
-        let publisher = publisher_from_dn(&get("Publisher"));
-        let display = prettify_store_name(&name);
+        let publisher = clean_store_publisher(&get("Publisher"), &get("PublisherDisplayName"));
+        let family = {
+            let f = get("PackageFamilyName");
+            if f.is_empty() { package_family_name(&full) } else { f }
+        };
+        let start_name = start_names.get(&family).map(|s| s.as_str()).unwrap_or("");
+        let display = resolve_store_display_name(&name, &get("DisplayName"), start_name);
         out.push(InstalledApp {
             id: format!("Store:{full}"),
             category: classify(&display, &publisher).to_string(),
@@ -1508,6 +1627,73 @@ mod tests {
         assert!(parse_appx_json("{}").is_empty());
         assert_eq!(prettify_store_name("Microsoft.ZuneMusic"), "Zune Music");
         assert_eq!(publisher_from_dn("CN=Foo, O=Bar Inc"), "Bar Inc");
+    }
+
+    #[test]
+    fn window_clamp_to_work_area() {
+        // 1080p 125% 缩放：逻辑工作区约 1536×816（任务栏在底部），窗口 1280×860 比工作区高
+        // -> 高度钳到 816，按工作区居中，底部不越过任务栏上沿
+        let (x, y, w, h) = clamp_window_to_work_area(128, 2, 1280, 860, 0, 0, 1536, 816, true);
+        assert_eq!((w, h), (1280, 816));
+        assert_eq!(x, 128);
+        assert!(y >= 0 && y + h as i32 <= 816, "bottom must stay above taskbar");
+        // 任务栏在左侧：工作区原点 x=48，居中与钳制都以工作区为准
+        let (x, y, w, h) = clamp_window_to_work_area(0, 0, 1280, 800, 48, 0, 1872, 1080, true);
+        assert_eq!((w, h), (1280, 800));
+        assert!(x >= 48 && x + w as i32 <= 48 + 1872);
+        assert_eq!(y, 140);
+        // 任务栏在顶部：工作区 y=40
+        let (_, y, _, h) = clamp_window_to_work_area(0, 0, 1280, 800, 0, 40, 1920, 1040, true);
+        assert!(y >= 40 && y + h as i32 <= 1080);
+        // 恢复位置越界（换显示器后窗口大半在屏外）：钳回工作区内，尺寸不变
+        let (x, y, w, h) = clamp_window_to_work_area(1800, 900, 1280, 800, 0, 0, 1920, 1040, false);
+        assert_eq!((x, y, w, h), (640, 240, 1280, 800));
+        let (x, y, _, _) = clamp_window_to_work_area(-500, -200, 1280, 800, 0, 0, 1920, 1040, false);
+        assert_eq!((x, y), (0, 0));
+        // 窗口完全在工作区内：原样保留
+        assert_eq!(clamp_window_to_work_area(100, 80, 1280, 800, 0, 0, 1920, 1040, false),
+                   (100, 80, 1280, 800));
+        // 工作区比窗口小得多（小屏）：尺寸钳到工作区
+        let (x, y, w, h) = clamp_window_to_work_area(0, 0, 1280, 800, 0, 0, 1024, 680, true);
+        assert_eq!((x, y, w, h), (0, 0, 1024, 680));
+    }
+
+    #[test]
+    fn store_name_resolution() {
+        // GUID 识别（含花括号 / CN= 提取后）
+        assert!(is_guid_like("23596F84-4C3E-4CD8-A7DF-550DCE37BCD0"));
+        assert!(is_guid_like("{923462dc-5e1d-4aed-b74b-ba5ba97eabb9}"));
+        assert!(!is_guid_like("Microsoft Corporation"));
+        assert!(!is_guid_like("8wekyb3d8bbwe"));
+        // 乱码包名（真机截图：04 LTS / 49937325 EFC59）
+        assert!(is_gibberish_name("04LTS"));
+        assert!(is_gibberish_name("49937325EFC59"));
+        assert!(is_gibberish_name("49937325 EFC59"));
+        assert!(!is_gibberish_name("Windows Calculator"));
+        assert!(!is_gibberish_name("7-Zip"));
+        assert!(!is_gibberish_name("计算器"));
+        // 发布者：GUID 不展示，PublisherDisplayName 优先，真实 DN 正常提取
+        assert_eq!(clean_store_publisher("CN=23596F84-4C3E-4CD8-A7DF-550DCE37BCD0", ""), "Store");
+        assert_eq!(clean_store_publisher("CN=Microsoft Corporation, O=Microsoft Corporation", ""), "Microsoft Corporation");
+        assert_eq!(clean_store_publisher("CN=ABC", "Contoso Ltd"), "Contoso Ltd");
+        assert_eq!(clean_store_publisher("", "ms-resource:PublisherName"), "Store");
+        // 显示名回退顺序：开始菜单 > 清单 DisplayName > 已知映射 > 分词
+        assert_eq!(resolve_store_display_name("04LTS", "ms-resource:AppName", "计算器"), "计算器");
+        assert_eq!(resolve_store_display_name("49937325EFC59", "Contoso Player", ""), "Contoso Player");
+        assert_eq!(resolve_store_display_name("Microsoft.WindowsStore", "ms-resource:StoreName", ""), "Microsoft Store");
+        assert_eq!(resolve_store_display_name("Microsoft.ZuneMusic", "", ""), "Zune Music");
+        assert_eq!(resolve_store_display_name("Microsoft.WindowsCalculator", "", "计算器"), "计算器");
+        // 新形态 JSON：start_apps 按包族名匹配，GUID 发布者不展示
+        let json = r#"{"packages":[
+          {"Name":"04LTS","PackageFullName":"04LTS_1804.6.4.0_x64__abc123","PackageFamilyName":"04LTS_abc123","Publisher":"CN=23596F84-4C3E-4CD8-A7DF-550DCE37BCD0","Version":"1804.6.4.0","InstallLocation":"C:\\x","IsFramework":false,"SignatureKind":"Store","DisplayName":"ms-resource:AppName","PublisherDisplayName":""},
+          {"Name":"49937325EFC59","PackageFullName":"49937325EFC59_1.0.18.0_x64__def456","Publisher":"CN=923462DC-5E1D-4AED-B74B-BA5BA97EABB9","Version":"1.0.18.0","InstallLocation":"C:\\y","IsFramework":false,"SignatureKind":"Store","DisplayName":"Contoso Player","PublisherDisplayName":"Contoso Ltd"}
+        ],"start_apps":[{"Name":"示例应用","AppID":"04LTS_abc123!App"}]}"#;
+        let apps = parse_appx_json(json);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "示例应用", "start menu name wins over gibberish package name");
+        assert_eq!(apps[0].publisher, "Store", "GUID publisher never shown");
+        assert_eq!(apps[1].name, "Contoso Player", "manifest DisplayName fallback");
+        assert_eq!(apps[1].publisher, "Contoso Ltd");
     }
 
     #[test]
