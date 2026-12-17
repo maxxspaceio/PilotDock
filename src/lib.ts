@@ -341,3 +341,62 @@ export function pickBestRuntimeDir(dirs: string[]): string {
   }
   return best;
 }
+
+// ---------- 运行时详情抽屉页签（v0.1.5：卡片展开改右侧抽屉） ----------
+export type RuntimeDetailTab = "overview" | "dirs" | "lists";
+export interface RuntimeDetailTabInfo {
+  key: RuntimeDetailTab;
+  label: string;
+  /** 页签计数徽标；概览无计数为 null */
+  count: number | null;
+}
+
+/** 抽屉三页签：概览（关键路径/变量/多版本）、目录与配置、已装列表。 */
+export function runtimeDetailTabs(detail: RuntimeDetail | null): RuntimeDetailTabInfo[] {
+  return [
+    { key: "overview", label: "概览", count: null },
+    { key: "dirs", label: "目录与配置", count: detail ? detail.items.length : null },
+    {
+      key: "lists", label: "已装列表",
+      count: detail ? detail.lists.reduce((s, l) => s + l.total, 0) : null,
+    },
+  ];
+}
+
+/**
+ * 页签可用性回退：详情未加载完（null）时保留用户选的页签；
+ * 加载后该页签无内容（如某运行时无已装列表）则回退到最近的有内容页签，
+ * 避免切换运行时后停在空白页签。概览永远可用。
+ */
+export function resolveRuntimeDetailTab(
+  tab: RuntimeDetailTab, detail: RuntimeDetail | null,
+): RuntimeDetailTab {
+  if (!detail) return tab;
+  if (tab === "lists" && detail.lists.length === 0) {
+    return detail.items.length > 0 ? "dirs" : "overview";
+  }
+  if (tab === "dirs" && detail.items.length === 0) return "overview";
+  return tab;
+}
+
+/** 页签键盘左右切换：只在有内容的页签间循环（概览恒在列）。 */
+export function stepRuntimeDetailTab(
+  tab: RuntimeDetailTab, dir: 1 | -1, detail: RuntimeDetail | null,
+): RuntimeDetailTab {
+  const available = runtimeDetailTabs(detail)
+    .filter((t) => t.key === "overview" || !detail || (t.count ?? 0) > 0)
+    .map((t) => t.key);
+  const i = available.indexOf(resolveRuntimeDetailTab(tab, detail));
+  const next = (i + dir + available.length) % available.length;
+  return available[next];
+}
+
+/** 演示/深链 hash 解析：#envs&detail=python&tab=lists（无 detail 返回 null）。 */
+export function parseRuntimeDetailHash(
+  hash: string,
+): { key: string; tab: RuntimeDetailTab } | null {
+  const m = hash.match(/detail=([a-z]+)/);
+  if (!m) return null;
+  const t = hash.match(/tab=(overview|dirs|lists)/);
+  return { key: m[1], tab: (t?.[1] as RuntimeDetailTab) || "overview" };
+}

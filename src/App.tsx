@@ -4,10 +4,12 @@ import {
   APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
   CATEGORIES, aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel,
   dedupeEnvEntries, diffEnvImport, effectiveCategory, filterApps, formatBytes, formatKb, isValidEnvName, matchUpgrade,
-  matchUpgradeIndexed, parseEnvJson, parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimePathLabel,
-  runtimeUpdateUnknownCount, sortApps, withMeta,
+  matchUpgradeIndexed, parseEnvJson, parseEnvText, parseRuntimeDetailHash, pickBestRuntimeDir,
+  resolveRuntimeDetailTab, runtimeBadge, runtimeDetailTabs, runtimePathLabel,
+  runtimeUpdateUnknownCount, sortApps, stepRuntimeDetailTab, withMeta,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
-  type PathEntry, type RuntimeDetail, type RuntimeDetailEntry, type RuntimeDetailList, type RuntimeInfo,
+  type PathEntry, type RuntimeDetail, type RuntimeDetailEntry, type RuntimeDetailList, type RuntimeDetailTab,
+  type RuntimeInfo,
   type SortKey, type WingetUpgrade,
 } from "./lib";
 import { DEMO_APPS, DEMO_RUNTIME_DETAILS } from "./demo";
@@ -1223,15 +1225,30 @@ function UninstallDialog({ app, assoc, settings, toast, onClose, onDone, onResca
 }
 
 
-/** 运行时详情展开区：懒加载（点开才检测）、结果缓存、手动刷新；不拖慢环境页首屏 */
-function RuntimeDetailPanel({ runtime: r, toast }: { runtime: RuntimeInfo; toast: (m: string) => void }) {
+/**
+ * 运行时详情右侧抽屉（v0.1.5）：原卡片内展开太长、撑乱两列网格，
+ * 改为与已安装程序详情一致的抽屉 + 三页签（概览/目录与配置/已装列表）。
+ * 懒加载（打开才检测）、结果缓存、手动刷新逻辑不变，只换呈现层。
+ * 抽屉顶部可直接切换运行时，不关抽屉换内容。
+ */
+function RuntimeDrawer({ runtime: r, runtimes, tab, onTabChange, onSwitch, onClose, toast }: {
+  runtime: RuntimeInfo; runtimes: RuntimeInfo[];
+  tab: RuntimeDetailTab; onTabChange: (t: RuntimeDetailTab) => void;
+  onSwitch: (key: string) => void; onClose: () => void;
+  toast: (m: string) => void;
+}) {
+  useEscape(onClose);
   const detailsState = useSlice(runtimeDetailsSlice);
   const detail = detailsState.data?.[r.key] ?? null;
-  const [open, setOpen] = useState(() => !isTauri && location.hash.includes(`detail=${r.key}`));
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [outdated, setOutdated] = useState<RuntimeDetailEntry[] | null>(null);
   const [outdatedLoading, setOutdatedLoading] = useState(false);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  // 打开时焦点进入抽屉（关闭按钮）；切换运行时不重复抢焦点
+  useEffect(() => { closeRef.current?.focus(); }, []);
+  // 切换运行时：清掉上一个的 pip 检查结果与错误，页签按新详情可用性回退
+  useEffect(() => { setOutdated(null); setError(""); }, [r.key]);
 
   const load = useCallback(async (force: boolean) => {
     if (!force && detail) return;
@@ -1251,7 +1268,7 @@ function RuntimeDetailPanel({ runtime: r, toast }: { runtime: RuntimeInfo; toast
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [r.key, r.label, detail]);
 
-  useEffect(() => { if (open) void load(false); }, [open, load]);
+  useEffect(() => { void load(false); }, [load]);
 
   const checkOutdated = async () => {
     setOutdatedLoading(true);
@@ -1280,48 +1297,156 @@ function RuntimeDetailPanel({ runtime: r, toast }: { runtime: RuntimeInfo; toast
     catch { toast("复制失败"); }
   };
 
+  const tabs = runtimeDetailTabs(detail);
+  const activeTab = resolveRuntimeDetailTab(tab, detail);
+  const onTabKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    const next = stepRuntimeDetailTab(activeTab, e.key === "ArrowRight" ? 1 : -1, detail);
+    onTabChange(next);
+    requestAnimationFrame(() => document.getElementById(`runtime-tab-${next}`)?.focus());
+  };
+  const exeDir = r.path.replace(/\\[^\\]+$/, "");
+
   return (
-    <div className="mt-3 border-t border-[#C3C6D7]/50 pt-3">
-      <button className="text-[13px] font-semibold text-[#185CE5] hover:underline"
-        aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        {open ? "收起详情" : "详情：目录 / 配置 / 已装列表"}
-      </button>
-      {open && (
-        <div className="mt-3">
+    <div className="fixed inset-0 z-40">
+      <div className="absolute inset-0 bg-black/25" onClick={onClose} />
+      <aside className="drawer absolute right-0 top-0 flex h-full w-[560px] max-w-[94vw] flex-col bg-white shadow-2xl"
+        role="dialog" aria-modal="true" aria-label={`${r.label} 详情`}>
+        <div className="border-b border-[#C3C6D7]/60 px-5 pb-3 pt-4">
+          <div className="flex items-start gap-3">
+            <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-[#EFF4FF] text-[15px] font-bold text-[#185CE5]">{{java:"J",python:"Py",node:"N",go:"Go",rust:"R",dotnet:".NET",git:"Git"}[r.key] || r.label.charAt(0)}</span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <h2 className="truncate text-[17px] font-bold" title={r.label}>{r.label}</h2>
+                <Badge tone={runtimeBadge(r).tone}>{runtimeBadge(r).label}</Badge>
+              </div>
+              <p className="mono truncate text-[12px] text-[#434655]" title={runtimePathLabel(r)}>{runtimePathLabel(r)}</p>
+              <p className="mt-0.5 text-[12px] text-[#434655]">
+                {detail ? `详情检测于 ${detail.checked_at}（缓存，手动刷新）` : "详情懒加载检测中…"}
+              </p>
+            </div>
+            <button className="shrink-0 whitespace-nowrap rounded-lg border border-[#C3C6D7] bg-white px-2.5 py-1 text-[12px] font-medium hover:bg-[#EFF4FF] disabled:opacity-50"
+              disabled={loading} onClick={() => void load(true)}>
+              {loading ? <><Spinner /> 刷新中…</> : "刷新详情"}
+            </button>
+            <button ref={closeRef} onClick={onClose} aria-label="关闭详情（Esc）" title="关闭（Esc）"
+              className="shrink-0 rounded-lg px-2 py-1 hover:bg-[#EFF4FF]">✕</button>
+          </div>
+          {/* 抽屉内直接切换运行时，不关抽屉 */}
+          <div className="mt-3 flex gap-1.5 overflow-x-auto pb-0.5" aria-label="切换运行时">
+            {runtimes.map((x) => (
+              <button key={x.key} onClick={() => onSwitch(x.key)} aria-pressed={x.key === r.key}
+                className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-medium ${x.key === r.key ? "bg-[#185CE5] text-white" : "bg-[#EFF4FF] text-[#0B1C30] hover:bg-[#DCE9FF]"}`}>
+                {x.label.replace(/\s*\(.*\)$/, "")}{x.installed ? "" : " · 未安装"}
+              </button>
+            ))}
+          </div>
+          <div className="mt-3 flex gap-1" role="tablist" aria-label="运行时详情页签" onKeyDown={onTabKeyDown}>
+            {tabs.map((t) => (
+              <button key={t.key} id={`runtime-tab-${t.key}`} role="tab"
+                aria-selected={activeTab === t.key} tabIndex={activeTab === t.key ? 0 : -1}
+                onClick={() => onTabChange(t.key)}
+                className={`whitespace-nowrap rounded-lg px-3.5 py-1.5 text-[13px] font-semibold ${activeTab === t.key ? "bg-[#185CE5] text-white" : "text-[#434655] hover:bg-[#EFF4FF]"}`}>
+                {t.label}
+                {t.count !== null && <span className={`mono ml-1.5 text-[11px] ${activeTab === t.key ? "text-white/80" : "text-[#737686]"}`}>{t.count}</span>}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4" role="tabpanel">
           {loading && !detail && (
-            <p className="flex items-center gap-2 text-[12px] text-[#0045B9]" role="status">
+            <p className="flex items-center gap-2 text-[13px] text-[#0045B9]" role="status">
               <Spinner /> 正在检测 {r.label} 详情（目录大小/配置/列表），界面可继续操作…
             </p>
           )}
-          {error && <p className="rounded-lg bg-[#FFDAD6] p-3 text-[12px] text-[#93000A]" role="alert">详情检测失败：{error}</p>}
-          {detail && (
-            <>
-              <div className="flex items-center gap-2 text-[12px] text-[#434655]">
-                <span>检测于 {detail.checked_at}（缓存，手动刷新）</span>
-                <button className="ml-auto whitespace-nowrap font-semibold text-[#185CE5] hover:underline"
-                  disabled={loading} onClick={() => void load(true)}>
-                  {loading ? "刷新中…" : "刷新详情"}
-                </button>
-              </div>
-              <dl className="mt-2 flex flex-col gap-1.5">
-                {detail.items.map((it) => (
-                  <div key={it.label} className="flex items-start gap-2 rounded-lg bg-[#F8F9FF] px-3 py-2 text-[12px]">
-                    <dt className="w-[132px] shrink-0 font-medium text-[#434655]">{it.label}</dt>
-                    <dd className="mono min-w-0 flex-1 break-all">
-                      {it.value}
-                      {it.size_bytes !== null && <span className="ml-2 font-sans text-[#434655]">约 {formatBytes(it.size_bytes)}</span>}
-                    </dd>
-                    {it.path && (
-                      <span className="flex shrink-0 gap-1">
-                        <button className="whitespace-nowrap rounded-md px-2 py-0.5 font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
-                          onClick={() => void openDir(it.path)}>打开目录</button>
-                        <button className="whitespace-nowrap rounded-md px-2 py-0.5 font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
-                          onClick={() => void copyPath(it.path)}>复制路径</button>
-                      </span>
-                    )}
-                  </div>
-                ))}
+          {error && (
+            <div className="rounded-xl bg-[#FFDAD6] p-3 text-[12px] text-[#93000A]" role="alert">
+              详情检测失败：{error}
+              <button className="ml-2 font-semibold underline" onClick={() => void load(true)}>重新检测</button>
+            </div>
+          )}
+
+          {activeTab === "overview" && (
+            <div>
+              <dl className="grid grid-cols-[96px_minmax(0,1fr)] gap-y-2.5 text-[12px]">
+                <dt className="text-[#434655]">本机版本</dt>
+                <dd className="mono">{r.installed ? r.version : "未安装"}</dd>
+                <dt className="text-[#434655]">官方最新</dt>
+                <dd className="mono min-w-0">
+                  {r.latest || (r.latest_error ? "检测失败" : "官方版本未检测")}
+                  <span className="block truncate font-sans text-[#434655]" title={r.latest_source}>来源：{r.latest_source}</span>
+                </dd>
+                <dt className="text-[#434655]">可执行路径</dt>
+                <dd className="mono min-w-0 break-all">
+                  {runtimePathLabel(r)}
+                  {r.installed && r.path && (
+                    <span className="ml-2 inline-flex gap-1 font-sans">
+                      <button className="whitespace-nowrap rounded-md px-2 py-0.5 font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                        onClick={() => void openDir(exeDir)}>打开目录</button>
+                      <button className="whitespace-nowrap rounded-md px-2 py-0.5 font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                        onClick={() => void copyPath(r.path)}>复制路径</button>
+                    </span>
+                  )}
+                </dd>
+                {r.env_hint && (<>
+                  <dt className="text-[#434655]">关键变量</dt>
+                  <dd className="mono min-w-0 break-all">{r.env_hint}</dd>
+                </>)}
+                <dt className="text-[#434655]">winget 包</dt>
+                <dd className="mono">{r.winget_id}</dd>
               </dl>
+              {r.latest_error && <p className="mt-3 text-[12px] text-[#93000A]" role="alert">官方版本检测失败：{r.latest_error}（可关闭抽屉后点上方「检测全部官方版本」重试）</p>}
+              {r.extra_versions.length > 0 && (
+                <div className="mt-4 rounded-xl bg-[#F8F9FF] p-3">
+                  <div className="text-[12px] font-semibold">多版本共存（{r.extra_versions.length}）</div>
+                  {r.extra_versions.map((v) => (
+                    <p key={v} className="mono mt-1 break-all text-[12px] text-[#434655]">{v}</p>
+                  ))}
+                </div>
+              )}
+              {detail?.notes.map((n) => (
+                <p key={n} className="mt-3 text-[12px] text-[#434655]">{n}</p>
+              ))}
+              {!detail && !loading && !error && (
+                <p className="mt-4 text-[12px] text-[#434655]">目录与配置、已装列表在上方页签中查看。</p>
+              )}
+            </div>
+          )}
+
+          {activeTab === "dirs" && detail && (
+            detail.items.length === 0
+              ? <p className="text-[13px] text-[#434655]">未检测到相关目录与配置{!r.installed ? "（运行时未安装）" : ""}。</p>
+              : (
+                <dl className="flex flex-col gap-1.5">
+                  {detail.items.map((it) => (
+                    <div key={it.label} className="flex items-start gap-2 rounded-lg bg-[#F8F9FF] px-3 py-2 text-[12px]">
+                      <dt className="w-[150px] shrink-0 font-medium text-[#434655]">{it.label}</dt>
+                      <dd className="mono min-w-0 flex-1 break-all">
+                        {it.value}
+                        {it.size_bytes !== null && <span className="ml-2 font-sans text-[#434655]">约 {formatBytes(it.size_bytes)}</span>}
+                        {it.path && !it.exists && <span className="ml-2 font-sans text-[#93000A]">不存在</span>}
+                      </dd>
+                      {it.path && it.exists && (
+                        <span className="flex shrink-0 gap-1">
+                          <button className="whitespace-nowrap rounded-md px-2 py-0.5 font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                            onClick={() => void openDir(it.path)}>打开目录</button>
+                          <button className="whitespace-nowrap rounded-md px-2 py-0.5 font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                            onClick={() => void copyPath(it.path)}>复制路径</button>
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </dl>
+              )
+          )}
+
+          {activeTab === "lists" && detail && (
+            <div>
+              {detail.lists.length === 0 && r.key !== "python" && (
+                <p className="text-[13px] text-[#434655]">暂无已装列表{!r.installed ? "（运行时未安装）" : ""}。</p>
+              )}
               {detail.lists.map((list) => (
                 <DetailListView key={list.title} list={list} />
               ))}
@@ -1338,13 +1463,10 @@ function RuntimeDetailPanel({ runtime: r, toast }: { runtime: RuntimeInfo; toast
                   )}
                 </div>
               )}
-              {detail.notes.map((n) => (
-                <p key={n} className="mt-2 text-[12px] text-[#434655]">{n}</p>
-              ))}
-            </>
+            </div>
           )}
         </div>
-      )}
+      </aside>
     </div>
   );
 }
@@ -1355,17 +1477,18 @@ function DetailListView({ list }: { list: RuntimeDetailList }) {
     ? list.entries.filter((e) => e.name.toLowerCase().includes(query.toLowerCase()))
     : list.entries;
   return (
-    <div className="mt-3 rounded-lg bg-[#F8F9FF] p-3">
+    <div className="mb-3 rounded-xl bg-[#F8F9FF] p-3">
       <div className="flex items-center gap-2">
-        <span className="text-[12px] font-semibold">{list.title}（共 {list.total} 项）</span>
+        <span className="min-w-0 truncate text-[12px] font-semibold" title={list.title}>{list.title}（共 {list.total} 项）</span>
         {list.total > 8 && (
           <input value={query} onChange={(e) => setQuery(e.target.value)}
             placeholder="搜索…" aria-label={`搜索${list.title}`}
-            className="ml-auto w-[160px] rounded-md border border-[#C3C6D7] bg-white px-2 py-1 text-[12px] outline-none focus:border-[#185CE5]" />
+            className="ml-auto w-[160px] shrink-0 rounded-md border border-[#C3C6D7] bg-white px-2 py-1 text-[12px] outline-none focus:border-[#185CE5]" />
         )}
       </div>
       {list.note && <p className="mt-1 text-[12px] text-[#434655]">{list.note}</p>}
-      <div className="mt-2 max-h-[220px] overflow-y-auto">
+      {/* 列表区独立滚动，抽屉内不撑长 */}
+      <div className="mt-2 max-h-[42vh] overflow-y-auto pr-1">
         {filtered.slice(0, 300).map((e, i) => (
           <p key={`${e.name}-${i}`} className="mono flex gap-3 py-0.5 text-[12px]">
             <span className="min-w-0 flex-1 break-all">{e.name}</span>
@@ -1391,6 +1514,18 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
   const [output, setOutput] = useState("");
   const [fixTarget, setFixTarget] = useState<{ runtime: RuntimeInfo; dir: string; varName: string } | null>(null);
   const [installTarget, setInstallTarget] = useState<RuntimeInfo | null>(null);
+  // 详情抽屉（v0.1.5）：卡片只留「详情」按钮，目录/配置/已装列表进右侧抽屉三页签
+  const demoDetail = !isTauri ? parseRuntimeDetailHash(location.hash) : null;
+  const [detailKey, setDetailKey] = useState<string | null>(demoDetail?.key ?? null);
+  const [detailTab, setDetailTab] = useState<RuntimeDetailTab>(demoDetail?.tab ?? "overview");
+  const detailBtnRefs = useRef(new Map<string, HTMLButtonElement>());
+  const openDetail = (r: RuntimeInfo) => { setDetailKey(r.key); setDetailTab("overview"); };
+  const closeDetail = () => {
+    const k = detailKey;
+    setDetailKey(null);
+    // 关闭回焦到打开它的卡片「详情」按钮
+    if (k) requestAnimationFrame(() => detailBtnRefs.current.get(k)?.focus());
+  };
   const outputRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (output) outputRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1505,14 +1640,14 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
             <Spinner /> {runtimesState.stage || "正在并行探测本机运行时（无窗口）…"}
           </div>
           <p className="mt-1 text-[12px] text-[#434655]">首次检测并行探测 Java/Python/Node/Go/Rust/.NET/Git，不会闪现终端窗口；之后切页与重启直接显示缓存。</p>
-          <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
+          <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
             {[0, 1, 2, 3].map((i) => <div key={i} className="skeleton h-36" />)}
           </div>
         </div>
       )}
-      <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
+      <div className="mt-4 grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2">
         {runtimes.map((r) => (
-          <section key={r.key} className="rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
+          <section key={r.key} className="flex flex-col rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
             <div className="flex items-center gap-3">
               <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#EFF4FF] text-[15px] font-bold text-[#185CE5]">{{java:"J",python:"Py",node:"N",go:"Go",rust:"R",dotnet:".NET",git:"Git"}[r.key] || r.label.charAt(0)}</span>
               <div className="min-w-0 flex-1">
@@ -1521,23 +1656,31 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
               </div>
               <Badge tone={runtimeBadge(r).tone}>{runtimeBadge(r).label}</Badge>
             </div>
-            <dl className="mt-4 grid grid-cols-[96px_1fr] gap-y-2 text-[12px]">
+            <dl className="mt-4 grid grid-cols-[96px_minmax(0,1fr)] gap-y-2 text-[12px]">
               <dt className="text-[#434655]">本机版本</dt>
               <dd className="mono">{r.installed ? r.version : "未安装"}</dd>
               <dt className="text-[#434655]">官方最新</dt>
-              <dd className="mono">{r.latest || (r.latest_error ? "检测失败" : "官方版本未检测")}
+              <dd className="mono min-w-0 truncate" title={r.latest_source}>{r.latest || (r.latest_error ? "检测失败" : "官方版本未检测")}
                 <span className="ml-2 font-sans text-[#434655]">来源：{r.latest_source}</span></dd>
-              {r.env_hint && (<><dt className="text-[#434655]">关键变量</dt><dd className="mono break-all">{r.env_hint}</dd></>)}
+              {r.env_hint && (<><dt className="text-[#434655]">关键变量</dt><dd className="mono min-w-0 truncate" title={r.env_hint}>{r.env_hint}</dd></>)}
               <dt className="text-[#434655]">winget 包</dt><dd className="mono">{r.winget_id}</dd>
             </dl>
             {r.latest_error && <p className="mt-2 text-[12px] text-[#93000A]" role="alert">官方版本检测失败：{r.latest_error}（可点上方「检测全部官方版本」重试）</p>}
             {r.extra_versions.length > 0 && (
               <div className="mt-3 rounded-lg bg-[#F8F9FF] p-3">
-                <div className="text-[12px] font-semibold">多版本共存</div>
-                {r.extra_versions.map((v) => <p key={v} className="mono mt-1 break-all text-[12px] text-[#434655]">{v}</p>)}
+                <div className="text-[12px] font-semibold">多版本共存（{r.extra_versions.length}）</div>
+                {r.extra_versions.slice(0, 3).map((v) => <p key={v} className="mono mt-1 truncate text-[12px] text-[#434655]" title={v}>{v}</p>)}
+                {r.extra_versions.length > 3 && (
+                  <p className="mt-1 text-[12px] text-[#434655]">另有 {r.extra_versions.length - 3} 项，见「详情 · 概览」</p>
+                )}
               </div>
             )}
-            <div className="mt-4 flex flex-wrap gap-2">
+            <div className="mt-auto flex flex-wrap gap-2 pt-4">
+              <button className={btnGhost} aria-haspopup="dialog"
+                ref={(el) => { if (el) detailBtnRefs.current.set(r.key, el); else detailBtnRefs.current.delete(r.key); }}
+                onClick={() => openDetail(r)}>
+                详情
+              </button>
               {fixCandidate(r) && (
                 <button className={btnGhost}
                   onClick={() => { const c = fixCandidate(r); if (c) setFixTarget({ runtime: r, ...c }); }}>
@@ -1553,10 +1696,19 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
                   : r.installed ? (r.status === "update" ? "一键升级到官方版" : "重新安装官方版") : "一键安装"}
               </button>
             </div>
-            <RuntimeDetailPanel runtime={r} toast={toast} />
           </section>
         ))}
       </div>
+      {detailKey && runtimes.find((r) => r.key === detailKey) && (
+        <RuntimeDrawer
+          runtime={runtimes.find((r) => r.key === detailKey)!}
+          runtimes={runtimes}
+          tab={detailTab}
+          onTabChange={setDetailTab}
+          onSwitch={setDetailKey}
+          onClose={closeDetail}
+          toast={toast} />
+      )}
       {installTarget && (
         <ConfirmDialog
           title={`${installTarget.installed ? (installTarget.status === "update" ? "升级" : "重新安装") : "安装"} ${installTarget.label}`}

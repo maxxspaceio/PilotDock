@@ -4,7 +4,8 @@ import {
   aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel, dedupeEnvEntries, diffEnvImport,
   effectiveCategory, filterApps, formatBytes, isValidEnvName, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
   parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimePathLabel, runtimeUpdateUnknownCount,
-  serializeEnvText, sortApps, withMeta, type EnvVar, type InstalledApp, type RuntimeInfo,
+  parseRuntimeDetailHash, resolveRuntimeDetailTab, runtimeDetailTabs, serializeEnvText, sortApps,
+  stepRuntimeDetailTab, withMeta, type EnvVar, type InstalledApp, type RuntimeDetail, type RuntimeInfo,
 } from "./lib";
 
 const app = (name: string, category: string, kb: number, date = "", sys = false): InstalledApp => ({
@@ -247,5 +248,44 @@ describe("运行时徽标语义（真机「未检测」混淆回归）", () => {
       rt({ key: "go", installed: false, version: "", status: "missing" }),
     ];
     expect(runtimeUpdateUnknownCount(list)).toBe(2);
+  });
+});
+
+
+describe("运行时详情抽屉页签", () => {
+  const detail: RuntimeDetail = {
+    key: "python", checked_at: "t",
+    items: [{ label: "a", value: "v", path: "", exists: true, size_bytes: null }],
+    lists: [{ title: "已安装的库", total: 42, note: "", entries: [] }],
+    notes: [],
+  };
+  it("三页签计数：目录项数与已装列表总数", () => {
+    expect(runtimeDetailTabs(detail)).toEqual([
+      { key: "overview", label: "概览", count: null },
+      { key: "dirs", label: "目录与配置", count: 1 },
+      { key: "lists", label: "已装列表", count: 42 },
+    ]);
+    expect(runtimeDetailTabs(null).map((t) => t.count)).toEqual([null, null, null]);
+  });
+  it("无内容页签回退，加载中保留所选页签", () => {
+    expect(resolveRuntimeDetailTab("lists", null)).toBe("lists");
+    expect(resolveRuntimeDetailTab("lists", { ...detail, lists: [] })).toBe("dirs");
+    expect(resolveRuntimeDetailTab("lists", { ...detail, lists: [], items: [] })).toBe("overview");
+    expect(resolveRuntimeDetailTab("dirs", { ...detail, items: [] })).toBe("overview");
+    expect(resolveRuntimeDetailTab("overview", detail)).toBe("overview");
+  });
+  it("左右键只在有内容页签间循环", () => {
+    expect(stepRuntimeDetailTab("overview", 1, detail)).toBe("dirs");
+    expect(stepRuntimeDetailTab("lists", 1, detail)).toBe("overview");
+    expect(stepRuntimeDetailTab("overview", -1, detail)).toBe("lists");
+    expect(stepRuntimeDetailTab("overview", 1, { ...detail, lists: [] })).toBe("dirs");
+    expect(stepRuntimeDetailTab("dirs", 1, { ...detail, lists: [] })).toBe("overview");
+  });
+  it("hash 深链解析", () => {
+    expect(parseRuntimeDetailHash("#envs&detail=python&tab=lists"))
+      .toEqual({ key: "python", tab: "lists" });
+    expect(parseRuntimeDetailHash("#envs&detail=java"))
+      .toEqual({ key: "java", tab: "overview" });
+    expect(parseRuntimeDetailHash("#envs")).toBeNull();
   });
 });
