@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
+  APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
   CATEGORIES, aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel,
   dedupeEnvEntries, diffEnvImport, effectiveCategory, filterApps, formatBytes, formatKb, isValidEnvName, matchUpgrade,
   matchUpgradeIndexed, parseEnvJson, parseEnvText, pickBestRuntimeDir, runtimeStatusLabel, sortApps, withMeta,
@@ -161,7 +162,8 @@ function Badge({ tone, children }: { tone: "green" | "amber" | "red" | "gray" | 
     red: "bg-[#FFDAD6] text-[#93000A]", gray: "bg-[#E5EEFF] text-[#434655]",
     blue: "bg-[#185CE5] text-white",
   }[tone];
-  return <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${cls}`}>{children}</span>;
+  // nowrap + shrink-0：徽标文字绝不竖排（真机教训：分类徽标被挤成竖排）
+  return <span className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${cls}`}>{children}</span>;
 }
 
 export default function App() {
@@ -260,7 +262,7 @@ export default function App() {
             <img src="/logo.png" alt="PilotDock" className="h-10 w-10 shrink-0 rounded-[10px]" />
             <div className="hidden lg:block">
               <div className="text-[15px] font-bold leading-tight">PilotDock</div>
-              <div className="text-[12px] text-[#434655]">领航台 · v0.1.3</div>
+              <div className="text-[12px] text-[#434655]">领航台 · v0.1.4</div>
             </div>
           </div>
           <nav className="mt-6 flex flex-col gap-1">
@@ -301,8 +303,8 @@ export default function App() {
   );
 }
 
-const btnPrimary = "rounded-lg bg-[#185CE5] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#0045B9] disabled:opacity-50";
-const btnGhost = "rounded-lg border border-[#C3C6D7] bg-white px-4 py-2 text-[13px] font-medium hover:bg-[#EFF4FF] disabled:opacity-50";
+const btnPrimary = "whitespace-nowrap rounded-lg bg-[#185CE5] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#0045B9] disabled:opacity-50";
+const btnGhost = "whitespace-nowrap rounded-lg border border-[#C3C6D7] bg-white px-4 py-2 text-[13px] font-medium hover:bg-[#EFF4FF] disabled:opacity-50";
 const inputCls = "rounded-lg border border-[#C3C6D7] bg-white px-3 py-2 text-[13px] outline-none focus:border-[#185CE5] focus:ring-2 focus:ring-[#185CE5]/20";
 
 
@@ -501,6 +503,8 @@ function AppsPage({ settings, toast, nav }: {
   useEffect(() => {
     if (isTauri) return;
     const params = new URLSearchParams(location.hash.split("&").slice(1).join("&"));
+    // 截图演示：#apps&upgrades=1 直接展示检测后的升级按钮状态
+    if (params.get("upgrades")) void upgradesSlice.refresh().catch(() => {});
     const open = params.get("open");
     if (open) {
       const app = DEMO_APPS.find((a) => a.name.toLowerCase().includes(open.toLowerCase()));
@@ -625,7 +629,7 @@ function AppsPage({ settings, toast, nav }: {
         <input ref={searchRef} className={`${inputCls} w-[230px]`} placeholder="搜索应用 / 发布者 / 标签（Ctrl+K）" value={query} onChange={(e) => setQuery(e.target.value)} />
         {CATEGORIES.map((c) => (
           <button key={c} onClick={() => setCategory(c)}
-            className={`rounded-full px-3 py-1.5 text-[12px] font-medium ${category === c ? "bg-[#185CE5] text-white" : "bg-white text-[#434655] ring-1 ring-[#C3C6D7] hover:bg-[#EFF4FF]"}`}>
+            className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-medium ${category === c ? "bg-[#185CE5] text-white" : "bg-white text-[#434655] ring-1 ring-[#C3C6D7] hover:bg-[#EFF4FF]"}`}>
             {c}{c !== "全部" && counts.get(c) ? ` (${counts.get(c)})` : ""}
           </button>
         ))}
@@ -666,16 +670,27 @@ function AppsPage({ settings, toast, nav }: {
       )}
 
       {appsState.data !== null && (
-        <div className="mt-4 overflow-hidden rounded-xl bg-white ring-1 ring-[#C3C6D7]/70">
-          <table className="w-full text-left text-[13px]">
+        <div className="mt-4 overflow-x-auto rounded-xl bg-white ring-1 ring-[#C3C6D7]/70">
+          {/* 固定列宽（真机教训：auto 布局下名称/版本列抢宽，分类徽标与快捷按钮被挤成竖排）。
+              名称与版本列压缩截断，分类/日期/大小/快捷操作给足宽度 nowrap；
+              窗口再窄时横向滚动，绝不竖排文字。 */}
+          <table className="w-full table-fixed text-left text-[13px]" style={{ minWidth: APP_TABLE_MIN_WIDTH }}>
+            <colgroup>
+              <col style={{ width: APP_TABLE_COLUMNS.name }} />
+              <col style={{ width: APP_TABLE_COLUMNS.category }} />
+              <col style={{ width: APP_TABLE_COLUMNS.version }} />
+              <col style={{ width: APP_TABLE_COLUMNS.date }} />
+              <col style={{ width: APP_TABLE_COLUMNS.size }} />
+              <col style={{ width: APP_TABLE_COLUMNS.actions }} />
+            </colgroup>
             <thead className="sticky top-0 z-10">
               <tr className="border-b border-[#C3C6D7]/60 bg-[#EFF4FF] text-[12px] text-[#434655]">
-                <th className="px-4 py-2.5 font-semibold">应用名称与发布者</th>
-                <th className="px-3 py-2.5 font-semibold">分类</th>
-                <th className="px-3 py-2.5 font-semibold">本地 / 官方版本</th>
-                <th className="hidden px-3 py-2.5 font-semibold xl:table-cell">安装日期</th>
-                <th className="px-3 py-2.5 text-right font-semibold">预估大小</th>
-                <th className="w-[132px] px-3 py-2.5 text-right font-semibold">快捷操作</th>
+                <th className="whitespace-nowrap px-4 py-2.5 font-semibold">应用名称与发布者</th>
+                <th className="whitespace-nowrap px-3 py-2.5 font-semibold">分类</th>
+                <th className="whitespace-nowrap px-3 py-2.5 font-semibold">本地 / 官方版本</th>
+                <th className="whitespace-nowrap px-3 py-2.5 font-semibold">安装日期</th>
+                <th className="whitespace-nowrap px-3 py-2.5 text-right font-semibold">预估大小</th>
+                <th className="whitespace-nowrap px-3 py-2.5 text-right font-semibold">快捷操作</th>
               </tr>
             </thead>
             <tbody>
@@ -776,7 +791,7 @@ const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, on
       <td className="px-4 py-3">
         <div className="flex items-center gap-3">
           <AppIcon app={a} size={36} />
-          <span className="min-w-0 max-w-[360px]">
+          <span className="min-w-0 flex-1">
             <span className="flex items-center gap-2">
               <span className="truncate font-semibold" title={a.name}>{a.name}</span>
               {a.source === "Store" && <Badge tone="blue">Store</Badge>}
@@ -789,33 +804,38 @@ const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, selected, on
           </span>
         </div>
       </td>
-      <td className="px-3 py-3"><Badge tone="gray">{a.category}</Badge></td>
-      <td className="mono whitespace-nowrap px-3 py-3 text-[12px]">
-        {a.version || "—"}
-        {up
-          ? <span className="ml-2"><span className="text-[#9A4D00]">→ {up.available}</span> <Badge tone="amber">有新版本</Badge></span>
-          : checked
-            ? <span className="ml-2 text-[#434655]">winget 无更新记录</span>
-            : <span className="ml-2 text-[#434655]">未检测</span>}
+      <td className="whitespace-nowrap px-3 py-3"><Badge tone="gray">{a.category}</Badge></td>
+      <td className="mono whitespace-nowrap px-3 py-3 text-[12px]"
+        title={up ? `${a.version} → 官方 ${up.available}（winget）` : checked ? `${a.version}（winget 无更新记录）` : a.version}>
+        {/* flex：版本号可截断，徽标/状态文案完整横向显示不被省略号吃掉 */}
+        <span className="flex items-center gap-2">
+          <span className="min-w-0 truncate">
+            {a.version || "—"}
+            {up && <span className="text-[#9A4D00]"> → {up.available}</span>}
+          </span>
+          {up
+            ? <Badge tone="amber">有新版本</Badge>
+            : <span className="shrink-0 text-[11px] text-[#434655]">{checked ? "无更新记录" : "未检测"}</span>}
+        </span>
       </td>
-      <td className="mono hidden px-3 py-3 text-[12px] xl:table-cell">{a.install_date || "—"}</td>
+      <td className="mono whitespace-nowrap px-3 py-3 text-[12px]">{a.install_date || "—"}</td>
       <td className="mono whitespace-nowrap px-3 py-3 text-right">{formatKb(a.estimated_size_kb)}</td>
-      <td className="px-3 py-3" onClick={(e) => e.stopPropagation()}>
-        <div className="flex justify-end gap-1">
+      <td className="whitespace-nowrap px-3 py-3" onClick={(e) => e.stopPropagation()}>
+        <div className="flex flex-nowrap items-center justify-end gap-1">
           {up && (
             <button title={`升级到 ${up.available}`} aria-label="一键升级"
-              className="rounded-md bg-[#FEF3C7] px-2 py-1 text-[12px] font-semibold text-[#78350F] hover:bg-[#FDE68A]"
+              className="shrink-0 whitespace-nowrap rounded-md bg-[#FEF3C7] px-2 py-1 text-[12px] font-semibold text-[#78350F] hover:bg-[#FDE68A]"
               onClick={() => onUpgrade(up)}>升级</button>
           )}
-          <span className="flex gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100">
+          <span className="flex flex-nowrap gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100">
             {a.install_location && (
               <button title="打开安装目录" aria-label="打开安装目录"
-                className="rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                className="shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
                 onClick={() => onQuick("dir")}>目录</button>
             )}
             {a.url && (
               <button title="打开官网" aria-label="打开官网"
-                className="rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                className="shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
                 onClick={() => onQuick("url")}>官网</button>
             )}
           </span>
@@ -1388,24 +1408,25 @@ function VarsPage({ toast }: { toast: (m: string) => void }) {
         </div>
       )}
 
-      <div className="mt-4 overflow-hidden rounded-xl bg-white ring-1 ring-[#C3C6D7]/70">
-        <table className="w-full text-left text-[13px]">
+      <div className="mt-4 overflow-x-auto rounded-xl bg-white ring-1 ring-[#C3C6D7]/70">
+        <table className="w-full min-w-[720px] table-fixed text-left text-[13px]">
+          <colgroup><col style={{ width: 220 }} /><col /><col style={{ width: 230 }} /></colgroup>
           <thead><tr className="border-b border-[#C3C6D7]/60 bg-[#EFF4FF] text-[12px] text-[#434655]">
-            <th className="w-[220px] px-4 py-2.5 font-semibold">变量名</th>
-            <th className="px-3 py-2.5 font-semibold">变量值</th>
-            <th className="w-[190px] px-3 py-2.5 text-right font-semibold">操作</th>
+            <th className="whitespace-nowrap px-4 py-2.5 font-semibold">变量名</th>
+            <th className="whitespace-nowrap px-3 py-2.5 font-semibold">变量值</th>
+            <th className="whitespace-nowrap px-3 py-2.5 text-right font-semibold">操作</th>
           </tr></thead>
           <tbody>
             {scoped.map((v) => (
               <tr key={`${v.scope}-${v.name}`} className="border-b border-[#C3C6D7]/40 hover:bg-[#F8F9FF]">
-                <td className="mono px-4 py-3 font-semibold">{v.name}{v.expandable && <span className="ml-2"><Badge tone="gray">可展开</Badge></span>}</td>
-                <td className="mono max-w-0 truncate px-3 py-3 text-[12px]" title={v.value}>{v.value}</td>
-                <td className="px-3 py-3 text-right">
+                <td className="mono overflow-hidden text-ellipsis whitespace-nowrap px-4 py-3 font-semibold" title={v.name}>{v.name}{v.expandable && <span className="ml-2"><Badge tone="gray">可展开</Badge></span>}</td>
+                <td className="mono overflow-hidden text-ellipsis whitespace-nowrap px-3 py-3 text-[12px]" title={v.value}>{v.value}</td>
+                <td className="whitespace-nowrap px-3 py-3 text-right">
                   {v.name.toLowerCase() === "path" && (
-                    <button className="mr-2 font-medium text-[#185CE5]" onClick={() => setPathScope(v.scope as "user" | "system")}>PATH 专项编辑</button>
+                    <button className="mr-2 whitespace-nowrap font-medium text-[#185CE5]" onClick={() => setPathScope(v.scope as "user" | "system")}>PATH 专项编辑</button>
                   )}
-                  <button className="mr-2 font-medium text-[#185CE5]" onClick={() => setEditing(v)}>编辑</button>
-                  <button className="font-medium text-[#BA1A1A]" onClick={() => setDeleteTarget(v)}>删除</button>
+                  <button className="mr-2 whitespace-nowrap font-medium text-[#185CE5]" onClick={() => setEditing(v)}>编辑</button>
+                  <button className="whitespace-nowrap font-medium text-[#BA1A1A]" onClick={() => setDeleteTarget(v)}>删除</button>
                 </td>
               </tr>
             ))}
@@ -1821,7 +1842,7 @@ function SettingsPage({ settings, onSave, toast }: {
         <img src="/logo.png" alt="PilotDock" className="h-14 w-14 rounded-[14px]" />
         <div>
           <div className="text-[15px] font-bold">PilotDock 领航台</div>
-          <div className="text-[12px] text-[#434655]">版本 v0.1.3 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
+          <div className="text-[12px] text-[#434655]">版本 v0.1.4 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
           <div className="mono mt-1 text-[12px] text-[#434655]">Tauri 2 + React + Rust · Windows 优先</div>
         </div>
       </section>

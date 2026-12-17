@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
   aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel, dedupeEnvEntries, diffEnvImport,
   effectiveCategory, filterApps, formatBytes, isValidEnvName, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
   parseEnvText, pickBestRuntimeDir, serializeEnvText, sortApps, withMeta, type EnvVar, type InstalledApp,
@@ -158,6 +159,23 @@ describe("pickBestRuntimeDir", () => {
       "C:\\Program Files\\Eclipse Adoptium\\jdk-21.0.5",
     ])).toContain("jdk-21");
     expect(pickBestRuntimeDir([])).toBe("");
+  });
+});
+
+describe("程序表列宽（真机竖排回归）", () => {
+  it("分类与快捷操作列宽足够横向显示，名称/版本列被压缩", () => {
+    // 分类徽标「办公通讯」四字 + 内边距；快捷操作 升级/目录/官网 三按钮一排
+    expect(APP_TABLE_COLUMNS.category).toBeGreaterThanOrEqual(92);
+    expect(APP_TABLE_COLUMNS.actions).toBeGreaterThanOrEqual(160);
+    expect(APP_TABLE_COLUMNS.date).toBeGreaterThanOrEqual(104); // YYYY-MM-DD 等宽不换行
+    expect(APP_TABLE_COLUMNS.size).toBeGreaterThanOrEqual(88);
+    expect(APP_TABLE_COLUMNS.name).toBeLessThanOrEqual(300);
+    expect(APP_TABLE_COLUMNS.version).toBeLessThanOrEqual(260);
+  });
+  it("总宽在 1280 窗口内容区内完整显示", () => {
+    expect(APP_TABLE_MIN_WIDTH).toBe(980);
+    // 1280 - 侧栏 220 - 页面左右内边距约 64 = 约 996 内容宽
+    expect(APP_TABLE_MIN_WIDTH).toBeLessThanOrEqual(996);
   });
 });
 

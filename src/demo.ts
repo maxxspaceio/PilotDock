@@ -20,7 +20,8 @@ export const DEMO_APPS: InstalledApp[] = [
   mk({ name: "7-Zip 24.09", version: "24.09", publisher: "Igor Pavlov", category: "系统工具", estimated_size_kb: 5800, install_date: "2026-06-19", install_location: "C:\\Program Files\\7-Zip" }),
   mk({ name: "Microsoft Visual C++ 2015-2022 Redistributable (x64)", version: "14.42.34433", publisher: "Microsoft Corporation", category: "运行时", estimated_size_kb: 24000, install_date: "2026-04-01" }),
   mk({ name: "Security Update for Windows (KB5048667)", version: "", publisher: "Microsoft Corporation", category: "系统工具", system_component: true }),
-  mk({ name: "Windows Calculator", version: "11.2405.2.0", publisher: "Microsoft Corporation", category: "系统工具", source: "Store",
+  mk({ name: "百度网盘", version: "7.61.5", publisher: "北京度友科技有限公司", category: "系统工具", estimated_size_kb: 940000, install_date: "2026-10-21", install_location: "C:\\Users\\Maxx\\AppData\\Roaming\\baidu\\BaiduNetdisk", source: "HKCU" }),
+  mk({ name: "计算器", version: "11.2405.2.0", publisher: "Microsoft Corporation", category: "系统工具", source: "Store",
        install_location: "C:\\Program Files\\WindowsApps\\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe",
        package_full_name: "Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe" }),
   mk({ name: "Windows Terminal", version: "1.21.3231.0", publisher: "Microsoft Corporation", category: "开发工具", source: "Store",
@@ -29,6 +30,7 @@ export const DEMO_APPS: InstalledApp[] = [
 ];
 
 export const DEMO_UPGRADES: WingetUpgrade[] = [
+  { name: "百度网盘", id: "Baidu.BaiduNetdisk", current: "7.61.5", available: "8.11.2", source: "winget" },
   { name: "Docker Desktop", id: "Docker.DockerDesktop", current: "4.34.2", available: "4.36.0", source: "winget" },
   { name: "Google Chrome", id: "Google.Chrome", current: "131.0.6778.86", available: "132.0.6834.83", source: "winget" },
 ];

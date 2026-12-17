@@ -6,7 +6,9 @@ body{font-family:"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;font-size
 .mono{font-family:"Cascadia Code",Consolas,"Source Code Pro",monospace;font-variant-numeric:tabular-nums}
 *::-webkit-scrollbar{width:9px;height:9px}
 *::-webkit-scrollbar-thumb{background:#C3C6D7;border-radius:5px;border:2px solid transparent;background-clip:padding-box}
-button{transition:background-color .1s,color .1s}
+button{transition:background-color .1s,color .1s;white-space:nowrap}
+/* 表头与按钮文字绝不竖排（真机教训：列宽不足时中文逐字换行成竖排） */
+th{white-space:nowrap}
 @keyframes slidein{from{transform:translateX(24px);opacity:0}to{transform:none;opacity:1}}
 .drawer{animation:slidein .2s cubic-bezier(.2,0,0,1)}
 @keyframes fadein{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}

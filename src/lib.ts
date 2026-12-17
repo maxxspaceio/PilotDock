@@ -24,6 +24,18 @@ export interface PathEntry { raw: string; expanded: string; exists: boolean; dup
 
 export const CATEGORIES = ["全部", "开发工具", "运行时", "系统工具", "媒体娱乐", "办公通讯", "游戏", "其他"];
 
+/**
+ * 已安装程序表固定列宽（px）。真机教训：auto 布局下名称/版本列抢宽，
+ * 「分类」徽标与「快捷操作」按钮被挤成竖排、表头换行。
+ * 名称与版本列压缩截断，分类/日期/大小/快捷操作给足宽度；
+ * 总宽 980，1280 窗口内完整显示，更窄时表格横向滚动，绝不竖排。
+ */
+export const APP_TABLE_COLUMNS = {
+  name: 280, category: 96, version: 244, date: 108, size: 92, actions: 160,
+} as const;
+export const APP_TABLE_MIN_WIDTH =
+  Object.values(APP_TABLE_COLUMNS).reduce((s, w) => s + w, 0);
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "—";
   const units = ["B", "KB", "MB", "GB", "TB"];
