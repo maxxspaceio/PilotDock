@@ -47,7 +47,7 @@ fn main() {
         id: "bench".into(), name: "Docker Desktop".into(), version: "4.0".into(),
         publisher: "Docker Inc.".into(), install_date: String::new(), estimated_size_kb: 0,
         install_location: String::new(), uninstall_command: String::new(),
-        quiet_uninstall_command: String::new(), display_icon: String::new(), url: String::new(),
+        quiet_uninstall_command: String::new(), display_icon: String::new(), url: String::new(), url_source: String::new(),
         source: "HKLM".into(), system_component: false, category: "开发工具".into(), package_full_name: String::new(),
     };
     let t = Instant::now();

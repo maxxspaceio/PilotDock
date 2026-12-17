@@ -17,6 +17,9 @@ pub struct InstalledApp {
     pub quiet_uninstall_command: String,
     pub display_icon: String,
     pub url: String,
+    /// 官网来源：注册表 / 规则库 / ""（无官网）；旧缓存无此字段默认空串
+    #[serde(default)]
+    pub url_source: String,
     pub source: String, // HKLM / HKLM-WOW6432 / HKCU
     pub system_component: bool,
     pub category: String,
@@ -463,6 +466,8 @@ pub struct AssocRule {
     /// 命中任一则整条规则不适用（如 Insiders/Canary 版数据目录不同）
     pub exclude_keys: &'static [&'static str],
     pub paths: &'static [AssocRulePath],
+    /// 官方网站（只填确切知道的官方域名，不确定留空，绝不猜 URL）
+    pub official_url: &'static str,
 }
 
 const fn rp(template: &'static str, kind: &'static str, confidence: f64,
@@ -470,16 +475,16 @@ const fn rp(template: &'static str, kind: &'static str, confidence: f64,
     AssocRulePath { template, kind, confidence, shared, check_by_default }
 }
 
-const fn rule(app: &'static str, name_keys: &'static [&'static str],
+const fn rule(app: &'static str, official_url: &'static str, name_keys: &'static [&'static str],
               publisher_keys: &'static [&'static str], exclude_keys: &'static [&'static str],
               paths: &'static [AssocRulePath]) -> AssocRule {
-    AssocRule { app, name_keys, publisher_keys, exclude_keys, paths }
+    AssocRule { app, name_keys, publisher_keys, exclude_keys, paths, official_url }
 }
 
 /// JetBrains 系：版本化配置/缓存目录（通配）+ 全家桶共享父目录（shared）。
 macro_rules! jetbrains_rule {
-    ($app:literal, $key:literal, $dir:literal) => {
-        rule($app, &[$key], &["jetbrains"], &[], &[
+    ($app:literal, $key:literal, $dir:literal, $slug:literal) => {
+        rule($app, concat!("https://www.jetbrains.com/", $slug, "/"), &[$key], &["jetbrains"], &[], &[
             rp(concat!("{APPDATA}\\JetBrains\\", $dir, "*"), "配置", 0.94, false, true),
             rp(concat!("{LOCALAPPDATA}\\JetBrains\\", $dir, "*"), "缓存", 0.92, false, true),
             rp("{APPDATA}\\JetBrains", "配置", 0.45, true, false),
@@ -489,119 +494,126 @@ macro_rules! jetbrains_rule {
 }
 
 pub const ASSOC_RULES: &[AssocRule] = &[
-    rule("Visual Studio Code", &["visual studio code"], &["microsoft"], &["insiders"], &[
+    rule("Visual Studio Code", "https://code.visualstudio.com", &["visual studio code"], &["microsoft"], &["insiders"], &[
         rp("{APPDATA}\\Code", "配置", 0.95, false, true),
         rp("{HOME}\\.vscode", "数据", 0.93, false, true),
     ]),
-    rule("Cursor", &["cursor"], &["anysphere", "cursor"], &[], &[
+    rule("Cursor", "https://cursor.com", &["cursor"], &["anysphere", "cursor"], &[], &[
         rp("{APPDATA}\\Cursor", "配置", 0.94, false, true),
         rp("{HOME}\\.cursor", "数据", 0.92, false, true),
     ]),
-    jetbrains_rule!("IntelliJ IDEA", "intellij idea", "IntelliJIdea"),
-    jetbrains_rule!("PyCharm", "pycharm", "PyCharm"),
-    jetbrains_rule!("WebStorm", "webstorm", "WebStorm"),
-    jetbrains_rule!("PhpStorm", "phpstorm", "PhpStorm"),
-    jetbrains_rule!("GoLand", "goland", "GoLand"),
-    jetbrains_rule!("Rider", "rider", "Rider"),
-    jetbrains_rule!("CLion", "clion", "CLion"),
-    jetbrains_rule!("DataGrip", "datagrip", "DataGrip"),
-    jetbrains_rule!("RustRover", "rustrover", "RustRover"),
-    rule("Android Studio", &["android studio"], &["google"], &[], &[
+    jetbrains_rule!("IntelliJ IDEA", "intellij idea", "IntelliJIdea", "idea"),
+    jetbrains_rule!("PyCharm", "pycharm", "PyCharm", "pycharm"),
+    jetbrains_rule!("WebStorm", "webstorm", "WebStorm", "webstorm"),
+    jetbrains_rule!("PhpStorm", "phpstorm", "PhpStorm", "phpstorm"),
+    jetbrains_rule!("GoLand", "goland", "GoLand", "go"),
+    jetbrains_rule!("Rider", "rider", "Rider", "rider"),
+    jetbrains_rule!("CLion", "clion", "CLion", "clion"),
+    jetbrains_rule!("DataGrip", "datagrip", "DataGrip", "datagrip"),
+    jetbrains_rule!("RustRover", "rustrover", "RustRover", "rust"),
+    rule("Android Studio", "https://developer.android.com/studio", &["android studio"], &["google"], &[], &[
         rp("{APPDATA}\\Google\\AndroidStudio*", "配置", 0.94, false, true),
         rp("{LOCALAPPDATA}\\Google\\AndroidStudio*", "缓存", 0.92, false, true),
     ]),
-    rule("Git", &["git"], &["git"], &["credential", "lfs"], &[
+    rule("Git", "https://git-scm.com", &["git"], &["git"], &["credential", "lfs"], &[
         rp("{HOME}\\.gitconfig", "配置", 0.93, false, false),
     ]),
-    rule("Node.js", &["node.js", "nodejs"], &["node.js foundation", "openjs"], &[], &[
+    rule("Node.js", "https://nodejs.org", &["node.js", "nodejs"], &["node.js foundation", "openjs"], &[], &[
         rp("{APPDATA}\\npm", "数据", 0.92, false, false),
         rp("{LOCALAPPDATA}\\npm-cache", "缓存", 0.93, false, true),
     ]),
-    rule("Python", &["python"], &["python software foundation"],
+    rule("Python", "https://www.python.org", &["python"], &["python software foundation"],
          &["launcher", "documentation", "test suite", "tcl", "bootstrap"], &[
         rp("{LOCALAPPDATA}\\pip\\cache", "缓存", 0.93, false, true),
         rp("{APPDATA}\\Python", "数据", 0.88, false, false),
         rp("{LOCALAPPDATA}\\Programs\\Python", "数据", 0.55, true, false),
     ]),
-    rule("Docker Desktop", &["docker desktop"], &["docker"], &[], &[
+    rule("Docker Desktop", "https://www.docker.com/products/docker-desktop/", &["docker desktop"], &["docker"], &[], &[
         rp("{APPDATA}\\Docker", "配置", 0.94, false, false),
         rp("{LOCALAPPDATA}\\Docker", "数据", 0.94, false, false),
         rp("{HOME}\\.docker", "配置", 0.92, false, false),
     ]),
-    rule("Google Chrome", &["google chrome"], &["google"], &["canary", "beta", "dev"], &[
+    rule("Google Chrome", "https://www.google.com/chrome/", &["google chrome"], &["google"], &["canary", "beta", "dev"], &[
         rp("{LOCALAPPDATA}\\Google\\Chrome\\User Data", "数据", 0.95, false, false),
     ]),
-    rule("Microsoft Edge", &["microsoft edge"], &["microsoft"], &["canary", "beta", "dev", "webview2"], &[
+    rule("Microsoft Edge", "https://www.microsoft.com/edge", &["microsoft edge"], &["microsoft"], &["canary", "beta", "dev", "webview2"], &[
         rp("{LOCALAPPDATA}\\Microsoft\\Edge\\User Data", "数据", 0.95, false, false),
     ]),
-    rule("Mozilla Firefox", &["mozilla firefox", "firefox"], &["mozilla"], &[], &[
+    rule("Mozilla Firefox", "https://www.mozilla.org/firefox/", &["mozilla firefox", "firefox"], &["mozilla"], &[], &[
         rp("{APPDATA}\\Mozilla\\Firefox", "数据", 0.94, false, false),
         rp("{LOCALAPPDATA}\\Mozilla\\Firefox", "缓存", 0.92, false, true),
     ]),
-    rule("微信", &["微信", "wechat"], &["tencent", "腾讯"], &[], &[
+    rule("微信", "https://weixin.qq.com", &["微信", "wechat"], &["tencent", "腾讯"], &[], &[
         rp("{HOME}\\Documents\\WeChat Files", "数据", 0.95, false, false),
         rp("{APPDATA}\\Tencent\\WeChat", "数据", 0.92, false, false),
     ]),
-    rule("QQ", &["qq"], &["tencent", "腾讯"], &[], &[
+    rule("QQ", "https://im.qq.com", &["qq"], &["tencent", "腾讯"], &[], &[
         rp("{HOME}\\Documents\\Tencent Files", "数据", 0.92, false, false),
         rp("{APPDATA}\\Tencent\\QQ", "数据", 0.90, false, false),
     ]),
-    rule("QQ音乐", &["qq音乐"], &["tencent", "腾讯"], &[], &[
+    rule("QQ音乐", "https://y.qq.com", &["qq音乐"], &["tencent", "腾讯"], &[], &[
         rp("{APPDATA}\\Tencent\\QQMusic", "数据", 0.90, false, false),
     ]),
-    rule("钉钉", &["钉钉", "dingtalk"], &["alibaba", "阿里巴巴", "钉钉"], &[], &[
+    rule("钉钉", "https://www.dingtalk.com", &["钉钉", "dingtalk"], &["alibaba", "阿里巴巴", "钉钉"], &[], &[
         rp("{APPDATA}\\DingTalk", "数据", 0.92, false, false),
     ]),
-    rule("Steam", &["steam"], &["valve"], &[], &[
+    rule("Steam", "https://store.steampowered.com", &["steam"], &["valve"], &[], &[
         rp("{LOCALAPPDATA}\\Steam", "缓存", 0.90, false, false),
     ]),
-    rule("Postman", &["postman"], &[], &[], &[
+    rule("Postman", "https://www.postman.com", &["postman"], &[], &[], &[
         rp("{APPDATA}\\Postman", "数据", 0.94, false, false),
         rp("{LOCALAPPDATA}\\Postman", "数据", 0.90, false, false),
     ]),
-    rule("Typora", &["typora"], &[], &[], &[
+    rule("Typora", "https://typora.io", &["typora"], &[], &[], &[
         rp("{APPDATA}\\Typora", "配置", 0.93, false, true),
     ]),
-    rule("Obsidian", &["obsidian"], &[], &[], &[
+    rule("Obsidian", "https://obsidian.md", &["obsidian"], &[], &[], &[
         rp("{APPDATA}\\obsidian", "配置", 0.94, false, true),
     ]),
-    rule("Notion", &["notion"], &[], &[], &[
+    rule("Notion", "https://www.notion.so", &["notion"], &[], &[], &[
         rp("{APPDATA}\\Notion", "数据", 0.94, false, false),
     ]),
-    rule("Slack", &["slack"], &["slack", "salesforce"], &[], &[
+    rule("Slack", "https://slack.com", &["slack"], &["slack", "salesforce"], &[], &[
         rp("{APPDATA}\\Slack", "数据", 0.94, false, false),
         rp("{LOCALAPPDATA}\\slack", "数据", 0.88, false, false),
     ]),
-    rule("Discord", &["discord"], &["discord"], &["canary", "ptb"], &[
+    rule("Discord", "https://discord.com", &["discord"], &["discord"], &["canary", "ptb"], &[
         rp("{APPDATA}\\discord", "数据", 0.94, false, false),
         rp("{LOCALAPPDATA}\\Discord", "数据", 0.90, false, true),
     ]),
-    rule("Spotify", &["spotify"], &["spotify"], &[], &[
+    rule("Spotify", "https://www.spotify.com", &["spotify"], &["spotify"], &[], &[
         rp("{APPDATA}\\Spotify", "数据", 0.94, false, false),
         rp("{LOCALAPPDATA}\\Spotify", "缓存", 0.92, false, true),
     ]),
-    rule("网易云音乐", &["网易云音乐"], &["netease", "网易"], &[], &[
+    rule("网易云音乐", "https://music.163.com", &["网易云音乐"], &["netease", "网易"], &[], &[
         rp("{LOCALAPPDATA}\\Netease\\CloudMusic", "数据", 0.92, false, false),
     ]),
-    rule("Telegram Desktop", &["telegram desktop", "telegram"], &["telegram"], &[], &[
+    rule("Telegram Desktop", "https://desktop.telegram.org", &["telegram desktop", "telegram"], &["telegram"], &[], &[
         rp("{APPDATA}\\Telegram Desktop", "数据", 0.94, false, false),
     ]),
-    rule("Zoom", &["zoom"], &["zoom"], &[], &[
+    rule("Zoom", "https://zoom.us", &["zoom"], &["zoom"], &[], &[
         rp("{APPDATA}\\Zoom", "数据", 0.92, false, false),
     ]),
-    rule("GitHub Desktop", &["github desktop"], &["github"], &[], &[
+    rule("GitHub Desktop", "https://desktop.github.com", &["github desktop"], &["github"], &[], &[
         rp("{APPDATA}\\GitHub Desktop", "配置", 0.93, false, false),
         rp("{LOCALAPPDATA}\\GitHubDesktop", "数据", 0.90, false, false),
     ]),
-    rule("Sublime Text", &["sublime text"], &["sublime"], &[], &[
+    rule("Sublime Text", "https://www.sublimetext.com", &["sublime text"], &["sublime"], &[], &[
         rp("{APPDATA}\\Sublime Text*", "配置", 0.93, false, true),
     ]),
-    rule("Notepad++", &["notepad++"], &[], &[], &[
+    rule("Notepad++", "https://notepad-plus-plus.org", &["notepad++"], &[], &[], &[
         rp("{APPDATA}\\Notepad++", "配置", 0.94, false, true),
     ]),
-    rule("Everything", &["everything"], &["voidtools"], &[], &[
+    rule("Everything", "https://www.voidtools.com", &["everything"], &["voidtools"], &[], &[
         rp("{APPDATA}\\Everything", "配置", 0.93, false, true),
     ]),
+    // 以下为官网覆盖补充规则：关联路径不确切故不收路径，只提供官方网站
+    rule("飞书", "https://www.feishu.cn", &["飞书", "feishu", "lark"], &["bytedance", "字节", "feishu"], &[], &[]),
+    rule("企业微信", "https://work.weixin.qq.com", &["企业微信", "wxwork"], &["tencent", "腾讯"], &[], &[]),
+    rule("腾讯会议", "https://meeting.tencent.com", &["腾讯会议", "wemeet"], &["tencent", "腾讯"], &[], &[]),
+    rule("WPS Office", "https://www.wps.cn", &["wps office", "wps"], &["kingsoft", "金山"], &[], &[]),
+    rule("百度网盘", "https://pan.baidu.com", &["百度网盘", "baidunetdisk"], &["baidu", "百度"], &[], &[]),
+    rule("迅雷", "https://www.xunlei.com", &["迅雷", "thunder"], &["xunlei", "迅雷"], &[], &[]),
 ];
 
 fn match_tokens(s: &str) -> Vec<String> {
@@ -645,6 +657,38 @@ pub fn match_assoc_rules(app_name: &str, publisher: &str) -> Vec<&'static AssocR
         }
         true
     }).collect()
+}
+
+/// 官网 URL 合法性：仅 http/https 且主机含点号（过滤注册表里的相对路径、
+/// 占位符、javascript: 等非法值，绝不把垃圾值当官网打开）。
+pub fn is_valid_official_url(url: &str) -> bool {
+    let u = url.trim();
+    let rest = match u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")) {
+        Some(r) => r,
+        None => return false,
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+/// 官网来源链：注册表 URLInfoAbout/HelpLink（校验通过）→ 规则库已知官网
+/// → 无（不显示「官网」按钮）。返回 (url, 来源标注)。
+/// winget 包主页不在此链：winget upgrade 输出不含主页，为此逐个发请求
+/// 会拖慢扫描，故不做（诚实说明，见交付报告）。
+pub fn resolve_official_url(registry_url: &str, app_name: &str, publisher: &str) -> (String, String) {
+    let reg = registry_url.trim();
+    if is_valid_official_url(reg) {
+        return (reg.to_string(), "注册表".to_string());
+    }
+    for r in match_assoc_rules(app_name, publisher) {
+        if !r.official_url.is_empty() {
+            return (r.official_url.to_string(), "规则库".to_string());
+        }
+    }
+    (String::new(), String::new())
 }
 
 /// 模板展开所需的环境目录（平台层从环境变量取，纯函数不读环境）。
@@ -1346,6 +1390,7 @@ pub fn parse_appx_json(json_text: &str) -> Vec<InstalledApp> {
         };
         let start_name = start_names.get(&family).map(|s| s.as_str()).unwrap_or("");
         let display = resolve_store_display_name(&name, &get("DisplayName"), start_name);
+        let (url, url_source) = resolve_official_url("", &display, &publisher);
         out.push(InstalledApp {
             id: format!("Store:{full}"),
             category: classify(&display, &publisher).to_string(),
@@ -1358,7 +1403,8 @@ pub fn parse_appx_json(json_text: &str) -> Vec<InstalledApp> {
             uninstall_command: String::new(),
             quiet_uninstall_command: String::new(),
             display_icon: String::new(),
-            url: String::new(),
+            url,
+            url_source,
             source: "Store".into(),
             system_component: signature.eq_ignore_ascii_case("System"),
             package_full_name: full,
@@ -2163,7 +2209,7 @@ mod tests {
             id: name.into(), name: name.into(), version: "1.0".into(), publisher: "".into(),
             install_date: "".into(), estimated_size_kb: 0, install_location: loc.into(),
             uninstall_command: "".into(), quiet_uninstall_command: "".into(), display_icon: "".into(),
-            url: "".into(), source: "HKLM".into(), system_component: false, category: "其他".into(),
+            url: "".into(), url_source: "".into(), source: "HKLM".into(), system_component: false, category: "其他".into(),
             package_full_name: String::new(),
         };
         let out = dedupe_apps(vec![mk("App", "C:\\App"), mk("App", "C:\\App"), mk("", "C:\\X"), mk("Other", "")]);
@@ -2576,7 +2622,8 @@ mod tests {
         // Insiders/Canary 版数据目录不同；Python Launcher 不套 Python 规则
         assert_eq!(hit("GitHub Desktop", "GitHub, Inc."), vec!["GitHub Desktop"]);
         assert_eq!(hit("QQ音乐", "腾讯科技（深圳）有限公司"), vec!["QQ音乐"]);
-        assert!(hit("企业微信", "腾讯科技（深圳）有限公司").is_empty());
+        // 企业微信命中自己的官网规则，不误命中微信
+        assert_eq!(hit("企业微信", "腾讯科技（深圳）有限公司"), vec!["企业微信"]);
         assert!(hit("Visual Studio Code - Insiders", "Microsoft Corporation").is_empty());
         assert!(hit("Google Chrome Canary", "Google LLC").is_empty());
         assert!(hit("Python Launcher", "Python Software Foundation").is_empty());
@@ -2698,10 +2745,46 @@ mod tests {
     }
 
     #[test]
+    fn official_url_source_chain() {
+        // 注册表优先（校验通过）
+        assert_eq!(resolve_official_url("https://git-scm.com", "Git", "The Git Development Community"),
+                   ("https://git-scm.com".into(), "注册表".into()));
+        // 注册表为空 -> 规则库回退（Chrome/QQ/Notion 厂商常不写 URLInfoAbout）
+        assert_eq!(resolve_official_url("", "Google Chrome", "Google LLC"),
+                   ("https://www.google.com/chrome/".into(), "规则库".into()));
+        assert_eq!(resolve_official_url("", "QQ", "腾讯科技(深圳)有限公司"),
+                   ("https://im.qq.com".into(), "规则库".into()));
+        assert_eq!(resolve_official_url("", "Notion 7.48.0", "Notion Labs, Inc."),
+                   ("https://www.notion.so".into(), "规则库".into()));
+        assert_eq!(resolve_official_url("", "钉钉", "Alibaba (China) Network Technology Co.,Ltd."),
+                   ("https://www.dingtalk.com".into(), "规则库".into()));
+        assert_eq!(resolve_official_url("", "飞书", "Beijing Feishu Technology Co., Ltd."),
+                   ("https://www.feishu.cn".into(), "规则库".into()));
+        // 注册表非法值过滤后回退规则库；无规则则诚实为空（不显示官网按钮）
+        assert_eq!(resolve_official_url("javascript:alert(1)", "Google Chrome", "Google LLC").1, "规则库");
+        assert_eq!(resolve_official_url("www.example", "未知应用", "某厂商"),
+                   (String::new(), String::new()));
+        assert_eq!(resolve_official_url("", "未知应用", "某厂商"), (String::new(), String::new()));
+        // 发布者不匹配不误填（同名异厂商）
+        assert_eq!(resolve_official_url("", "Google Chrome", "山寨厂商"), (String::new(), String::new()));
+        // URL 合法性
+        assert!(is_valid_official_url("https://code.visualstudio.com"));
+        assert!(is_valid_official_url("http://example.com/path?q=1"));
+        assert!(!is_valid_official_url("https://localhost"));
+        assert!(!is_valid_official_url("ftp://example.com"));
+        assert!(!is_valid_official_url(""));
+    }
+
+    #[test]
     fn assoc_rules_table_sanity() {
         assert!(ASSOC_RULES.len() >= 15, "规则库至少覆盖 15 个应用");
         for r in ASSOC_RULES {
-            assert!(!r.name_keys.is_empty() && !r.paths.is_empty(), "{} 规则不完整", r.app);
+            assert!(!r.name_keys.is_empty(), "{} 规则不完整", r.app);
+            // 路径可为空（官网覆盖补充规则），但此时必须有官网；官网非空必须合法
+            assert!(!r.paths.is_empty() || !r.official_url.is_empty(), "{} 无路径又无官网", r.app);
+            if !r.official_url.is_empty() {
+                assert!(is_valid_official_url(r.official_url), "{} 官网非法: {}", r.app, r.official_url);
+            }
             for p in r.paths {
                 assert!((0.0..=1.0).contains(&p.confidence), "{} 置信越界", r.app);
                 assert!(["配置", "缓存", "数据", "日志"].contains(&p.kind), "{} 类型非法", r.app);

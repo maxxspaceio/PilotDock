@@ -13,7 +13,9 @@
 // v3（0.1.4）：Store 名称/发布者解析修正 + 子进程输出按本地代码页解码
 // （旧缓存可能有 GUID 发布者、where 报错乱码路径），bump 后升级首次
 // 启动自动重扫一次，之后恢复缓存秒开。
-export const CACHE_VERSION = 3;
+// v4（0.1.6）：官网来源链（注册表→规则库）+ url_source 字段，旧缓存
+// 官网覆盖不全，bump 后重扫一次补齐。
+export const CACHE_VERSION = 4;
 export const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 小时
 
 export interface CacheEnvelope<T> {

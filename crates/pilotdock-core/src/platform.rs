@@ -230,6 +230,12 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
                 &expand_env_path(&display_icon),
                 &expand_env_path(&uninstall_command),
             );
+            // 官网来源链：注册表 URLInfoAbout/HelpLink → 规则库已知官网 → 无
+            let registry_url = {
+                let u = get("URLInfoAbout");
+                if u.trim().is_empty() { get("HelpLink") } else { u }
+            };
+            let (url, url_source) = resolve_official_url(&registry_url, &name, &publisher);
             apps.push(InstalledApp {
                 id: format!("{source}:{sub_name}"),
                 category: classify(&name, &publisher).to_string(),
@@ -242,10 +248,8 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
                 uninstall_command,
                 quiet_uninstall_command: get("QuietUninstallString"),
                 display_icon,
-                url: {
-                    let u = get("URLInfoAbout");
-                    if u.is_empty() { get("HelpLink") } else { u }
-                },
+                url,
+                url_source,
                 source: source.to_string(),
                 system_component: system_component || is_update,
                 package_full_name: String::new(),
