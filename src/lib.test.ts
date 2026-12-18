@@ -331,3 +331,43 @@ describe("系统组件状态映射", () => {
     expect(wingetAvailableFrom({ checked_at: "t", components: [] })).toBeNull();
   });
 });
+
+describe("包管理校验（pip/npm）", () => {
+  it("pip 合法与非法规格", async () => {
+    const { validatePackageSpec } = await import("./lib");
+    for (const ok of ["requests", "requests==2.32.0", "requests>=2.30", "uvicorn[standard]", "django>=4.2,<5.0"]) {
+      expect(validatePackageSpec("pip", ok), ok).toBeNull();
+    }
+    for (const bad of ["", "requests; rm -rf /", "a b", "-r requirements.txt",
+      "requests @ https://evil.example/x.whl", "requests>=", ".hidden"]) {
+      expect(validatePackageSpec("pip", bad), bad).not.toBeNull();
+    }
+  });
+  it("npm 合法与非法规格", async () => {
+    const { validatePackageSpec } = await import("./lib");
+    for (const ok of ["typescript", "typescript@5.7.2", "pnpm@latest", "@vue/cli", "@vue/cli@5.0.8"]) {
+      expect(validatePackageSpec("npm", ok), ok).toBeNull();
+    }
+    for (const bad of ["", "git+https://github.com/x/y", "file:../local", "@scope", "pkg@", "-g typescript"]) {
+      expect(validatePackageSpec("npm", bad), bad).not.toBeNull();
+    }
+  });
+  it("包名提取、基础包、主列表判定、源 URL 校验", async () => {
+    const { packageNameOf, isProtectedPackage, isMainPackageList, validateSourceUrl, packageManagerForRuntime } =
+      await import("./lib");
+    expect(packageNameOf("pip", "requests[security]>=2.30")).toBe("requests");
+    expect(packageNameOf("npm", "@vue/cli@5.0.8")).toBe("@vue/cli");
+    expect(isProtectedPackage("pip", "setuptools")).toBe(true);
+    expect(isProtectedPackage("npm", "npm")).toBe(true);
+    expect(isProtectedPackage("pip", "requests")).toBe(false);
+    expect(isMainPackageList("pip", "已安装的库（pip list）")).toBe(true);
+    expect(isMainPackageList("npm", "npm 全局包")).toBe(true);
+    expect(isMainPackageList("pip", "py 启动器多版本")).toBe(false);
+    expect(packageManagerForRuntime("python")).toBe("pip");
+    expect(packageManagerForRuntime("node")).toBe("npm");
+    expect(packageManagerForRuntime("java")).toBeNull();
+    expect(validateSourceUrl("https://mirrors.example.com/pypi/simple")).toBeNull();
+    expect(validateSourceUrl("https://user:pass@example.com/simple")).not.toBeNull();
+    expect(validateSourceUrl("pypi.org/simple")).not.toBeNull();
+  });
+});

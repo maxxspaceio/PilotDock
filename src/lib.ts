@@ -460,3 +460,104 @@ export function wingetAvailableFrom(components: SystemComponents | null | undefi
   const w = components?.components.find((c) => c.key === "winget");
   return w ? w.available : null;
 }
+
+// ---------- 包管理（pip 库 / npm 全局包增删更新 + 更新源） ----------
+
+export type PackageManager = "pip" | "npm";
+
+export interface PackageSourcePreset { name: string; url: string }
+export interface PackageSourceInfo {
+  manager: string;
+  current_url: string;
+  current_name: string;
+  is_default: boolean;
+  config_path: string;
+  note: string;
+  presets: PackageSourcePreset[];
+}
+
+/** 运行时 → 包管理器（只有 Python/Node 支持库增删更新） */
+export function packageManagerForRuntime(key: string): PackageManager | null {
+  if (key === "python") return "pip";
+  if (key === "node") return "npm";
+  return null;
+}
+
+/** 详情列表中哪张是可管理的主列表（pip list / npm 全局包） */
+export function isMainPackageList(manager: PackageManager, title: string): boolean {
+  return manager === "pip" ? title.startsWith("已安装的库") : title.startsWith("npm 全局包");
+}
+
+const PKG_SEGMENT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+
+/**
+ * 添加库规格即时校验（与后端核心白名单一致，后端会再校验一遍）。
+ * 返回 null = 合法；否则为错误文案。pip: name[extras][约束]；
+ * npm: name[@版本] / @scope/name[@版本]。拒绝空格与注入字符。
+ */
+export function validatePackageSpec(manager: PackageManager, raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return "请输入包名";
+  if (s.length > 214) return "包名过长";
+  if (/\s/.test(s)) return "包规格不能含空格（一次添加一个）";
+  if (manager === "pip") {
+    const m = s.match(/^([A-Za-z0-9][A-Za-z0-9._-]*)(\[([^\]]+)\])?(.*)$/);
+    if (!m || !PKG_SEGMENT.test(m[1])) return "包名不合法（只允许字母、数字、-、_、.）";
+    if (m[3] !== undefined && !m[3].split(",").every((e) => PKG_SEGMENT.test(e))) {
+      return "extras 名称不合法";
+    }
+    const rest = m[4] || "";
+    if (rest) {
+      for (const clause of rest.split(",")) {
+        const cm = clause.match(/^(==|>=|<=|~=|!=|>|<)([A-Za-z0-9][A-Za-z0-9.*+!_-]*)$/);
+        if (!cm) return `版本约束不合法：${clause}（支持 ==、>=、<=、~=、!=、>、<）`;
+      }
+    }
+    return null;
+  }
+  if (/[:;|&$`"'<>\\#?]/.test(s)) return "只支持包名[@版本] 规格，不支持 git/file/URL 地址";
+  const m = s.match(/^(?:@([A-Za-z0-9][A-Za-z0-9._-]*)\/)?([A-Za-z0-9][A-Za-z0-9._-]*)(?:@([\^~]?[A-Za-z0-9][A-Za-z0-9.+\-xX]*))?$/);
+  if (!m) return "包名不合法（格式 name[@版本] 或 @scope/name[@版本]）";
+  if (m[1] !== undefined && !PKG_SEGMENT.test(m[1])) return "作用域不合法";
+  if (!PKG_SEGMENT.test(m[2])) return "包名不合法（只允许字母、数字、-、_、.）";
+  return null;
+}
+
+/** 从规格提取纯包名（npm 保留 @scope/） */
+export function packageNameOf(manager: PackageManager, spec: string): string {
+  const s = spec.trim();
+  if (manager === "pip") {
+    const cut = s.search(/[[<>=!~]/);
+    return cut === -1 ? s : s.slice(0, cut);
+  }
+  if (s.startsWith("@")) {
+    const slash = s.indexOf("/");
+    if (slash === -1) return s;
+    const at = s.indexOf("@", slash);
+    return at === -1 ? s : s.slice(0, at);
+  }
+  const at = s.lastIndexOf("@");
+  return at > 0 ? s.slice(0, at) : s;
+}
+
+/** 基础包删除需额外警告（pip/setuptools/wheel、npm/corepack） */
+export function isProtectedPackage(manager: PackageManager, name: string): boolean {
+  const n = packageNameOf(manager, name).toLowerCase();
+  return manager === "pip"
+    ? ["pip", "setuptools", "wheel"].includes(n)
+    : ["npm", "corepack"].includes(n);
+}
+
+/** 自定义更新源 URL 即时校验（与后端一致：http/https 合法主机、不带凭据） */
+export function validateSourceUrl(raw: string): string | null {
+  const u = raw.trim();
+  if (!/^https?:\/\//.test(u)) return "更新源必须是 http:// 或 https:// 开头的完整链接";
+  if (/\s/.test(u) || /[?#"'<>`;|&$\\]/.test(u)) return "更新源链接含不允许的字符（不支持查询串/凭据）";
+  const authority = u.replace(/^https?:\/\//, "").split("/")[0];
+  if (authority.includes("@")) return "更新源链接不能带账号密码凭据";
+  const host = authority.replace(/:\d+$/, "");
+  if (host !== "localhost" && !/^([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$/.test(host)) {
+    return "更新源主机名不合法";
+  }
+  return null;
+}

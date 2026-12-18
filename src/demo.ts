@@ -1,4 +1,4 @@
-import type { AssocPath, EnvVar, InstalledApp, RuntimeDetail, RuntimeInfo, WingetUpgrade } from "./lib";
+import type { AssocPath, EnvVar, InstalledApp, PackageSourceInfo, RuntimeDetail, RuntimeInfo, WingetUpgrade } from "./lib";
 
 /** 仅浏览器预览的演示数据；Tauri 真实模式绝不使用。界面有明确「演示数据」标注。 */
 const mk = (p: Partial<InstalledApp> & { name: string }): InstalledApp => ({
@@ -180,3 +180,32 @@ export function demoComponents(missing: boolean): import("./lib").SystemComponen
     ],
   };
 }
+
+/** 包管理更新源演示数据（浏览器预览） */
+export const DEMO_PACKAGE_SOURCES: Record<string, PackageSourceInfo> = {
+  pip: {
+    manager: "pip",
+    current_url: "https://pypi.tuna.tsinghua.edu.cn/simple",
+    current_name: "清华大学", is_default: false,
+    config_path: "C:\\Users\\Maxx\\AppData\\Roaming\\pip\\pip.ini", note: "",
+    presets: [
+      { name: "官方 PyPI", url: "https://pypi.org/simple" },
+      { name: "清华大学", url: "https://pypi.tuna.tsinghua.edu.cn/simple" },
+      { name: "阿里云", url: "https://mirrors.aliyun.com/pypi/simple/" },
+      { name: "腾讯云", url: "https://mirrors.cloud.tencent.com/pypi/simple" },
+      { name: "中科大", url: "https://pypi.mirrors.ustc.edu.cn/simple/" },
+    ],
+  },
+  npm: {
+    manager: "npm",
+    current_url: "https://registry.npmmirror.com/",
+    current_name: "npmmirror（淘宝）", is_default: false,
+    config_path: "C:\\Users\\Maxx\\.npmrc", note: "",
+    presets: [
+      { name: "官方 npm", url: "https://registry.npmjs.org/" },
+      { name: "npmmirror（淘宝）", url: "https://registry.npmmirror.com/" },
+      { name: "腾讯云", url: "https://mirrors.cloud.tencent.com/npm/" },
+      { name: "华为云", url: "https://repo.huaweicloud.com/repository/npm/" },
+    ],
+  },
+};

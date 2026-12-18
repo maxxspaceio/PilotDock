@@ -5,14 +5,17 @@ import {
   CATEGORIES, aggregateDashboard, analyzePathEntries, appVersionStatus, buildUpgradeIndex, componentBadge, confidenceLabel,
   dedupeEnvEntries, diffEnvImport, effectiveCategory, filterApps, formatBytes, formatKb, isValidEnvName, matchUpgrade,
   matchUpgradeIndexed, parseEnvJson, parseEnvText, parseRuntimeDetailHash, pickBestRuntimeDir,
+  isMainPackageList, isProtectedPackage, packageManagerForRuntime, packageNameOf,
   resolveRuntimeDetailTab, runtimeBadge, runtimeDetailTabs, runtimeLatestLine, runtimePathLabel,
-  runtimeUpdateUnknownCount, sortApps, stepRuntimeDetailTab, wingetAvailableFrom, withMeta,
+  runtimeUpdateUnknownCount, sortApps, stepRuntimeDetailTab, validatePackageSpec, validateSourceUrl,
+  wingetAvailableFrom, withMeta,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
-  type PathEntry, type RuntimeDetail, type RuntimeDetailEntry, type RuntimeDetailList, type RuntimeDetailTab,
+  type PackageManager, type PackageSourceInfo, type PathEntry, type RuntimeDetail,
+  type RuntimeDetailEntry, type RuntimeDetailList, type RuntimeDetailTab,
   type RuntimeInfo,
   type SortKey, type WingetUpgrade,
 } from "./lib";
-import { DEMO_APPS, DEMO_RUNTIME_DETAILS } from "./demo";
+import { DEMO_APPS, DEMO_PACKAGE_SOURCES, DEMO_RUNTIME_DETAILS } from "./demo";
 import { busy, formatScanTime, type CachedSlice } from "./cache";
 import { taskQueue } from "./tasks";
 import {
@@ -1349,11 +1352,39 @@ function RuntimeDrawer({ runtime: r, runtimes, tab, onTabChange, onSwitch, onClo
   const [error, setError] = useState("");
   const [outdated, setOutdated] = useState<RuntimeDetailEntry[] | null>(null);
   const [outdatedLoading, setOutdatedLoading] = useState(false);
+  // 包管理（v0.1.8）：Python/Node 抽屉内增删更新库 + 更新源显示切换
+  const manager = packageManagerForRuntime(r.key);
+  const tasks = useTasks();
+  const [source, setSource] = useState<PackageSourceInfo | null>(null);
+  const [sourceError, setSourceError] = useState("");
+  const [pkgConfirm, setPkgConfirm] = useState<PkgConfirm | null>(null);
+  const [addSpec, setAddSpec] = useState("");
+  const [addError, setAddError] = useState("");
   const closeRef = useRef<HTMLButtonElement>(null);
   // 打开时焦点进入抽屉（关闭按钮）；切换运行时不重复抢焦点
   useEffect(() => { closeRef.current?.focus(); }, []);
-  // 切换运行时：清掉上一个的 pip 检查结果与错误，页签按新详情可用性回退
-  useEffect(() => { setOutdated(null); setError(""); }, [r.key]);
+  // 切换运行时：清掉上一个的检查结果与错误，页签按新详情可用性回退
+  useEffect(() => {
+    setOutdated(null); setError(""); setAddSpec(""); setAddError("");
+    setPkgConfirm(null); setSource(null); setSourceError("");
+  }, [r.key]);
+
+  // 更新源信息：打开 Python/Node 抽屉即读当前源（轻量，不走详情缓存）
+  useEffect(() => {
+    if (!manager) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const info = !isTauri
+          ? DEMO_PACKAGE_SOURCES[manager]
+          : await invoke<PackageSourceInfo>("get_package_source", { manager });
+        if (!cancelled) setSource(info);
+      } catch (e) {
+        if (!cancelled) setSourceError(String(e));
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [manager, r.key]);
 
   const load = useCallback(async (force: boolean) => {
     if (!force && detail) return;
@@ -1376,19 +1407,96 @@ function RuntimeDrawer({ runtime: r, runtimes, tab, onTabChange, onSwitch, onClo
   useEffect(() => { void load(false); }, [load]);
 
   const checkOutdated = async () => {
+    if (!manager) return;
     setOutdatedLoading(true);
-    busy.begin("pip-outdated", "正在联网检查可更新的 Python 库…");
+    busy.begin("pkg-outdated", `正在联网检查可更新的${PKG_MANAGER_LABEL[manager]}…`);
     try {
       const entries = !isTauri
-        ? [{ name: "numpy", detail: "2.0.0 → 2.1.3" }, { name: "requests", detail: "2.32.3 → 2.33.0" }]
-        : await invoke<RuntimeDetailEntry[]>("check_pip_outdated");
+        ? (manager === "pip"
+            ? [{ name: "numpy", detail: "2.0.0 → 2.1.3" }, { name: "requests", detail: "2.32.3 → 2.33.0" }]
+            : [{ name: "typescript", detail: "5.7.2 → 5.8.0" }, { name: "pnpm", detail: "9.15.0 → 10.2.0" }])
+        : manager === "pip"
+            ? await invoke<RuntimeDetailEntry[]>("check_pip_outdated")
+            : await invoke<RuntimeDetailEntry[]>("check_npm_outdated");
       setOutdated(entries);
-      toast(entries.length ? `有 ${entries.length} 个库可更新` : "全部库已是最新");
+      toast(entries.length ? `有 ${entries.length} 个${manager === "pip" ? "库" : "包"}可更新` : "全部已是最新");
     } catch (e) {
-      toast(`检查可更新库失败：${String(e)}`);
+      toast(`检查可更新失败：${String(e)}`);
     } finally {
       setOutdatedLoading(false);
-      busy.end("pip-outdated");
+      busy.end("pkg-outdated");
+    }
+  };
+
+  // 包写操作统一入口：确认后进后台串行队列，界面不锁死，完成自动刷新列表
+  const enqueuePkg = (action: "install" | "uninstall" | "update", spec: string) => {
+    if (!manager) return;
+    const name = packageNameOf(manager, spec);
+    const actionLabel = { install: "安装", uninstall: "删除", update: "更新" }[action];
+    if (!isTauri) {
+      toast(`演示模式：将${actionLabel} ${PKG_MANAGER_LABEL[manager]}「${spec}」（未真正执行）`);
+      return;
+    }
+    const accepted = taskQueue.enqueue(
+      `pkg:${manager}:${action}:${name}`,
+      `${actionLabel} ${PKG_MANAGER_LABEL[manager]} ${spec}`,
+      () => invoke<string>("manage_package", { manager, action, spec }),
+      () => {
+        toast(`${PKG_MANAGER_LABEL[manager]}「${spec}」${actionLabel}完成，正在刷新列表`);
+        historySlice.invalidate();
+        if (action !== "install") {
+          setOutdated((prev) => prev?.filter(
+            (e) => packageNameOf(manager, e.name) !== name) ?? prev);
+        }
+        void load(true);
+      },
+      (error) => toast(`${PKG_MANAGER_LABEL[manager]}「${spec}」${actionLabel}失败：${error}（详情见顶部「任务」）`),
+    );
+    toast(accepted
+      ? `已加入后台队列：${actionLabel}「${spec}」，可继续操作`
+      : `「${name}」的${actionLabel}已在队列中，请勿重复点击`);
+  };
+
+  const submitAdd = () => {
+    if (!manager) return;
+    const err = validatePackageSpec(manager, addSpec);
+    if (err) { setAddError(err); return; }
+    setAddError("");
+    setPkgConfirm({ kind: "install", spec: addSpec.trim() });
+  };
+
+  const switchSource = (sourceName: string, sourceUrl: string) => {
+    setPkgConfirm({ kind: "source", sourceName, sourceUrl });
+  };
+
+  const doPkgConfirm = () => {
+    if (!manager || !pkgConfirm) return;
+    const c = pkgConfirm;
+    setPkgConfirm(null);
+    if (c.kind === "install") { enqueuePkg("install", c.spec); setAddSpec(""); }
+    else if (c.kind === "uninstall") enqueuePkg("uninstall", c.name);
+    else if (c.kind === "update") enqueuePkg("update", c.name);
+    else if (c.kind === "updateAll") {
+      c.names.forEach((n) => enqueuePkg("update", n));
+      toast(`已将 ${c.names.length} 个更新加入后台串行队列，逐个执行逐个通知`);
+    } else if (c.kind === "source") {
+      if (!isTauri) {
+        toast(`演示模式：将切换${PKG_MANAGER_LABEL[manager]}更新源到「${c.sourceName}」（未写入配置）`);
+        return;
+      }
+      const accepted = taskQueue.enqueue(
+        `pkg-source:${manager}`,
+        `切换${PKG_MANAGER_LABEL[manager]}更新源到 ${c.sourceName}`,
+        async () => {
+          const info = await invoke<PackageSourceInfo>("set_package_source",
+            { manager, url: c.sourceUrl });
+          setSource(info);
+          return `更新源已切换为 ${info.current_name}：${info.current_url}`;
+        },
+        (msg) => { toast(msg); historySlice.invalidate(); void load(true); },
+        (error) => toast(`切换更新源失败：${error}（详情见顶部「任务」）`),
+      );
+      toast(accepted ? "已加入后台队列：切换更新源" : "更新源正在切换中，请勿重复点击");
     }
   };
 
@@ -1523,11 +1631,20 @@ function RuntimeDrawer({ runtime: r, runtimes, tab, onTabChange, onSwitch, onClo
           )}
 
           {activeTab === "dirs" && detail && (
-            detail.items.length === 0
+            <div>
+              {manager && (
+                <PackageSourceSection
+                  manager={manager} info={source} error={sourceError}
+                  switching={taskQueue.statusOf(`pkg-source:${manager}`) !== undefined}
+                  onSwitch={switchSource} copyText={copyPath} toast={toast} />
+              )}
+              {detail.items.length === 0
               ? <p className="text-[13px] text-[#434655]">未检测到相关目录与配置{!r.installed ? "（运行时未安装）" : ""}。</p>
               : (
                 <dl className="flex flex-col gap-1.5">
-                  {detail.items.map((it) => (
+                  {detail.items
+                    .filter((it) => !manager || !/镜像源|registry/i.test(it.label))
+                    .map((it) => (
                     <div key={it.label} className="flex items-start gap-2 rounded-lg bg-[#F8F9FF] px-3 py-2 text-[12px]">
                       <dt className="w-[150px] shrink-0 font-medium text-[#434655]">{it.label}</dt>
                       <dd className="mono min-w-0 flex-1 break-all">
@@ -1546,27 +1663,61 @@ function RuntimeDrawer({ runtime: r, runtimes, tab, onTabChange, onSwitch, onClo
                     </div>
                   ))}
                 </dl>
-              )
+              )}
+            </div>
           )}
 
           {activeTab === "lists" && detail && (
             <div>
-              {detail.lists.length === 0 && r.key !== "python" && (
+              {manager && r.installed && (
+                <div className="mb-3 rounded-xl bg-[#EFF4FF] p-3 ring-1 ring-[#185CE5]/25">
+                  <div className="flex gap-2">
+                    <input value={addSpec}
+                      onChange={(e) => { setAddSpec(e.target.value); setAddError(""); }}
+                      onKeyDown={(e) => { if (e.key === "Enter") submitAdd(); }}
+                      placeholder={manager === "pip"
+                        ? "添加库：包名，可带版本约束，如 requests==2.32.0 / requests>=2.30"
+                        : "添加全局包：包名，可带版本，如 typescript@5.7.2 / @vue/cli"}
+                      aria-label={`添加${PKG_MANAGER_LABEL[manager]}`}
+                      className="mono min-w-0 flex-1 rounded-lg border border-[#C3C6D7] bg-white px-2.5 py-1.5 text-[12px] outline-none focus:border-[#185CE5]" />
+                    <button className={btnPrimary} disabled={!addSpec.trim()} onClick={submitAdd}>
+                      添加{manager === "pip" ? "库" : "包"}
+                    </button>
+                  </div>
+                  {addError && <p className="mt-1 text-[12px] text-[#93000A]" role="alert">{addError}</p>}
+                  <p className="mt-1 text-[11px] text-[#434655]">
+                    通过当前更新源{source ? `「${source.current_name}」` : ""}安装，确认后后台执行，完成自动刷新列表。
+                  </p>
+                </div>
+              )}
+              {detail.lists.length === 0 && !manager && (
                 <p className="text-[13px] text-[#434655]">暂无已装列表{!r.installed ? "（运行时未安装）" : ""}。</p>
               )}
               {detail.lists.map((list) => (
-                <DetailListView key={list.title} list={list} />
+                manager && isMainPackageList(manager, list.title)
+                  ? <PackageListView key={list.title} manager={manager} list={list}
+                      statusOf={(id) => taskQueue.statusOf(id)}
+                      onUpdate={(name, version) => setPkgConfirm({ kind: "update", name, version })}
+                      onUninstall={(name, version) => setPkgConfirm({ kind: "uninstall", name, version })} />
+                  : <DetailListView key={list.title} list={list} />
               ))}
-              {r.key === "python" && (
+              {manager && r.installed && (
                 <div className="mt-3">
                   <button className={btnGhost} disabled={outdatedLoading} onClick={() => void checkOutdated()}>
-                    {outdatedLoading ? <><Spinner /> 正在联网检查可更新库…</> : "检查可更新库（pip list --outdated）"}
+                    {outdatedLoading
+                      ? <><Spinner /> 正在联网检查可更新…</>
+                      : manager === "pip"
+                        ? "检查可更新库（pip list --outdated）"
+                        : "检查可更新包（npm outdated -g）"}
                   </button>
                   {outdated && (
-                    <DetailListView list={{
-                      title: "可更新的库", entries: outdated, total: outdated.length,
-                      note: outdated.length === 0 ? "全部库已是最新。" : "",
-                    }} />
+                    <OutdatedListView manager={manager} entries={outdated}
+                      statusOf={(id) => taskQueue.statusOf(id)}
+                      onUpdate={(name, version) => setPkgConfirm({ kind: "update", name, version })}
+                      onUpdateAll={() => setPkgConfirm({
+                        kind: "updateAll",
+                        names: outdated.map((e) => packageNameOf(manager, e.name)),
+                      })} />
                   )}
                 </div>
               )}
@@ -1574,6 +1725,259 @@ function RuntimeDrawer({ runtime: r, runtimes, tab, onTabChange, onSwitch, onClo
           )}
         </div>
       </aside>
+      {manager && pkgConfirm && (
+        <ConfirmDialog
+          danger={pkgConfirm.kind === "uninstall"}
+          title={
+            pkgConfirm.kind === "install" ? `添加${PKG_MANAGER_LABEL[manager]}「${pkgConfirm.spec}」`
+            : pkgConfirm.kind === "uninstall" ? `删除${PKG_MANAGER_LABEL[manager]}「${pkgConfirm.name}」`
+            : pkgConfirm.kind === "update" ? `更新${PKG_MANAGER_LABEL[manager]}「${pkgConfirm.name}」`
+            : pkgConfirm.kind === "updateAll" ? `全部更新 ${pkgConfirm.names.length} 个${manager === "pip" ? "库" : "包"}`
+            : `切换${PKG_MANAGER_LABEL[manager]}更新源`
+          }
+          body={<>
+            {pkgConfirm.kind === "install" && <>
+              将通过当前更新源{source ? <>「{source.current_name}」<span className="mono"> {source.current_url}</span></> : ""}
+              执行 <span className="mono">{manager === "pip" ? `pip install ${pkgConfirm.spec}` : `npm install -g ${pkgConfirm.spec}`}</span>。
+              确认后在后台串行执行，不锁界面，完成自动刷新列表；失败保留完整输出（顶部「任务」可查）。
+            </>}
+            {pkgConfirm.kind === "uninstall" && <>
+              将删除 <span className="mono">{pkgConfirm.name}</span>
+              {pkgConfirm.version && <>（当前版本 <span className="mono">{pkgConfirm.version}</span>）</>}。
+              {isProtectedPackage(manager, pkgConfirm.name)
+                ? <span className="font-semibold text-[#93000A]">
+                    这是基础包，删除后{manager === "pip" ? " pip 包管理可能失效，需重装 Python 或 ensurepip 恢复" : " npm 包管理可能失效，需重装 Node.js 恢复"}，请确认你清楚后果。
+                  </span>
+                : "其他依赖它的库/工具可能随之失效，删除后可用「添加」重新安装。"}
+              确认后后台执行，完成自动刷新列表。
+            </>}
+            {pkgConfirm.kind === "update" && <>
+              将把 <span className="mono">{pkgConfirm.name}</span>
+              {pkgConfirm.version && <>（<span className="mono">{pkgConfirm.version}</span>）</>}
+              更新到当前更新源的最新版
+              {isProtectedPackage(manager, pkgConfirm.name) &&
+                <span className="font-semibold text-[#78350F]">。这是基础包，更新期间请勿同时运行其他包管理操作</span>}。
+              确认后后台执行，完成自动刷新列表。
+            </>}
+            {pkgConfirm.kind === "updateAll" && <>
+              将依次更新：<span className="mono">{pkgConfirm.names.slice(0, 12).join("、")}</span>
+              {pkgConfirm.names.length > 12 && ` 等共 ${pkgConfirm.names.length} 个`}。
+              全部入后台串行队列逐个执行、逐个通知，可继续操作其他页面；单个失败不影响其余，失败详情见顶部「任务」。
+            </>}
+            {pkgConfirm.kind === "source" && <>
+              将{PKG_MANAGER_LABEL[manager]}更新源
+              {source && <>从「{source.current_name}」<span className="mono"> {source.current_url}</span></>}
+              切换为「{pkgConfirm.sourceName}」
+              {pkgConfirm.sourceUrl && <span className="mono"> {pkgConfirm.sourceUrl}</span>}。
+              写入配置文件{source?.config_path && <span className="mono"> {source.config_path}</span>} 前自动备份原文件，
+              切换后立即刷新显示，后续安装/更新走新源。
+              {source?.note && <span className="font-semibold text-[#78350F]">注意：{source.note}</span>}
+            </>}
+          </>}
+          confirmLabel={
+            pkgConfirm.kind === "install" ? "确认添加（后台执行）"
+            : pkgConfirm.kind === "uninstall" ? "确认删除（后台执行）"
+            : pkgConfirm.kind === "update" ? "确认更新（后台执行）"
+            : pkgConfirm.kind === "updateAll" ? "全部加入后台队列"
+            : "确认切换更新源"
+          }
+          onCancel={() => setPkgConfirm(null)}
+          onConfirm={doPkgConfirm} />
+      )}
+    </div>
+  );
+}
+
+
+type PkgConfirm =
+  | { kind: "install"; spec: string }
+  | { kind: "uninstall"; name: string; version: string }
+  | { kind: "update"; name: string; version: string }
+  | { kind: "updateAll"; names: string[] }
+  | { kind: "source"; sourceName: string; sourceUrl: string };
+
+const PKG_MANAGER_LABEL: Record<PackageManager, string> = {
+  pip: "Python 库", npm: "npm 全局包",
+};
+
+/**
+ * 更新源区（抽屉「目录与配置」页签显著位置）：当前源链接可复制/打开，
+ * 预设一键切换（确认后写配置并备份原文件）、自定义 URL、恢复官方源。
+ */
+function PackageSourceSection({ manager, info, error, switching, onSwitch, copyText, toast }: {
+  manager: PackageManager;
+  info: PackageSourceInfo | null;
+  error: string;
+  switching: boolean;
+  onSwitch: (sourceName: string, sourceUrl: string) => void;
+  copyText: (text: string) => void;
+  toast: (m: string) => void;
+}) {
+  const [customUrl, setCustomUrl] = useState("");
+  const [customError, setCustomError] = useState("");
+  const sourceLabel = manager === "pip" ? "pip 更新源（index-url）" : "npm 更新源（registry）";
+  const submitCustom = () => {
+    const err = validateSourceUrl(customUrl);
+    if (err) { setCustomError(err); return; }
+    setCustomError("");
+    onSwitch("自定义源", customUrl.trim());
+  };
+  return (
+    <section className="mb-3 rounded-xl bg-[#EFF4FF] p-3 ring-1 ring-[#185CE5]/25" aria-label={sourceLabel}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-[12px] font-bold">{sourceLabel}</span>
+        {info && (
+          <Badge tone={info.is_default ? "gray" : "blue"}>
+            {info.current_name}{info.is_default ? " · 默认" : ""}
+          </Badge>
+        )}
+        {switching && <span className="flex items-center gap-1 text-[12px] text-[#0045B9]"><Spinner /> 后台切换中…</span>}
+      </div>
+      {error && <p className="mt-1 text-[12px] text-[#93000A]" role="alert">读取当前更新源失败：{error}</p>}
+      {!info && !error && <p className="mt-1 text-[12px] text-[#434655]">正在读取当前更新源…</p>}
+      {info && (
+        <>
+          <p className="mono mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 break-all text-[12px]">
+            <span>{info.current_url}</span>
+            <span className="inline-flex shrink-0 gap-1 font-sans">
+              <button className="whitespace-nowrap rounded-md px-2 py-0.5 font-medium text-[#185CE5] hover:bg-white"
+                onClick={() => copyText(info.current_url)}>复制链接</button>
+              <button className="whitespace-nowrap rounded-md px-2 py-0.5 font-medium text-[#185CE5] hover:bg-white"
+                onClick={() => void openExternal(info.current_url, toast)}>打开链接</button>
+            </span>
+          </p>
+          {info.note && <p className="mt-1 text-[12px] text-[#78350F]">{info.note}</p>}
+          {info.config_path && (
+            <p className="mono mt-1 break-all text-[11px] text-[#434655]">配置文件：{info.config_path}（切换前自动备份）</p>
+          )}
+          <div className="mt-2.5 flex flex-wrap gap-1.5" aria-label="切换更新源">
+            {info.presets.map((p) => {
+              const active = p.name === info.current_name;
+              return (
+                <button key={p.url} disabled={switching || active} title={p.url}
+                  onClick={() => onSwitch(p.name, p.url)}
+                  className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-[12px] font-medium disabled:opacity-60 ${
+                    active ? "bg-[#185CE5] text-white" : "bg-white text-[#0B1C30] ring-1 ring-[#C3C6D7] hover:bg-[#DCE9FF]"}`}>
+                  {p.name}{active ? " · 当前" : ""}
+                </button>
+              );
+            })}
+            {!info.is_default && (
+              <button disabled={switching} onClick={() => onSwitch("官方源", "")}
+                className="shrink-0 whitespace-nowrap rounded-full bg-white px-3 py-1 text-[12px] font-medium text-[#185CE5] ring-1 ring-[#185CE5]/50 hover:bg-[#DCE9FF] disabled:opacity-60">
+                恢复官方源
+              </button>
+            )}
+          </div>
+          <div className="mt-2.5 flex gap-2">
+            <input value={customUrl} onChange={(e) => { setCustomUrl(e.target.value); setCustomError(""); }}
+              onKeyDown={(e) => { if (e.key === "Enter") submitCustom(); }}
+              placeholder="自定义更新源链接，如 https://mirrors.example.com/simple"
+              aria-label="自定义更新源链接"
+              className="mono min-w-0 flex-1 rounded-lg border border-[#C3C6D7] bg-white px-2.5 py-1.5 text-[12px] outline-none focus:border-[#185CE5]" />
+            <button className={btnGhost} disabled={switching || !customUrl.trim()} onClick={submitCustom}>
+              切换到自定义源
+            </button>
+          </div>
+          {customError && <p className="mt-1 text-[12px] text-[#93000A]" role="alert">{customError}</p>}
+        </>
+      )}
+    </section>
+  );
+}
+
+/**
+ * 可管理包列表（pip list / npm 全局包）：搜索保留，行内更新/删除横向不竖排，
+ * 操作中状态与防重复（后台队列同 id 拒绝重复入队）。
+ */
+function PackageListView({ manager, list, onUpdate, onUninstall, statusOf }: {
+  manager: PackageManager;
+  list: RuntimeDetailList;
+  onUpdate: (name: string, version: string) => void;
+  onUninstall: (name: string, version: string) => void;
+  statusOf: (id: string) => "running" | "queued" | undefined;
+}) {
+  const [query, setQuery] = useState("");
+  const filtered = query
+    ? list.entries.filter((e) => e.name.toLowerCase().includes(query.toLowerCase()))
+    : list.entries;
+  return (
+    <div className="mb-3 rounded-xl bg-[#F8F9FF] p-3">
+      <div className="flex items-center gap-2">
+        <span className="min-w-0 truncate text-[12px] font-semibold" title={list.title}>{list.title}（共 {list.total} 项）</span>
+        {list.total > 8 && (
+          <input value={query} onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索…" aria-label={`搜索${list.title}`}
+            className="ml-auto w-[160px] shrink-0 rounded-md border border-[#C3C6D7] bg-white px-2 py-1 text-[12px] outline-none focus:border-[#185CE5]" />
+        )}
+      </div>
+      {list.note && <p className="mt-1 text-[12px] text-[#434655]">{list.note}</p>}
+      <div className="mt-2 max-h-[42vh] overflow-y-auto pr-1">
+        {filtered.slice(0, 300).map((e) => {
+          const name = packageNameOf(manager, e.name);
+          const updating = statusOf(`pkg:${manager}:update:${name}`);
+          const removing = statusOf(`pkg:${manager}:uninstall:${name}`);
+          const busyRow = updating !== undefined || removing !== undefined;
+          return (
+            <div key={e.name} className="flex items-center gap-2 py-1 text-[12px]">
+              <span className="mono min-w-0 flex-1 break-all">{e.name}</span>
+              {e.detail && <span className="mono shrink-0 text-[#434655]">{e.detail}</span>}
+              <span className="flex shrink-0 gap-1">
+                <button disabled={busyRow} onClick={() => onUpdate(name, e.detail)}
+                  className="shrink-0 whitespace-nowrap rounded-md bg-white px-2 py-0.5 font-medium text-[#185CE5] ring-1 ring-[#C3C6D7] hover:bg-[#EFF4FF] disabled:opacity-50">
+                  {updating === "running" ? "更新中…" : updating === "queued" ? "排队中" : "更新"}
+                </button>
+                <button disabled={busyRow} onClick={() => onUninstall(name, e.detail)}
+                  className="shrink-0 whitespace-nowrap rounded-md bg-white px-2 py-0.5 font-medium text-[#BA1A1A] ring-1 ring-[#C3C6D7] hover:bg-[#FFDAD6]/60 disabled:opacity-50">
+                  {removing === "running" ? "删除中…" : removing === "queued" ? "排队中" : "删除"}
+                </button>
+              </span>
+            </div>
+          );
+        })}
+        {filtered.length === 0 && <p className="py-1 text-[12px] text-[#434655]">无匹配项。</p>}
+        {filtered.length > 300 && <p className="py-1 text-[12px] text-[#434655]">仅显示前 300 项，用搜索缩小范围。</p>}
+      </div>
+    </div>
+  );
+}
+
+/** 可更新列表：每行「更新」+ 顶部「全部更新」（入后台串行队列逐个执行） */
+function OutdatedListView({ manager, entries, onUpdate, onUpdateAll, statusOf }: {
+  manager: PackageManager;
+  entries: RuntimeDetailEntry[];
+  onUpdate: (name: string, version: string) => void;
+  onUpdateAll: () => void;
+  statusOf: (id: string) => "running" | "queued" | undefined;
+}) {
+  return (
+    <div className="mt-3 rounded-xl bg-[#FEF3C7]/60 p-3">
+      <div className="flex items-center gap-2">
+        <span className="text-[12px] font-semibold">可更新的{manager === "pip" ? "库" : "包"}（共 {entries.length} 项）</span>
+        {entries.length > 1 && (
+          <button className="ml-auto shrink-0 whitespace-nowrap rounded-lg bg-[#185CE5] px-3 py-1 text-[12px] font-semibold text-white hover:bg-[#0045B9]"
+            onClick={onUpdateAll}>
+            全部更新（后台队列）
+          </button>
+        )}
+      </div>
+      {entries.length === 0 && <p className="mt-1 text-[12px] text-[#434655]">全部已是最新。</p>}
+      <div className="mt-2 max-h-[36vh] overflow-y-auto pr-1">
+        {entries.map((e) => {
+          const name = packageNameOf(manager, e.name);
+          const updating = statusOf(`pkg:${manager}:update:${name}`);
+          return (
+            <div key={e.name} className="flex items-center gap-2 py-1 text-[12px]">
+              <span className="mono min-w-0 flex-1 break-all">{e.name}</span>
+              <span className="mono shrink-0 text-[#78350F]">{e.detail}</span>
+              <button disabled={updating !== undefined} onClick={() => onUpdate(name, e.detail)}
+                className="shrink-0 whitespace-nowrap rounded-md bg-white px-2 py-0.5 font-medium text-[#185CE5] ring-1 ring-[#C3C6D7] hover:bg-[#EFF4FF] disabled:opacity-50">
+                {updating === "running" ? "更新中…" : updating === "queued" ? "排队中" : "更新"}
+              </button>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
