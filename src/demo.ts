@@ -154,3 +154,29 @@ export const DEMO_RUNTIME_DETAILS: Record<string, RuntimeDetail> = {
     lists: [], notes: [],
   },
 };
+
+/** 系统组件演示状态；#settings&components=missing 演示 winget 缺失横幅/一键安装入口 */
+export function demoComponents(missing: boolean): import("./lib").SystemComponents {
+  return {
+    checked_at: "演示检测",
+    components: [
+      {
+        key: "winget", label: "winget（应用安装程序）",
+        available: !missing, version: missing ? "" : "1.9.25200",
+        detail: missing
+          ? "缺失影响：官方版本检测、单应用升级、开发环境一键安装不可用；其余功能不受影响"
+          : "版本检测、单应用升级、开发环境一键安装依赖它",
+      },
+      {
+        key: "powershell", label: "Windows PowerShell",
+        available: true, version: "5.1.26100.2161",
+        detail: "Store/UWP 应用枚举与卸载依赖它（系统自带 5.1）",
+      },
+      {
+        key: "webview2", label: "WebView2 运行时",
+        available: true, version: "131.0.2903.86",
+        detail: "PilotDock 界面运行时（Win11 内置，Win10 随 Edge 提供）",
+      },
+    ],
+  };
+}

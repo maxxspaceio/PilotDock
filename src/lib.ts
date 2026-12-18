@@ -432,3 +432,31 @@ export function parseRuntimeDetailHash(
   const t = hash.match(/tab=(overview|dirs|lists)/);
   return { key: m[1], tab: (t?.[1] as RuntimeDetailTab) || "overview" };
 }
+
+// ---------- 系统组件依赖自检（winget / PowerShell / WebView2） ----------
+
+export interface SystemComponent {
+  key: string; label: string; available: boolean; version: string; detail: string;
+}
+export interface SystemComponents {
+  checked_at: string; components: SystemComponent[];
+}
+
+/** Microsoft Store「应用安装程序」产品页（手动安装兜底，后端白名单校验形态） */
+export const APP_INSTALLER_STORE_URL = "ms-windows-store://pdp/?productid=9NBLGGH4NNS1";
+/** WebView2 Evergreen 官方下载页 */
+export const WEBVIEW2_DOWNLOAD_URL =
+  "https://developer.microsoft.com/en-us/microsoft-edge/webview2/";
+
+/** 组件状态徽标：可用绿点 / 缺失红点；版本拼在文案里一眼可读 */
+export function componentBadge(c: SystemComponent): { label: string; tone: "green" | "red"; dot: "green" | "gray" } {
+  return c.available
+    ? { label: c.version ? `可用 · v${c.version}` : "可用", tone: "green", dot: "green" }
+    : { label: "未检测到", tone: "red", dot: "gray" };
+}
+
+/** 从自检结果取 winget 是否可用（无结果返回 null=未知，不误报横幅） */
+export function wingetAvailableFrom(components: SystemComponents | null | undefined): boolean | null {
+  const w = components?.components.find((c) => c.key === "winget");
+  return w ? w.available : null;
+}

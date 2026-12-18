@@ -3,8 +3,8 @@
  * 切页不卸载数据；写操作只失效相关切片。
  */
 import { CachedSlice, type PersistAdapter } from "./cache";
-import type { AppMetaMap, AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeDetail, RuntimeInfo, WingetUpgrade } from "./lib";
-import { DEMO_APPS, DEMO_ENV, DEMO_HISTORY, DEMO_RUNTIMES, DEMO_UPGRADES, demoAssoc } from "./demo";
+import type { AppMetaMap, AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeDetail, RuntimeInfo, SystemComponents, WingetUpgrade } from "./lib";
+import { DEMO_APPS, DEMO_ENV, DEMO_HISTORY, DEMO_RUNTIMES, DEMO_UPGRADES, demoAssoc, demoComponents } from "./demo";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -101,6 +101,22 @@ export const historySlice = new CachedSlice<HistoryItem[]>({
   loader: async () => {
     if (!isTauri) return DEMO_HISTORY;
     return invoke<HistoryItem[]>("get_history");
+  },
+});
+
+/** 系统组件自检（winget/PowerShell/WebView2）：启动即检，结果落盘；
+ *  winget 缺失时程序页/环境页横幅提示 + 一键安装，装完刷新本切片横幅消失 */
+export const componentsSlice = new CachedSlice<SystemComponents>({
+  key: "system-components",
+  stage: "正在自检系统组件（winget / PowerShell / WebView2）…",
+  persist,
+  ttlMs: 10 * 60 * 1000, // 组件状态可能被外部安装改变，10 分钟后后台静默复检
+  loader: async () => {
+    if (!isTauri) {
+      await demoDelay();
+      return demoComponents(location.hash.includes("components=missing"));
+    }
+    return invoke<SystemComponents>("check_system_components");
   },
 });
 

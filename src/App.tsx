@@ -1,12 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import {
-  APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
-  CATEGORIES, aggregateDashboard, analyzePathEntries, appVersionStatus, buildUpgradeIndex, confidenceLabel,
+  APP_INSTALLER_STORE_URL, APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH, WEBVIEW2_DOWNLOAD_URL,
+  CATEGORIES, aggregateDashboard, analyzePathEntries, appVersionStatus, buildUpgradeIndex, componentBadge, confidenceLabel,
   dedupeEnvEntries, diffEnvImport, effectiveCategory, filterApps, formatBytes, formatKb, isValidEnvName, matchUpgrade,
   matchUpgradeIndexed, parseEnvJson, parseEnvText, parseRuntimeDetailHash, pickBestRuntimeDir,
   resolveRuntimeDetailTab, runtimeBadge, runtimeDetailTabs, runtimeLatestLine, runtimePathLabel,
-  runtimeUpdateUnknownCount, sortApps, stepRuntimeDetailTab, withMeta,
+  runtimeUpdateUnknownCount, sortApps, stepRuntimeDetailTab, wingetAvailableFrom, withMeta,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
   type PathEntry, type RuntimeDetail, type RuntimeDetailEntry, type RuntimeDetailList, type RuntimeDetailTab,
   type RuntimeInfo,
@@ -16,7 +16,7 @@ import { DEMO_APPS, DEMO_RUNTIME_DETAILS } from "./demo";
 import { busy, formatScanTime, type CachedSlice } from "./cache";
 import { taskQueue } from "./tasks";
 import {
-  appMetaSlice, appsSlice, assocSlice, envVarsSlice, historySlice, invalidateAfterEnvChange,
+  appMetaSlice, appsSlice, assocSlice, componentsSlice, envVarsSlice, historySlice, invalidateAfterEnvChange,
   invalidateAfterInstall, invalidateAfterUninstall, invoke, isTauri, latestSlice,
   pathHealthSlice, runtimeDetailsSlice, runtimesSlice, upgradesSlice,
 } from "./store";
@@ -204,6 +204,79 @@ function RuntimeStatusBadge({ runtime }: { runtime: RuntimeInfo }) {
   return <Badge tone={b.tone} dot={b.dot}>{b.label}</Badge>;
 }
 
+/** 打开外部链接（官网/Store 产品页/WebView2 官方页），后端白名单校验 */
+async function openExternal(url: string, toast: (m: string) => void) {
+  if (!isTauri) { toast("演示模式：真实模式将在浏览器/Microsoft Store 中打开"); return; }
+  try { await invoke("open_url", { url }); }
+  catch (e) { toast(String(e)); }
+}
+
+/**
+ * winget 缺失横幅（程序页/环境页顶部）：不只文字提示，直接给一键安装。
+ * 确认后进后台任务队列：下载 Microsoft 官方 App Installer 包并安装，
+ * 不锁界面；成功自动复检，横幅消失。失败保留详情并可去 Store 手动装。
+ */
+function WingetMissingBanner({ toast }: { toast: (m: string) => void }) {
+  const componentsState = useSlice(componentsSlice);
+  const tasks = useTasks();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  if (wingetAvailableFrom(componentsState.data) !== false) return null;
+  const installing = tasks.running?.id === "install-winget"
+    || tasks.queued.some((t) => t.id === "install-winget");
+
+  const doInstall = () => {
+    setConfirmOpen(false);
+    if (!isTauri) { toast("演示模式：将从 Microsoft 官方下载并安装 winget（未真正安装）"); return; }
+    const accepted = taskQueue.enqueue(
+      "install-winget",
+      "安装 winget（Microsoft 官方 App Installer）",
+      () => invoke<string>("install_winget"),
+      (msg) => {
+        toast(msg);
+        void componentsSlice.refresh().catch(() => {});
+        void runtimesSlice.refresh().catch(() => {});
+        historySlice.invalidate();
+      },
+      (error) => toast(`winget 安装失败：${error}（详情见顶部「任务」，也可点横幅去 Microsoft Store 手动安装）`),
+    );
+    toast(accepted
+      ? "已加入后台队列：下载并安装 winget，可继续操作其他页面"
+      : "winget 正在安装中，请勿重复点击");
+  };
+
+  return (
+    <div className="mt-4 flex flex-wrap items-center gap-3 rounded-xl bg-[#FEF3C7] p-4 text-[13px] text-[#78350F]" role="alert">
+      <div className="min-w-[260px] flex-1">
+        <div className="font-semibold">未检测到 winget</div>
+        <div className="mt-0.5 text-[12px]">
+          官方版本检测、单应用升级、开发环境一键安装依赖 winget；其余功能不受影响。
+          可在应用内直接安装（Microsoft 官方包），或去 Microsoft Store 手动安装「应用安装程序」。
+        </div>
+      </div>
+      <button className={btnPrimary} disabled={installing} onClick={() => setConfirmOpen(true)}>
+        {installing ? <><Spinner /> 后台安装中…</> : "一键安装 winget"}
+      </button>
+      <button className={btnGhost} onClick={() => void openExternal(APP_INSTALLER_STORE_URL, toast)}>
+        打开 Microsoft Store
+      </button>
+      {confirmOpen && (
+        <ConfirmDialog
+          title="在应用内安装 winget"
+          body={<>
+            将从 Microsoft 官方地址 <span className="mono">https://aka.ms/getwinget</span> 下载
+            「应用安装程序」(App Installer) 包（约 20 MB），校验后通过 PowerShell
+            <span className="mono"> Add-AppxPackage </span>安装，过程可能弹出 UAC。
+            确认后在后台执行，不锁界面；安装后自动复检。老系统若缺依赖组件，
+            会提示改从 Microsoft Store 安装（Store 会自动补齐依赖）。
+          </>}
+          confirmLabel="确认下载并安装（后台执行）"
+          onCancel={() => setConfirmOpen(false)}
+          onConfirm={doInstall} />
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const [page, setPage] = useState<Page>(() => {
     const h = location.hash.replace("#", "").split("&")[0] as Page;
@@ -338,7 +411,7 @@ export default function App() {
             <img src="/logo.png" alt="PilotDock" className="h-10 w-10 shrink-0 rounded-[10px]" />
             <div className="hidden lg:block">
               <div className="text-[15px] font-bold leading-tight">PilotDock</div>
-              <div className="text-[12px] text-[#434655]">领航台 · v0.1.6</div>
+              <div className="text-[12px] text-[#434655]">领航台 · v0.1.7</div>
             </div>
           </div>
           <nav className="mt-6 flex flex-col gap-1">
@@ -736,6 +809,8 @@ function AppsPage({ settings, toast, nav }: {
           </button>
         </div>
       </div>
+
+      <WingetMissingBanner toast={toast} />
 
       <div className="mt-4 flex flex-wrap items-center gap-2">
         <input ref={searchRef} className={`${inputCls} w-[230px]`} placeholder="搜索应用 / 发布者 / 标签（Ctrl+K）" value={query} onChange={(e) => setQuery(e.target.value)} />
@@ -1660,11 +1735,7 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
           </button>
         </div>
       </div>
-      {wingetOk === false && (
-        <div className="mt-4 rounded-xl bg-[#FEF3C7] p-4 text-[13px] text-[#78350F]">
-          未检测到 winget，一键安装不可用。请从 Microsoft Store 安装「应用安装程序」(App Installer) 后重试。
-        </div>
-      )}
+      <WingetMissingBanner toast={toast} />
       {runtimesState.error && <div className="mt-4 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">{runtimesState.error}</div>}
       {runtimesState.data === null && latestState.data === null && (
         <div className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70" role="status">
@@ -2242,6 +2313,7 @@ function PathEditor({ scope, vars, toast, onClose, onSaved }: {
 function SettingsPage({ settings, onSave, toast }: {
   settings: Settings; onSave: (s: Settings) => void; toast: (m: string) => void;
 }) {
+  const componentsState = useSlice(componentsSlice);
   const historyState = useSlice(historySlice);
   const history = historyState.data ?? [];
   const [expanded, setExpanded] = useState<number | null>(null);
@@ -2280,6 +2352,53 @@ function SettingsPage({ settings, onSave, toast }: {
         <p className="mt-2 rounded-lg bg-[#EFF4FF] p-3 text-[12px] text-[#434655]">
           硬性黑名单不可关闭：C:\Windows 及其子树、Program Files 根、ProgramData 根、用户主目录根与盘符根永不删除；所有删除必须逐项勾选确认，绝不自动删除。
         </p>
+      </section>
+
+      <section className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
+        <div className="flex items-center gap-2">
+          <h2 className="text-[15px] font-bold">系统组件</h2>
+          <span className="text-[12px] text-[#434655]">
+            {componentsState.data ? `自检于 ${componentsState.data.checked_at}` : "正在自检…"}
+          </span>
+          <button className="ml-auto rounded-lg border border-[#C3C6D7] bg-white px-2.5 py-1 text-[12px] font-medium hover:bg-[#EFF4FF] disabled:opacity-50"
+            disabled={componentsState.loading}
+            onClick={() => void componentsSlice.refresh()
+              .then(() => toast("系统组件已重新检测"))
+              .catch((e) => toast(String(e)))}>
+            {componentsState.loading ? <><Spinner /> 检测中…</> : "重新检测"}
+          </button>
+        </div>
+        <p className="mt-1 text-[12px] text-[#434655]">
+          PilotDock 依赖的系统组件就这三项；注册表枚举、关联扫描、环境变量不依赖外部组件，
+          官方源检测仅需网络。
+        </p>
+        <div className="mt-3 divide-y divide-[#C3C6D7]/50">
+          {(componentsState.data?.components ?? []).map((c) => {
+            const b = componentBadge(c);
+            return (
+              <div key={c.key} className="flex flex-wrap items-center gap-3 py-3">
+                <div className="min-w-[240px] flex-1">
+                  <div className="text-[13px] font-semibold">{c.label}</div>
+                  <div className="text-[12px] text-[#434655]">{c.detail}</div>
+                </div>
+                <Badge tone={b.tone} dot={b.dot}>{b.label}</Badge>
+                {c.key === "webview2" && !c.available && (
+                  <button className={btnGhost} onClick={() => void openExternal(WEBVIEW2_DOWNLOAD_URL, toast)}>
+                    官方下载 WebView2
+                  </button>
+                )}
+                {c.key === "powershell" && !c.available && (
+                  <span className="text-[12px] text-[#434655]">系统自带组件，缺失请用系统修复（DISM/SFC）恢复</span>
+                )}
+              </div>
+            );
+          })}
+          {!componentsState.data && (
+            <p className="py-3 text-[12px] text-[#434655]"><Spinner /> 正在自检 winget / PowerShell / WebView2…</p>
+          )}
+        </div>
+        {/* winget 缺失时直接给一键安装入口（与程序页/环境页同一横幅） */}
+        <WingetMissingBanner toast={toast} />
       </section>
 
       <section className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
@@ -2335,7 +2454,7 @@ function SettingsPage({ settings, onSave, toast }: {
         <img src="/logo.png" alt="PilotDock" className="h-14 w-14 rounded-[14px]" />
         <div>
           <div className="text-[15px] font-bold">PilotDock 领航台</div>
-          <div className="text-[12px] text-[#434655]">版本 v0.1.6 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
+          <div className="text-[12px] text-[#434655]">版本 v0.1.7 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
           <div className="mono mt-1 text-[12px] text-[#434655]">Tauri 2 + React + Rust · Windows 优先</div>
         </div>
       </section>

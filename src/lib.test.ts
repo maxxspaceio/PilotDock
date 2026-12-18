@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
-  aggregateDashboard, analyzePathEntries, buildUpgradeIndex, confidenceLabel, dedupeEnvEntries, diffEnvImport,
+  aggregateDashboard, analyzePathEntries, buildUpgradeIndex, componentBadge, confidenceLabel, dedupeEnvEntries, diffEnvImport,
   effectiveCategory, filterApps, formatBytes, isValidEnvName, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
   appVersionStatus, parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimeLatestLine, runtimePathLabel,
   runtimeUpdateUnknownCount,
   parseRuntimeDetailHash, resolveRuntimeDetailTab, runtimeDetailTabs, serializeEnvText, sortApps,
-  stepRuntimeDetailTab, withMeta, type EnvVar, type InstalledApp, type RuntimeDetail, type RuntimeInfo,
+  stepRuntimeDetailTab, wingetAvailableFrom, withMeta, type EnvVar, type InstalledApp, type RuntimeDetail, type RuntimeInfo,
+  type SystemComponent, type SystemComponents,
 } from "./lib";
 
 const app = (name: string, category: string, kb: number, date = "", sys = false): InstalledApp => ({
@@ -305,5 +306,28 @@ describe("运行时详情抽屉页签", () => {
     expect(parseRuntimeDetailHash("#envs&detail=java"))
       .toEqual({ key: "java", tab: "overview" });
     expect(parseRuntimeDetailHash("#envs")).toBeNull();
+  });
+});
+
+describe("系统组件状态映射", () => {
+  const comp = (p: Partial<SystemComponent>): SystemComponent => ({
+    key: "winget", label: "winget", available: true, version: "", detail: "", ...p,
+  });
+  it("可用绿点带版本，缺失红徽标", () => {
+    expect(componentBadge(comp({ version: "1.9.25200" })))
+      .toEqual({ label: "可用 · v1.9.25200", tone: "green", dot: "green" });
+    expect(componentBadge(comp({ available: false })))
+      .toEqual({ label: "未检测到", tone: "red", dot: "gray" });
+    expect(componentBadge(comp({})).label).toBe("可用");
+  });
+  it("winget 可用性：有结果按结果，无结果为未知不误报横幅", () => {
+    const data: SystemComponents = {
+      checked_at: "t",
+      components: [comp({ available: false }), comp({ key: "powershell" })],
+    };
+    expect(wingetAvailableFrom(data)).toBe(false);
+    expect(wingetAvailableFrom({ checked_at: "t", components: [comp({})] })).toBe(true);
+    expect(wingetAvailableFrom(null)).toBeNull();
+    expect(wingetAvailableFrom({ checked_at: "t", components: [] })).toBeNull();
   });
 });
