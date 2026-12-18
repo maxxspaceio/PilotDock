@@ -1,0 +1,1505 @@
+//! Skills 管理（v0.2.0）文件系统层：扫描各工具 skills 目录、安装暂存
+//! （git clone / 本地文件夹 / zip）、junction/符号链接或复制分发、
+//! 删除（链接只删链接、.system 与黑名单保护）、更新检查与一键更新。
+//! 所有子进程走 platform::quiet_command（CREATE_NO_WINDOW）+ 参数数组。
+
+use crate::core::is_deletable;
+use crate::platform::{
+    app_data_dir, home_dir, log_history, now_str, run_capture_timeout_status, which,
+};
+use crate::skills::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+const MAX_FILES: usize = 5000;
+const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const GIT_CLONE_TIMEOUT_SECS: u64 = 180;
+const GIT_LS_REMOTE_TIMEOUT_SECS: u64 = 30;
+
+fn rel_join(home: &Path, rel: &str) -> PathBuf {
+    let mut p = home.to_path_buf();
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        p.push(seg);
+    }
+    p
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().to_string()
+}
+
+/// 规范化比较键：统一分隔符、小写、去 \\?\ 前缀与尾部分隔符。
+fn norm_key(p: &Path) -> String {
+    let s = path_str(p).replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s).to_string();
+    s.trim_end_matches('/').to_lowercase()
+}
+
+fn manifest_path(app_data: &Path) -> PathBuf {
+    app_data.join("skills-manifest.json")
+}
+
+pub fn load_manifest(app_data: &Path) -> SkillsManifest {
+    std::fs::read_to_string(manifest_path(app_data))
+        .map(|t| parse_manifest(&t))
+        .unwrap_or_default()
+}
+
+fn save_manifest(app_data: &Path, manifest: &SkillsManifest) -> Result<(), String> {
+    std::fs::create_dir_all(app_data).map_err(|e| e.to_string())?;
+    let file = manifest_path(app_data);
+    let tmp = app_data.join("skills-manifest.json.tmp");
+    std::fs::write(&tmp, serialize_manifest(manifest)).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &file).map_err(|e| e.to_string())
+}
+
+fn load_lock(home: &Path) -> HashMap<String, LockEntry> {
+    std::fs::read_to_string(home.join(".agents").join(".skill-lock.json"))
+        .map(|t| parse_skill_lock(&t))
+        .unwrap_or_default()
+}
+
+// ---------- 扫描 ----------
+
+/// 目录内容指纹：相对路径排序后逐文件入哈希；跳过 .git；
+/// 超预算时只取前 MAX_FILES 个并在 note 标注（指纹为抽样）。
+fn dir_fingerprint(root: &Path) -> (String, bool) {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    let mut truncated = false;
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == ".git" {
+                continue;
+            }
+            let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push((path, rel));
+            } else if ft.is_file() || (ft.is_symlink() && path.is_file()) {
+                if files.len() >= MAX_FILES {
+                    truncated = true;
+                    continue;
+                }
+                files.push((rel, path));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut fp = Fingerprint::default();
+    let mut total: u64 = 0;
+    for (rel, path) in &files {
+        fp.update(rel.as_bytes());
+        fp.update(&[0]);
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                total += bytes.len() as u64;
+                if total > MAX_TOTAL_BYTES {
+                    truncated = true;
+                    fp.update(&bytes[..bytes.len().min(1024 * 1024)]);
+                } else {
+                    fp.update(&bytes);
+                }
+            }
+            Err(_) => fp.update(b"<unreadable>"),
+        }
+        fp.update(&[0xff]);
+    }
+    (fp.hex(), truncated)
+}
+
+fn scan_one_skill_dir(
+    dir: &Path,
+    owner_key: &str,
+    owner_label: &str,
+    tool_keys: &[&str],
+    force_system: bool,
+) -> Option<ScannedSkill> {
+    let dir_name = dir.file_name()?.to_string_lossy().to_string();
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    let is_link = meta.file_type().is_symlink();
+    if !dir.is_dir() {
+        return None;
+    }
+    let skill_md = dir.join("SKILL.md");
+    let (frontmatter, error) = if skill_md.is_file() {
+        let text = std::fs::read_to_string(&skill_md).unwrap_or_default();
+        parse_skill_frontmatter(&text)
+    } else {
+        (SkillFrontmatter::default(), "缺少 SKILL.md".to_string())
+    };
+    let canonical_path = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let link_target = if is_link {
+        std::fs::read_link(dir)
+            .map(|p| path_str(&p))
+            .unwrap_or_else(|_| path_str(&canonical_path))
+    } else {
+        String::new()
+    };
+    let (hash, truncated) = dir_fingerprint(dir);
+    let git_remote = std::fs::read_to_string(dir.join(".git").join("config"))
+        .or_else(|_| std::fs::read_to_string(canonical_path.join(".git").join("config")))
+        .map(|t| parse_git_remote_url(&t))
+        .unwrap_or_default();
+    let kind = if force_system {
+        "system"
+    } else if is_link {
+        "link"
+    } else {
+        "copy"
+    };
+    let mut note = String::new();
+    if force_system {
+        note = "Codex 内置技能（.system），只读不可删".into();
+    } else if is_link {
+        note = "链接：删除只删链接，不动目标目录".into();
+    }
+    if truncated {
+        note = format!("{note}（文件过多，指纹为抽样）").trim().to_string();
+    }
+    Some(ScannedSkill {
+        dir_name,
+        frontmatter,
+        error,
+        location: SkillLocation {
+            path: path_str(dir),
+            owner_key: owner_key.to_string(),
+            owner_label: owner_label.to_string(),
+            tool_keys: tool_keys.iter().map(|s| s.to_string()).collect(),
+            kind: kind.to_string(),
+            link_target,
+            hash,
+            deletable: !force_system,
+            note,
+        },
+        canonical: norm_key(&canonical_path),
+        git_remote,
+    })
+}
+
+fn scan_root(home: &Path, root: &SkillRootDef, out: &mut Vec<ScannedSkill>) {
+    let dir = rel_join(home, root.rel_dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let owner_label = skill_tool_def(root.owner_key).map(|t| t.label).unwrap_or(root.owner_key);
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if name == ".system" && root.owner_key == "codex" {
+            // .system 为内置技能容器：逐个子目录按 system 扫描
+            if path.join("SKILL.md").is_file() {
+                if let Some(s) = scan_one_skill_dir(&path, root.owner_key, owner_label, root.tool_keys, true) {
+                    out.push(s);
+                }
+                continue;
+            }
+            if let Ok(children) = std::fs::read_dir(&path) {
+                let mut children: Vec<_> = children.flatten().collect();
+                children.sort_by_key(|e| e.file_name());
+                for child in children {
+                    if let Some(s) = scan_one_skill_dir(
+                        &child.path(), root.owner_key, owner_label, root.tool_keys, true,
+                    ) {
+                        out.push(s);
+                    }
+                }
+            }
+            continue;
+        }
+        if name.starts_with('.') {
+            continue; // .skill-lock.json 等隐藏文件/目录不算技能
+        }
+        if let Some(s) = scan_one_skill_dir(&path, root.owner_key, owner_label, root.tool_keys, false) {
+            out.push(s);
+        }
+    }
+}
+
+pub fn scan_skills_in(home: &Path, app_data: &Path) -> SkillsScan {
+    let mut scanned: Vec<ScannedSkill> = Vec::new();
+    for root in SKILL_ROOTS {
+        scan_root(home, root, &mut scanned);
+    }
+    let shared_count = scanned.iter().filter(|s| s.location.owner_key == "agents").count();
+    let tools: Vec<SkillToolInfo> = SKILL_TOOLS
+        .iter()
+        .map(|def| {
+            let install_dir = rel_join(home, def.install_dir);
+            let mut reasons: Vec<String> = Vec::new();
+            for cfg in def.config_dirs {
+                if rel_join(home, cfg).exists() {
+                    reasons.push(format!("配置目录 ~/{cfg}"));
+                    break;
+                }
+            }
+            if !def.command.is_empty() {
+                let found = which(def.command);
+                if !found.is_empty() {
+                    reasons.push(format!("命令 {}（{found}）", def.command));
+                }
+            }
+            if install_dir.exists() && reasons.is_empty() {
+                reasons.push("skills 目录存在".into());
+            }
+            SkillToolInfo {
+                key: def.key.to_string(),
+                label: def.label.to_string(),
+                detected: !reasons.is_empty(),
+                detect_detail: if reasons.is_empty() {
+                    "未检测到".into()
+                } else {
+                    reasons.join("；")
+                },
+                install_dir: path_str(&install_dir),
+                install_dir_exists: install_dir.exists(),
+                own_count: scanned.iter().filter(|s| s.location.owner_key == def.key).count(),
+                shared_count: if def.reads_agents { shared_count } else { 0 },
+                note: def.note.to_string(),
+            }
+        })
+        .collect();
+    let manifest = load_manifest(app_data);
+    let lock = load_lock(home);
+    let skills = aggregate_skills(scanned, &manifest, &lock);
+    SkillsScan {
+        checked_at: now_str(),
+        tools,
+        skills,
+        notes: vec![
+            "通用目录 ~/.agents/skills 被 Codex / Cursor / Copilot / Qwen Code 共同读取：徽标为推导，计数只归「通用」，不重复计数。".into(),
+            "链接分发的技能真实文件存放在 PilotDock 数据目录 skills-store，更新一处多工具生效；副本为各工具目录下的真实拷贝。".into(),
+        ],
+    }
+}
+
+pub fn scan_skills() -> SkillsScan {
+    cleanup_old_staging(&app_data_dir());
+    scan_skills_in(&home_dir(), &app_data_dir())
+}
+
+// ---------- 暂存（安装预览） ----------
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct StagingMeta {
+    kind: String, // github / local / zip
+    source_input: String,
+    source_label: String,
+    clone_url: String,
+    git_ref: String,
+    subdir: String,
+    commit: String,
+    created_at: String,
+}
+
+fn staging_root(app_data: &Path) -> PathBuf {
+    app_data.join("skills-staging")
+}
+
+fn new_preview_id() -> String {
+    let now = chrono::Local::now();
+    format!(
+        "{}-{}",
+        now.format("%Y%m%d%H%M%S"),
+        std::process::id()
+    )
+}
+
+fn validate_preview_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err("预览已失效，请重新预览安装".into());
+    }
+    Ok(())
+}
+
+fn cleanup_old_staging(app_data: &Path) {
+    let root = staging_root(app_data);
+    let Ok(entries) = std::fs::read_dir(&root) else { return };
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| t < cutoff)
+            .unwrap_or(false);
+        if old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn run_git(args: &[&str], timeout_secs: u64) -> Result<String, String> {
+    let (success, text) = run_capture_timeout_status("git", args, timeout_secs)
+        .map_err(|e| format!("无法运行 git（请确认已安装 Git 并在 PATH 中）：{e}"))?;
+    if success {
+        Ok(text)
+    } else {
+        Err(format!("git 执行失败：{}", text.trim()))
+    }
+}
+
+fn git_clone(clone_url: &str, git_ref: &str, dest: &Path) -> Result<String, String> {
+    let dest_str = path_str(dest);
+    let mut args: Vec<&str> = vec!["clone", "--depth", "1", "--single-branch"];
+    if !git_ref.is_empty() {
+        args.push("--branch");
+        args.push(git_ref);
+    }
+    args.push("--");
+    args.push(clone_url);
+    args.push(&dest_str);
+    run_git(&args, GIT_CLONE_TIMEOUT_SECS)?;
+    let commit = run_git(&["-C", &dest_str, "rev-parse", "HEAD"], GIT_LS_REMOTE_TIMEOUT_SECS)
+        .map(|t| t.trim().to_lowercase())
+        .unwrap_or_default();
+    Ok(commit)
+}
+
+/// 递归复制目录：跳过 .git；文件数/总大小超预算报错；目录符号链接跳过。
+fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), String> {
+    let mut budget_files = MAX_FILES;
+    let mut budget_bytes = MAX_TOTAL_BYTES;
+    copy_dir_inner(src, dest, &mut budget_files, &mut budget_bytes)
+}
+
+fn copy_dir_inner(
+    src: &Path,
+    dest: &Path,
+    budget_files: &mut usize,
+    budget_bytes: &mut u64,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|e| format!("创建目录失败 {}：{e}", path_str(dest)))?;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("读取目录失败 {}：{e}", path_str(src)))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dest.join(&name);
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_dir() {
+            copy_dir_inner(&from, &to, budget_files, budget_bytes)?;
+        } else if ft.is_file() || (ft.is_symlink() && from.is_file()) {
+            if *budget_files == 0 {
+                return Err(format!("文件数超过上限（{MAX_FILES}），已中止"));
+            }
+            *budget_files -= 1;
+            let size = std::fs::metadata(&from).map(|m| m.len()).unwrap_or(0);
+            if size > *budget_bytes {
+                return Err("总大小超过上限（256 MB），已中止".into());
+            }
+            *budget_bytes -= size;
+            std::fs::copy(&from, &to)
+                .map_err(|e| format!("复制失败 {}：{e}", path_str(&from)))?;
+        }
+        // 目录符号链接等其余类型跳过，防循环与越界
+    }
+    Ok(())
+}
+
+/// 解压 zip 到 dest：逐条目校验路径（zip slip 防护），拒绝符号链接条目，
+/// 文件数/解压总大小双预算。
+fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(zip_path)
+        .map_err(|e| format!("无法打开 zip 文件 {}：{e}", path_str(zip_path)))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("zip 文件损坏或格式不支持：{e}"))?;
+    if archive.len() > MAX_FILES {
+        return Err(format!("zip 条目数超过上限（{MAX_FILES}），已中止"));
+    }
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let mut total: u64 = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读取 zip 条目失败：{e}"))?;
+        let raw_name = entry.name().to_string();
+        if entry.is_dir() {
+            validate_zip_entry(&raw_name)?;
+            continue;
+        }
+        let rel = validate_zip_entry(&raw_name)?;
+        #[cfg(unix)]
+        if entry.unix_mode().map(|m| m & 0o170000 == 0o120000).unwrap_or(false) {
+            return Err(format!("zip 含符号链接条目，已拒绝：{raw_name}"));
+        }
+        total += entry.size();
+        if total > MAX_TOTAL_BYTES {
+            return Err("zip 解压总大小超过上限（256 MB），已中止".into());
+        }
+        let mut out_path = dest.to_path_buf();
+        for seg in rel.split('/') {
+            out_path.push(seg);
+        }
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::fs::File::create(&out_path)
+            .map_err(|e| format!("写入失败 {}：{e}", path_str(&out_path)))?;
+        std::io::copy(&mut entry, &mut out)
+            .map_err(|e| format!("解压失败 {raw_name}：{e}"))?;
+    }
+    Ok(())
+}
+
+/// 在暂存根下发现技能候选：指定子目录优先；否则深度 ≤3 搜索 SKILL.md，
+/// 命中技能目录后不再深入其内部。
+fn discover_candidates(content_root: &Path, subdir: &str) -> Vec<SkillCandidate> {
+    let search_root = if subdir.is_empty() {
+        content_root.to_path_buf()
+    } else {
+        rel_join(content_root, subdir)
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+        if dir.join("SKILL.md").is_file() {
+            found.push(dir.to_path_buf());
+            return;
+        }
+        if depth >= 3 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == ".git" || name == "node_modules" || name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, depth + 1, found);
+            }
+        }
+    }
+    if search_root.is_dir() {
+        walk(&search_root, 0, &mut found);
+    }
+    let mut candidates: Vec<SkillCandidate> = Vec::new();
+    for dir in found {
+        let text = std::fs::read_to_string(dir.join("SKILL.md")).unwrap_or_default();
+        let (fm, error) = parse_skill_frontmatter(&text);
+        let rel = dir
+            .strip_prefix(content_root)
+            .map(|p| path_str(p).replace('\\', "/"))
+            .unwrap_or_default();
+        let name = if fm.name.is_empty() {
+            dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        } else {
+            fm.name.clone()
+        };
+        if candidates.iter().any(|c: &SkillCandidate| c.name == name) {
+            continue;
+        }
+        candidates.push(SkillCandidate {
+            name,
+            description: fm.description,
+            version: fm.version,
+            subdir: if rel.is_empty() { ".".into() } else { rel },
+            valid: error.is_empty(),
+            error,
+        });
+    }
+    candidates
+}
+
+fn create_staging(
+    app_data: &Path,
+    kind: &str,
+    source: &str,
+    git_ref: &str,
+    subdir: &str,
+) -> Result<(String, StagingMeta, PathBuf), String> {
+    let git_ref = validate_git_ref(git_ref)?;
+    let subdir = validate_subdir(subdir)?;
+    let preview_id = new_preview_id();
+    let staging_dir = staging_root(app_data).join(&preview_id);
+    let content = staging_dir.join("content");
+    std::fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<StagingMeta, String> {
+        let mut meta = StagingMeta {
+            kind: kind.to_string(),
+            source_input: source.trim().to_string(),
+            git_ref: git_ref.clone(),
+            subdir: subdir.clone(),
+            created_at: now_str(),
+            ..Default::default()
+        };
+        match kind {
+            "github" => {
+                let (clone_url, label) = resolve_github_source(source)?;
+                meta.clone_url = clone_url.clone();
+                meta.source_label = label;
+                meta.commit = git_clone(&clone_url, &git_ref, &content)?;
+            }
+            "local" | "zip" => {
+                let path = PathBuf::from(source.trim().trim_matches('"'));
+                if !path.exists() {
+                    return Err(format!("路径不存在：{}", source.trim()));
+                }
+                meta.source_label = path_str(&path);
+                let is_zip = kind == "zip"
+                    || path.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false);
+                if is_zip {
+                    if !path.is_file() {
+                        return Err("zip 安装需要指向 .zip 文件".into());
+                    }
+                    meta.kind = "zip".into();
+                    extract_zip(&path, &content)?;
+                } else if path.is_dir() {
+                    meta.kind = "local".into();
+                    copy_dir_recursive(&path, &content)?;
+                } else {
+                    return Err("本地安装需要指向技能文件夹或 .zip 文件".into());
+                }
+            }
+            _ => return Err(format!("未知安装来源类型：{kind}")),
+        }
+        Ok(meta)
+    })();
+    match result {
+        Ok(meta) => {
+            let meta_text = serde_json::to_string_pretty(&meta).unwrap_or_default();
+            std::fs::write(staging_dir.join("meta.json"), meta_text)
+                .map_err(|e| e.to_string())?;
+            Ok((preview_id, meta, content))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            Err(e)
+        }
+    }
+}
+
+pub fn preview_skill_install(
+    kind: &str,
+    source: &str,
+    git_ref: &str,
+    subdir: &str,
+) -> Result<SkillInstallPreview, String> {
+    let home = home_dir();
+    let app_data = app_data_dir();
+    cleanup_old_staging(&app_data);
+    let (preview_id, meta, content) = create_staging(&app_data, kind, source, git_ref, subdir)?;
+    let candidates = discover_candidates(&content, &meta.subdir);
+    if candidates.is_empty() {
+        let _ = std::fs::remove_dir_all(staging_root(&app_data).join(&preview_id));
+        return Err(
+            "未找到技能：在来源中深度 3 层内没有 SKILL.md。请确认仓库/文件夹包含技能，或填写子目录。"
+                .into(),
+        );
+    }
+    let mut conflicts: HashMap<String, Vec<String>> = HashMap::new();
+    for candidate in &candidates {
+        let mut hit: Vec<String> = Vec::new();
+        for def in SKILL_TOOLS {
+            let target = rel_join(&home, def.install_dir).join(&candidate.name);
+            if std::fs::symlink_metadata(&target).is_ok() {
+                hit.push(def.key.to_string());
+            }
+        }
+        if !hit.is_empty() {
+            conflicts.insert(candidate.name.clone(), hit);
+        }
+    }
+    Ok(SkillInstallPreview {
+        preview_id,
+        source_kind: meta.kind,
+        source_label: meta.source_label,
+        commit: meta.commit,
+        candidates,
+        conflicts,
+    })
+}
+
+// ---------- 分发（链接/复制） ----------
+
+fn backup_dir(app_data: &Path, name: &str, tag: &str) -> PathBuf {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    app_data
+        .join("skills-backups")
+        .join(format!("{name}-{stamp}-{tag}"))
+}
+
+/// 把真实目录移入备份区（同盘 rename，失败则复制后删除）。返回备份路径。
+fn move_to_backup(app_data: &Path, dir: &Path, name: &str, tag: &str) -> Result<PathBuf, String> {
+    let dest = backup_dir(app_data, name, tag);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut final_dest = dest.clone();
+    let mut n = 1;
+    while final_dest.exists() {
+        n += 1;
+        final_dest = PathBuf::from(format!("{}-{n}", path_str(&dest)));
+    }
+    if std::fs::rename(dir, &final_dest).is_ok() {
+        return Ok(final_dest);
+    }
+    copy_dir_recursive(dir, &final_dest)?;
+    std::fs::remove_dir_all(dir).map_err(|e| format!("删除原目录失败 {}：{e}", path_str(dir)))?;
+    Ok(final_dest)
+}
+
+/// 删除链接本身（符号链接/junction），绝不触碰目标。
+fn remove_link(path: &Path) -> Result<(), String> {
+    // Windows junction/symlink-to-dir 用 remove_dir 删链接本身；
+    // Unix 符号链接用 remove_file。两边都试，先 remove_dir 后 remove_file。
+    #[cfg(windows)]
+    {
+        std::fs::remove_dir(path)
+            .or_else(|_| std::fs::remove_file(path))
+            .map_err(|e| format!("删除链接失败 {}：{e}", path_str(path)))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_file(path)
+            .or_else(|_| std::fs::remove_dir(path))
+            .map_err(|e| format!("删除链接失败 {}：{e}", path_str(path)))
+    }
+}
+
+/// 创建目录链接：Windows 优先 junction（免管理员，mklink /J 参数数组），
+/// 失败回退符号链接；非 Windows 符号链接。
+fn create_dir_link(link: &Path, target: &Path) -> Result<String, String> {
+    if let Some(parent) = link.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        let link_str = path_str(link);
+        let target_str = path_str(target);
+        let (success, text) = run_capture_timeout_status(
+            "cmd",
+            &["/C", "mklink", "/J", &link_str, &target_str],
+            15,
+        )
+        .unwrap_or((false, String::new()));
+        if success && link.exists() {
+            return Ok("junction".into());
+        }
+        std::os::windows::fs::symlink_dir(target, link).map_err(|e| {
+            format!("创建 junction/符号链接失败（{e}；mklink 输出：{}）", text.trim())
+        })?;
+        Ok("符号链接".into())
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(target, link)
+            .map_err(|e| format!("创建符号链接失败：{e}"))?;
+        Ok("符号链接".into())
+    }
+}
+
+/// 把候选技能目录落到目标位置。existing 处理：skip 跳过 / overwrite 备份后替换。
+/// 返回说明文案；Err 时目标保持原样（备份已做则在文案中说明）。
+fn distribute_one(
+    app_data: &Path,
+    candidate_dir: &Path,
+    store_dir: &Path,
+    target: &Path,
+    name: &str,
+    tag: &str,
+    mode: &str,
+    conflict: &str,
+) -> Result<String, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if conflict == "skip" {
+            return Ok(format!("跳过（已存在）：{}", path_str(target)));
+        }
+        if meta.file_type().is_symlink() {
+            remove_link(target)?;
+        } else {
+            let backup = move_to_backup(app_data, target, name, tag)?;
+            let _ = backup;
+        }
+    }
+    if mode == "link" {
+        match create_dir_link(target, store_dir) {
+            Ok(kind) => Ok(format!("已链接（{kind}）：{}", path_str(target))),
+            Err(e) => {
+                // 链接失败回退复制，保证装上，并明示
+                copy_dir_recursive(candidate_dir, target)?;
+                Ok(format!("链接失败已改复制（{e}）：{}", path_str(target)))
+            }
+        }
+    } else {
+        copy_dir_recursive(candidate_dir, target)?;
+        Ok(format!("已复制：{}", path_str(target)))
+    }
+}
+
+/// 刷新 PilotDock 技能仓库副本（链接目标与更新基准）。旧副本先备份。
+fn refresh_store(
+    app_data: &Path,
+    candidate_dir: &Path,
+    name: &str,
+    conflict: &str,
+) -> Result<PathBuf, String> {
+    let store_dir = app_data.join("skills-store").join(name);
+    if store_dir.exists() {
+        if conflict == "skip" {
+            return Ok(store_dir);
+        }
+        move_to_backup(app_data, &store_dir, name, "store")?;
+    }
+    let tmp = app_data.join("skills-store").join(format!(".{name}.tmp"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    copy_dir_recursive(candidate_dir, &tmp)?;
+    std::fs::rename(&tmp, &store_dir).map_err(|e| format!("写入技能仓库失败：{e}"))?;
+    Ok(store_dir)
+}
+
+pub fn install_skills(
+    preview_id: &str,
+    skill_names: &[String],
+    tool_keys: &[String],
+    mode: &str,
+    conflict: &str,
+) -> Result<String, String> {
+    validate_preview_id(preview_id)?;
+    if skill_names.is_empty() {
+        return Err("请至少选择一个技能".into());
+    }
+    if tool_keys.is_empty() {
+        return Err("请至少选择一个目标工具".into());
+    }
+    if !matches!(mode, "link" | "copy") {
+        return Err(format!("未知分发方式：{mode}"));
+    }
+    if !matches!(conflict, "overwrite" | "skip") {
+        return Err(format!("未知冲突处理：{conflict}"));
+    }
+    let home = home_dir();
+    let app_data = app_data_dir();
+    let staging_dir = staging_root(&app_data).join(preview_id);
+    let meta: StagingMeta = std::fs::read_to_string(staging_dir.join("meta.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .ok_or("预览已失效（暂存不存在），请重新预览安装")?;
+    let content = staging_dir.join("content");
+    let candidates = discover_candidates(&content, &meta.subdir);
+    // 目标去重：Codex 与「通用」同为 ~/.agents/skills，只写一次
+    let mut targets: Vec<(&SkillToolDef, PathBuf)> = Vec::new();
+    for key in tool_keys {
+        let def = skill_tool_def(key).ok_or_else(|| format!("未知工具：{key}"))?;
+        let dir = rel_join(&home, def.install_dir);
+        if !targets.iter().any(|(_, d)| norm_key(d) == norm_key(&dir)) {
+            targets.push((def, dir));
+        }
+    }
+    let mut manifest = load_manifest(&app_data);
+    let mut lines: Vec<String> = Vec::new();
+    for name in skill_names {
+        validate_skill_name(name)?;
+        let candidate = candidates
+            .iter()
+            .find(|c| &c.name == name)
+            .ok_or_else(|| format!("预览中没有技能：{name}"))?;
+        if !candidate.valid {
+            return Err(format!("技能 {name} 校验未通过：{}", candidate.error));
+        }
+        let candidate_dir = if candidate.subdir == "." {
+            content.clone()
+        } else {
+            rel_join(&content, &candidate.subdir)
+        };
+        let store_dir = refresh_store(&app_data, &candidate_dir, name, conflict)?;
+        for (def, dir) in &targets {
+            let target = dir.join(name);
+            let line = distribute_one(
+                &app_data, &candidate_dir, &store_dir, &target, name, def.key, mode, conflict,
+            )?;
+            lines.push(format!("{name} → {}：{line}", def.label));
+        }
+        let (hash, _) = dir_fingerprint(&candidate_dir);
+        let now = now_str();
+        let installed_at = manifest
+            .entries
+            .iter()
+            .find(|e| &e.name == name)
+            .map(|e| e.installed_at.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| now.clone());
+        manifest.entries.retain(|e| &e.name != name);
+        manifest.entries.push(ManifestEntry {
+            name: name.clone(),
+            source_kind: meta.kind.clone(),
+            source: if meta.kind == "github" {
+                meta.source_label.clone()
+            } else {
+                meta.source_input.clone()
+            },
+            git_ref: meta.git_ref.clone(),
+            subdir: candidate.subdir.clone(),
+            commit: meta.commit.clone(),
+            hash,
+            targets: tool_keys.to_vec(),
+            mode: mode.to_string(),
+            installed_at,
+            updated_at: now,
+        });
+    }
+    manifest.version = 1;
+    save_manifest(&app_data, &manifest)?;
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    let summary = lines.join("\n");
+    log_history("安装技能", &format!("{}（{}）\n{summary}", skill_names.join(", "), meta.source_label));
+    Ok(format!("安装完成：{}\n{summary}", skill_names.join(", ")))
+}
+
+// ---------- 删除 ----------
+
+/// 校验待删路径确为已知 skills 根下的直接子目录（或拒绝 .system/黑名单/越界）。
+fn validate_deletable_skill_path(home: &Path, path: &Path) -> Result<(), String> {
+    let path_s = path_str(path);
+    if is_protected_skill_path(&path_s) {
+        return Err(format!("内置技能（.system）不可删除：{path_s}"));
+    }
+    if !is_deletable(&path_s, &path_str(home)) {
+        return Err(format!("安全黑名单拒绝删除：{path_s}"));
+    }
+    let parent = path.parent().ok_or_else(|| format!("路径无效：{path_s}"))?;
+    let parent_key = norm_key(parent);
+    let known = SKILL_ROOTS
+        .iter()
+        .any(|root| norm_key(&rel_join(home, root.rel_dir)) == parent_key);
+    if !known {
+        return Err(format!(
+            "拒绝删除：不在已知工具 skills 目录下（{path_s}）"
+        ));
+    }
+    Ok(())
+}
+
+pub fn delete_skill(name: &str, paths: &[String], use_trash: bool) -> Result<String, String> {
+    if paths.is_empty() {
+        return Err("没有要删除的位置".into());
+    }
+    let home = home_dir();
+    let app_data = app_data_dir();
+    // 先全部校验再动手，避免删一半才发现有非法路径
+    let mut targets: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        let path = PathBuf::from(p);
+        validate_deletable_skill_path(&home, &path)?;
+        // 名称核对：目录名或 frontmatter name 任一与目标技能一致
+        let dir_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let fm_name = std::fs::read_to_string(path.join("SKILL.md"))
+            .map(|t| parse_skill_frontmatter(&t).0.name)
+            .unwrap_or_default();
+        if dir_name != name && fm_name != name {
+            return Err(format!("拒绝删除：{p} 与技能 {name} 不匹配"));
+        }
+        targets.push(path);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for path in &targets {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("路径不存在 {}：{e}", path_str(path)))?;
+        if meta.file_type().is_symlink() {
+            remove_link(path)?;
+            lines.push(format!("已删除链接（目标未动）：{}", path_str(path)));
+        } else if use_trash {
+            trash::delete(path).map_err(|e| format!("移入回收站失败 {}：{e}", path_str(path)))?;
+            lines.push(format!("已移入回收站：{}", path_str(path)));
+        } else {
+            std::fs::remove_dir_all(path)
+                .map_err(|e| format!("删除失败 {}：{e}", path_str(path)))?;
+            lines.push(format!("已删除：{}", path_str(path)));
+        }
+    }
+    // 全部位置删完后清理清单与仓库副本（仓库移入备份，不直接删）
+    let scan = scan_skills_in(&home, &app_data);
+    let remaining = scan
+        .skills
+        .iter()
+        .find(|s| s.name == name)
+        .map(|s| s.locations.iter().filter(|l| l.kind != "system").count())
+        .unwrap_or(0);
+    if remaining == 0 {
+        let mut manifest = load_manifest(&app_data);
+        if manifest.entries.iter().any(|e| e.name == name) {
+            manifest.entries.retain(|e| e.name != name);
+            save_manifest(&app_data, &manifest)?;
+            lines.push("已移除 PilotDock 安装清单记录".into());
+        }
+        let store_dir = app_data.join("skills-store").join(name);
+        if store_dir.exists() {
+            let backup = move_to_backup(&app_data, &store_dir, name, "store")?;
+            lines.push(format!("仓库副本已移入备份：{}", path_str(&backup)));
+        }
+    }
+    let summary = lines.join("\n");
+    log_history("删除技能", &format!("{name}\n{summary}"));
+    Ok(format!("已删除技能 {name}：\n{summary}"))
+}
+
+// ---------- 更新检查与更新 ----------
+
+/// 把来源字符串解析为可 clone 的 https URL（owner/repo、https、git@github.com: 转换）。
+fn source_clone_url(source: &str) -> Result<String, String> {
+    let s = source.trim();
+    if let Some(rest) = s.strip_prefix("git@github.com:") {
+        return resolve_github_source(rest.trim_end_matches(".git")).map(|(u, _)| u);
+    }
+    if s.starts_with("git@") || s.starts_with("ssh://") {
+        return Err("来源为 SSH 地址，PilotDock 仅支持 https 检查更新".into());
+    }
+    resolve_github_source(s).map(|(u, _)| u)
+}
+
+fn ls_remote_commit(clone_url: &str, git_ref: &str) -> Result<String, String> {
+    let refspec = if git_ref.is_empty() {
+        "HEAD".to_string()
+    } else {
+        format!("refs/heads/{git_ref}")
+    };
+    let text = run_git(
+        &["ls-remote", clone_url, &refspec],
+        GIT_LS_REMOTE_TIMEOUT_SECS,
+    )?;
+    let commit = parse_ls_remote(&text);
+    if commit.is_empty() && !git_ref.is_empty() {
+        // 可能是标签
+        let text = run_git(
+            &["ls-remote", clone_url, &format!("refs/tags/{git_ref}")],
+            GIT_LS_REMOTE_TIMEOUT_SECS,
+        )?;
+        let commit = parse_ls_remote(&text);
+        if !commit.is_empty() {
+            return Ok(commit);
+        }
+    }
+    if commit.is_empty() {
+        return Err("远程仓库未返回 commit（分支不存在或仓库为空）".into());
+    }
+    Ok(commit)
+}
+
+pub fn check_skill_updates() -> Vec<SkillUpdateInfo> {
+    let home = home_dir();
+    let app_data = app_data_dir();
+    let scan = scan_skills_in(&home, &app_data);
+    let manifest = load_manifest(&app_data);
+    // 同一来源只 clone 一次（无 commit 记录时靠内容指纹比对）
+    let mut clone_cache: HashMap<String, Result<(PathBuf, String), String>> = HashMap::new();
+    let mut out: Vec<SkillUpdateInfo> = Vec::new();
+    for skill in &scan.skills {
+        if skill.system_only {
+            continue;
+        }
+        let mut info = SkillUpdateInfo {
+            name: skill.name.clone(),
+            status: "unknown".into(),
+            current: String::new(),
+            latest: String::new(),
+            source_label: skill.source.label.clone(),
+            detail: String::new(),
+            checked_at: now_str(),
+        };
+        let entry = manifest.entries.iter().find(|e| e.name == skill.name);
+        let is_local_source = entry
+            .map(|e| e.source_kind == "local" || e.source_kind == "zip")
+            .unwrap_or(false);
+        if skill.source.kind == "local" && entry.is_none() {
+            info.detail = "无来源记录（非 PilotDock/skills CLI 安装且无 .git），无法检测更新".into();
+            out.push(info);
+            continue;
+        }
+        if is_local_source {
+            let source_path = entry.map(|e| e.source.clone()).unwrap_or_default();
+            match local_source_candidate_hash(&app_data, &source_path, &skill.name) {
+                Ok(latest_hash) => {
+                    let current_hash = skill
+                        .locations
+                        .iter()
+                        .find(|l| l.kind != "system")
+                        .map(|l| l.hash.clone())
+                        .unwrap_or_default();
+                    info.current = format!("指纹 {}", &current_hash[..current_hash.len().min(8)]);
+                    info.latest = format!("指纹 {}", &latest_hash[..latest_hash.len().min(8)]);
+                    if current_hash == latest_hash {
+                        info.status = "latest".into();
+                        info.detail = "与本地来源内容一致".into();
+                    } else {
+                        info.status = "update".into();
+                        info.detail = "本地来源内容已变化，可一键更新".into();
+                    }
+                }
+                Err(e) => {
+                    info.status = "error".into();
+                    info.detail = e;
+                }
+            }
+            out.push(info);
+            continue;
+        }
+        // GitHub / git 来源
+        let clone_url = match source_clone_url(&skill.source.source) {
+            Ok(u) => u,
+            Err(e) => {
+                info.status = "unknown".into();
+                info.detail = e;
+                out.push(info);
+                continue;
+            }
+        };
+        let known_commit = entry.map(|e| e.commit.clone()).unwrap_or_default();
+        if !known_commit.is_empty() {
+            info.current = short_commit(&known_commit);
+            match ls_remote_commit(&clone_url, &skill.source.git_ref) {
+                Ok(latest) => {
+                    info.latest = short_commit(&latest);
+                    match commits_equal(&known_commit, &latest) {
+                        Some(true) => {
+                            info.status = "latest".into();
+                            info.detail = "已是远程最新 commit".into();
+                        }
+                        Some(false) => {
+                            info.status = "update".into();
+                            info.detail = "远程有新 commit，可一键更新".into();
+                        }
+                        None => {
+                            info.status = "unknown".into();
+                            info.detail = "当前 commit 未知".into();
+                        }
+                    }
+                }
+                Err(e) => {
+                    info.status = "error".into();
+                    info.detail = e;
+                }
+            }
+            out.push(info);
+            continue;
+        }
+        // 无 commit 记录（全局锁/.git 来源）：浅克隆后比内容指纹
+        let cache_key = format!("{clone_url}#{}", skill.source.git_ref);
+        let cloned = clone_cache.entry(cache_key).or_insert_with(|| {
+            let dest = staging_root(&app_data).join(format!("check-{}", new_preview_id()));
+            let content = dest.join("content");
+            let _ = std::fs::create_dir_all(&dest);
+            match git_clone(&clone_url, &skill.source.git_ref, &content) {
+                Ok(commit) => Ok((content, commit)),
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&dest);
+                    Err(e)
+                }
+            }
+        });
+        match cloned {
+            Ok((content, commit)) => {
+                let candidates = discover_candidates(content, "");
+                match candidates.iter().find(|c| c.name == skill.name) {
+                    Some(candidate) => {
+                        let dir = if candidate.subdir == "." {
+                            content.clone()
+                        } else {
+                            rel_join(content, &candidate.subdir)
+                        };
+                        let (latest_hash, _) = dir_fingerprint(&dir);
+                        let current_hash = skill
+                            .locations
+                            .iter()
+                            .find(|l| l.kind != "system")
+                            .map(|l| l.hash.clone())
+                            .unwrap_or_default();
+                        info.current = format!("指纹 {}", &current_hash[..current_hash.len().min(8)]);
+                        info.latest = format!(
+                            "{} · 指纹 {}",
+                            short_commit(commit),
+                            &latest_hash[..latest_hash.len().min(8)]
+                        );
+                        if current_hash == latest_hash {
+                            info.status = "latest".into();
+                            info.detail = "与远程内容一致".into();
+                        } else {
+                            info.status = "update".into();
+                            info.detail = "远程内容与本机不一致，可一键更新".into();
+                        }
+                    }
+                    None => {
+                        info.status = "error".into();
+                        info.detail = "远程仓库中未找到同名技能".into();
+                    }
+                }
+            }
+            Err(e) => {
+                info.status = "error".into();
+                info.detail = e.clone();
+            }
+        }
+        out.push(info);
+    }
+    // 清理检查用暂存
+    for (_, cloned) in clone_cache {
+        if let Ok((content, _)) = cloned {
+            if let Some(parent) = content.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+    out
+}
+
+fn local_source_candidate_hash(
+    app_data: &Path,
+    source_path: &str,
+    name: &str,
+) -> Result<String, String> {
+    let path = PathBuf::from(source_path);
+    if !path.exists() {
+        return Err(format!("本地来源路径已不存在：{source_path}"));
+    }
+    let (preview_id, _meta, content) = create_staging(app_data, "local", source_path, "", "")?;
+    let candidates = discover_candidates(&content, "");
+    let result = candidates
+        .iter()
+        .find(|c| c.name == name)
+        .map(|c| {
+            let dir = if c.subdir == "." { content.clone() } else { rel_join(&content, &c.subdir) };
+            dir_fingerprint(&dir).0
+        })
+        .ok_or_else(|| "本地来源中未找到同名技能".to_string());
+    let _ = std::fs::remove_dir_all(staging_root(app_data).join(&preview_id));
+    result
+}
+
+pub fn update_skill(name: &str) -> Result<String, String> {
+    let home = home_dir();
+    let app_data = app_data_dir();
+    let scan = scan_skills_in(&home, &app_data);
+    let skill = scan
+        .skills
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| format!("未找到技能：{name}"))?;
+    if skill.system_only {
+        return Err("内置技能（.system）不可更新".into());
+    }
+    let mut manifest = load_manifest(&app_data);
+    let entry = manifest.entries.iter().find(|e| e.name == name).cloned();
+    // 重新暂存来源
+    let (kind, source, git_ref, subdir) = match &entry {
+        Some(e) if e.source_kind == "local" || e.source_kind == "zip" => {
+            (e.source_kind.clone(), e.source.clone(), String::new(), String::new())
+        }
+        Some(e) => (
+            "github".to_string(),
+            e.source.clone(),
+            e.git_ref.clone(),
+            String::new(),
+        ),
+        None => {
+            if skill.source.kind == "local" {
+                return Err("该技能无来源记录，无法自动更新；可重新通过 GitHub/本地安装覆盖".into());
+            }
+            (
+                "github".to_string(),
+                skill.source.source.clone(),
+                skill.source.git_ref.clone(),
+                String::new(),
+            )
+        }
+    };
+    let (preview_id, meta, content) = create_staging(&app_data, &kind, &source, &git_ref, &subdir)?;
+    let staging_dir = staging_root(&app_data).join(&preview_id);
+    let result = (|| -> Result<String, String> {
+        let candidates = discover_candidates(&content, "");
+        let candidate = candidates
+            .iter()
+            .find(|c| c.name == name)
+            .ok_or_else(|| "来源中未找到同名技能，更新中止（本机未改动）".to_string())?;
+        if !candidate.valid {
+            return Err(format!("新版技能校验未通过：{}，更新中止", candidate.error));
+        }
+        let candidate_dir = if candidate.subdir == "." {
+            content.clone()
+        } else {
+            rel_join(&content, &candidate.subdir)
+        };
+        let mut lines: Vec<String> = Vec::new();
+        // 仓库副本先备份再替换：链接位置自动指向新版
+        let store_dir = refresh_store(&app_data, &candidate_dir, name, "overwrite")?;
+        lines.push(format!("仓库副本已更新（旧版已备份）：{}", path_str(&store_dir)));
+        // 同步真实副本位置；外部链接跳过并明示
+        for location in &skill.locations {
+            if location.kind == "system" {
+                continue;
+            }
+            let path = PathBuf::from(&location.path);
+            if location.kind == "link" {
+                let canonical = std::fs::canonicalize(&path).unwrap_or_default();
+                if norm_key(&canonical) == norm_key(&store_dir) {
+                    lines.push(format!("链接已自动生效：{}", location.path));
+                } else {
+                    lines.push(format!(
+                        "跳过外部链接（指向 {}）：{}",
+                        location.link_target, location.path
+                    ));
+                }
+            } else {
+                let backup = move_to_backup(&app_data, &path, name, &location.owner_key)?;
+                copy_dir_recursive(&candidate_dir, &path)?;
+                lines.push(format!(
+                    "副本已同步：{}（旧版备份 {}）",
+                    location.path,
+                    path_str(&backup)
+                ));
+            }
+        }
+        let (hash, _) = dir_fingerprint(&candidate_dir);
+        let now = now_str();
+        let targets = entry
+            .as_ref()
+            .map(|e| e.targets.clone())
+            .unwrap_or_else(|| {
+                skill.locations.iter().map(|l| l.owner_key.clone()).collect()
+            });
+        let mode = entry
+            .as_ref()
+            .map(|e| e.mode.clone())
+            .unwrap_or_else(|| {
+                if skill.locations.iter().any(|l| l.kind == "link") {
+                    "link".into()
+                } else {
+                    "copy".into()
+                }
+            });
+        let installed_at = entry
+            .as_ref()
+            .map(|e| e.installed_at.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| now.clone());
+        manifest.entries.retain(|e| e.name != name);
+        manifest.entries.push(ManifestEntry {
+            name: name.to_string(),
+            source_kind: meta.kind.clone(),
+            source: if meta.kind == "github" {
+                meta.source_label.clone()
+            } else {
+                meta.source_input.clone()
+            },
+            git_ref: meta.git_ref.clone(),
+            subdir: candidate.subdir.clone(),
+            commit: meta.commit.clone(),
+            hash,
+            targets,
+            mode,
+            installed_at,
+            updated_at: now,
+        });
+        manifest.version = 1;
+        save_manifest(&app_data, &manifest)?;
+        Ok(lines.join("\n"))
+    })();
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    let summary = result?;
+    log_history("更新技能", &format!("{name}\n{summary}"));
+    Ok(format!("技能 {name} 已更新：\n{summary}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pilotdock-skills-test-{tag}-{}-{}",
+            std::process::id(),
+            chrono::Local::now().format("%H%M%S%f")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_skill(dir: &Path, name: &str, desc: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\n# {name}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn scan_aggregates_tools_system_and_lock() {
+        let root = temp_root("scan");
+        let home = root.join("home");
+        let app_data = root.join("appdata");
+        write_skill(&home.join(".claude/skills/pdf"), "pdf", "PDF 工具");
+        write_skill(&home.join(".agents/skills/web"), "web", "网络搜索");
+        write_skill(&home.join(".codex/skills/.system/builtin"), "builtin", "内置");
+        write_skill(&home.join(".qwen/skills/pdf"), "pdf", "PDF 工具旧版");
+        std::fs::write(
+            home.join(".agents/.skill-lock.json"),
+            r#"{"skills":{"web":{"source":"foo/bar","ref":"main"}}}"#,
+        )
+        .unwrap();
+        let scan = scan_skills_in(&home, &app_data);
+        assert_eq!(scan.skills.len(), 3);
+        let pdf = scan.skills.iter().find(|s| s.name == "pdf").unwrap();
+        assert_eq!(pdf.locations.len(), 2);
+        assert!(pdf.copies_inconsistent, "描述不同应指纹不一致");
+        assert!(pdf.tool_keys.contains(&"claude".to_string()));
+        assert!(pdf.tool_keys.contains(&"qwen".to_string()));
+        let web = scan.skills.iter().find(|s| s.name == "web").unwrap();
+        assert_eq!(web.source.kind, "lock");
+        // 通用目录推导徽标
+        for key in ["agents", "codex", "cursor", "copilot", "qwen"] {
+            assert!(web.tool_keys.contains(&key.to_string()), "缺徽标 {key}");
+        }
+        let builtin = scan.skills.iter().find(|s| s.name == "builtin").unwrap();
+        assert!(builtin.system_only);
+        assert!(!builtin.locations[0].deletable);
+        // 工具检测与计数：通用只计一次，codex 自有含 .system
+        let agents = scan.tools.iter().find(|t| t.key == "agents").unwrap();
+        assert_eq!(agents.own_count, 1);
+        let codex = scan.tools.iter().find(|t| t.key == "codex").unwrap();
+        assert_eq!(codex.own_count, 1);
+        assert_eq!(codex.shared_count, 1);
+        let cursor = scan.tools.iter().find(|t| t.key == "cursor").unwrap();
+        assert!(!cursor.detected || cursor.detect_detail.contains("命令"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_slip_rejected_and_normal_zip_extracts() {
+        let root = temp_root("zip");
+        let make_zip = |path: &Path, entries: &[(&str, &str)]| {
+            let file = std::fs::File::create(path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, body) in entries {
+                writer.start_file(*name, opts).unwrap();
+                use std::io::Write;
+                writer.write_all(body.as_bytes()).unwrap();
+            }
+            writer.finish().unwrap();
+        };
+        let evil = root.join("evil.zip");
+        make_zip(&evil, &[("../evil.txt", "x")]);
+        assert!(extract_zip(&evil, &root.join("out-evil")).is_err());
+        assert!(!root.join("evil.txt").exists());
+        let good = root.join("good.zip");
+        make_zip(
+            &good,
+            &[("pdf/SKILL.md", "---\nname: pdf\ndescription: d\n---\n")],
+        );
+        extract_zip(&good, &root.join("out-good")).unwrap();
+        assert!(root.join("out-good/pdf/SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_path_validation() {
+        let root = temp_root("validate");
+        let home = root.join("home");
+        assert!(validate_deletable_skill_path(&home, &home.join(".claude/skills/pdf")).is_ok());
+        assert!(validate_deletable_skill_path(&home, &home.join(".codex/skills/.system/pdf")).is_err());
+        assert!(validate_deletable_skill_path(&home, &home.join("Documents/pdf")).is_err());
+        assert!(validate_deletable_skill_path(&home, &home.join(".claude/skills")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 全流程：本地安装（链接+复制）→ 冲突跳过/覆盖备份 → 更新 → 删除链接只删链接。
+    /// 依赖环境变量指向临时目录，单测试内串行执行避免并行竞态。
+    #[test]
+    fn install_update_delete_flow() {
+        let root = temp_root("flow");
+        let home = root.join("home");
+        let appdata = root.join("appdata");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("HOME", &home);
+        std::env::set_var("APPDATA", &appdata);
+        let app_data = app_data_dir();
+
+        // 来源：含两个技能的本地仓库式文件夹
+        let source = root.join("repo");
+        write_skill(&source.join("skills/pdf"), "pdf", "PDF 工具 v1");
+        write_skill(&source.join("skills/web"), "web", "网络搜索");
+        let preview = preview_skill_install("local", &path_str(&source), "", "").unwrap();
+        assert_eq!(preview.candidates.len(), 2);
+        let summary = install_skills(
+            &preview.preview_id,
+            &["pdf".to_string()],
+            &["claude".to_string(), "agents".to_string(), "codex".to_string()],
+            "link",
+            "overwrite",
+        )
+        .unwrap();
+        assert!(summary.contains("安装完成"));
+        // claude 与 agents 两处链接（codex 与 agents 同目录去重）
+        assert!(home.join(".claude/skills/pdf/SKILL.md").is_file());
+        assert!(home.join(".agents/skills/pdf/SKILL.md").is_file());
+        assert!(app_data.join("skills-store/pdf/SKILL.md").is_file());
+        let manifest = load_manifest(&app_data);
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].mode, "link");
+        let scan = scan_skills_in(&home, &app_data);
+        let pdf = scan.skills.iter().find(|s| s.name == "pdf").unwrap();
+        assert!(pdf.linked_same_source);
+        assert_eq!(pdf.source.kind, "manifest");
+
+        // 冲突跳过：已存在时不覆盖
+        let preview2 = preview_skill_install("local", &path_str(&source), "", "").unwrap();
+        assert!(preview2.conflicts.contains_key("pdf"));
+        let summary = install_skills(
+            &preview2.preview_id,
+            &["pdf".to_string()],
+            &["claude".to_string()],
+            "copy",
+            "skip",
+        )
+        .unwrap();
+        assert!(summary.contains("跳过"));
+
+        // 来源更新后一键更新：链接自动生效
+        write_skill(&source.join("skills/pdf"), "pdf", "PDF 工具 v2");
+        let updates = check_skill_updates();
+        let pdf_update = updates.iter().find(|u| u.name == "pdf").unwrap();
+        assert_eq!(pdf_update.status, "update");
+        let summary = update_skill("pdf").unwrap();
+        assert!(summary.contains("已更新"));
+        let content = std::fs::read_to_string(home.join(".claude/skills/pdf/SKILL.md")).unwrap();
+        assert!(content.contains("v2"), "链接应指向新版: {content}");
+        let updates = check_skill_updates();
+        assert_eq!(updates.iter().find(|u| u.name == "pdf").unwrap().status, "latest");
+
+        // 删除单工具链接：只删链接，仓库与另一处链接保留
+        let claude_path = path_str(&home.join(".claude/skills/pdf"));
+        let summary = delete_skill("pdf", &[claude_path], true).unwrap();
+        assert!(summary.contains("只删链接") || summary.contains("已删除链接"));
+        assert!(!home.join(".claude/skills/pdf").exists());
+        assert!(home.join(".agents/skills/pdf/SKILL.md").is_file());
+        assert!(app_data.join("skills-store/pdf/SKILL.md").is_file());
+
+        // 删除全部：清单移除、仓库进备份
+        let agents_path = path_str(&home.join(".agents/skills/pdf"));
+        delete_skill("pdf", &[agents_path], true).unwrap();
+        assert!(load_manifest(&app_data).entries.is_empty());
+        assert!(!app_data.join("skills-store/pdf").exists());
+        assert!(app_data.join("skills-backups").exists());
+
+        // .system 删除被拒
+        write_skill(&home.join(".codex/skills/.system/builtin"), "builtin", "内置");
+        let sys_path = path_str(&home.join(".codex/skills/.system/builtin"));
+        assert!(delete_skill("builtin", &[sys_path], true).is_err());
+        assert!(home.join(".codex/skills/.system/builtin/SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

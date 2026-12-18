@@ -57,7 +57,7 @@ pub fn subprocess_creation_flags() -> u32 {
 }
 
 /// 全仓唯一的子进程构造入口：所有 spawn 必须走这里，保证无感（不闪窗）。
-fn quiet_command(program: &str) -> Command {
+pub(crate) fn quiet_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -141,9 +141,12 @@ fn run_capture_timeout(program: &str, args: &[&str], timeout_secs: u64) -> Resul
 }
 
 /// 同上，但同时返回退出是否成功（Add-AppxPackage 等需区分成败的场景）。
-fn run_capture_timeout_status(program: &str, args: &[&str], timeout_secs: u64) -> Result<(bool, String), String> {
+pub(crate) fn run_capture_timeout_status(program: &str, args: &[&str], timeout_secs: u64) -> Result<(bool, String), String> {
     use std::io::Read;
     let mut child = quiet_command(program).args(args)
+        // git 等工具禁止交互式凭据提示：无控制台时提示会挂起直到超时
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn().map_err(|e| format!("无法运行 {program}：{e}"))?;
@@ -200,7 +203,7 @@ pub fn parse_which_output(text: &str, exists: impl Fn(&str) -> bool) -> String {
     String::new()
 }
 
-fn which(cmd: &str) -> String {
+pub(crate) fn which(cmd: &str) -> String {
     let finder = if cfg!(windows) { "where" } else { "which" };
     let Ok(out) = quiet_command(finder).arg(cmd).output() else {
         return String::new();
@@ -1182,7 +1185,7 @@ mod win_env {
 
 // ---------------- 运行时详情（懒加载：点开卡片才检测） ----------------
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
         .map(PathBuf::from).unwrap_or_default()
 }
@@ -1978,7 +1981,7 @@ mod tests {
 // {v, saved_at, data} 信封存到应用数据目录 cache/ 下；重启后先显示
 // 缓存、手动或过期（>24h）才后台刷新。后端只做文件 IO 与名称白名单，
 // 信封校验（损坏/版本不兼容降级）在前端 cache.ts。
-const CACHE_NAMES: &[&str] = &["apps", "upgrades", "runtimes", "runtime-latest", "env-vars", "app-meta", "path-health", "runtime-details"];
+const CACHE_NAMES: &[&str] = &["apps", "upgrades", "runtimes", "runtime-latest", "env-vars", "app-meta", "path-health", "runtime-details", "skills", "skills-updates"];
 
 fn cache_file_in(dir: &Path, name: &str) -> Result<PathBuf, String> {
     if !CACHE_NAMES.contains(&name) {
