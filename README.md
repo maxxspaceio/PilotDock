@@ -3,7 +3,7 @@
 你的系统驾驶舱：已安装程序、开发环境、环境变量，一切尽在掌握。
 Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 
-## 功能（v0.1.8）
+## 功能（v0.1.9）
 
 ### 已安装程序
 - 注册表枚举 HKLM / HKCU 的 Uninstall 键 + WOW6432Node，并经 Get-AppxPackage 枚举 Store/UWP 应用（框架包过滤、系统签名包默认隐藏）：名称、版本、发布者、安装日期、预估大小、安装位置、卸载命令、图标路径、官网 URL；去重；系统组件/更新包默认隐藏，可在设置中显示。
@@ -19,6 +19,7 @@ Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 - 官方最新版检测：Adoptium API（Temurin LTS）、nodejs.org dist index（LTS）、endoflife.date（Python）、go.dev、static.rust-lang.org channel、Microsoft .NET releases index、Git for Windows GitHub Releases。标注来源；网络失败诚实报错。
 - 包管理（v0.1.8，Python/Node 详情抽屉）：已装库/全局包可添加（pip 支持版本约束如 `requests==2.32.0`、npm 支持 `@scope/name@版本`）、删除、更新到最新；可更新列表（`pip list --outdated` / `npm outdated -g`）逐行更新或全部更新入后台串行队列。包名/版本约束严格白名单校验、参数数组执行不拼 shell；删除 pip/setuptools/wheel/npm 等基础包额外警告；所有写操作确认后后台执行、Toast 通知、写历史日志，失败保留完整输出。
 - 更新源显示与切换（v0.1.8）：抽屉「目录与配置」页签顶部显著展示当前 pip index-url / npm registry 链接（可复制/打开，未配置标注官方默认源）；预设切换（pip：官方 PyPI/清华/阿里/腾讯/中科大；npm：官方/npmmirror/腾讯/华为）+ 自定义 URL（http/https 合法主机校验，不带凭据）+ 一键恢复官方源；切换前确认并备份原配置文件（同目录 `.bak-时间戳`），经 `pip config set` / `npm config set` 写入，环境变量覆盖配置时明确提示。
+- 部署环境/中间件（v0.1.9，开发环境页内分区）：MySQL、PostgreSQL、Redis、MongoDB、Nginx、Tomcat、Docker Desktop、RabbitMQ、Elasticsearch 九个中间件的安装/服务/端口检测（注册表+常见目录+命令版本+Windows 服务+默认端口监听多路交叉，端口标注占用进程），卡片徽标区分运行中/已安装未运行/未安装；检测结果落盘缓存、手动刷新服务状态。一键安装走核实过的 winget 包（`Oracle.MySQL`、`PostgreSQL.PostgreSQL`、`Redis.Redis` 为微软旧版 3.0.504 并标注、`MongoDB.Server`、`freenginx.nginx` 社区包并标注、`Docker.DockerDesktop`、`RabbitMQ.RabbitMQ` 需先装 Erlang、`Elastic.Elasticsearch`；Tomcat 无可靠 winget 包只给官网下载），确认后后台队列执行、装完复检，注意事项（Docker 需 WSL2/重启、MySQL 初始化等）安装前明示。服务启动/停止/重启（白名单校验+参数数组，权限不足提示管理员重启）；Docker 显示引擎状态。详情抽屉三页签（概览/配置/目录与日志）：定位 my.ini、postgresql.conf、redis.conf、mongod.cfg、nginx.conf、server.xml、daemon.json 等配置文件并只读展示关键项（端口/数据目录/绑定地址等，密码类脱敏），可打开配置文件/目录、复制路径；配置编辑本轮不开放。
 - 一键安装：经 winget 官方包 ID（`EclipseAdoptium.Temurin.21.JDK`、`Python.Python.3.13`、`OpenJS.NodeJS.LTS`、`GoLang.Go`、`Rustlang.Rustup`、`Microsoft.DotNet.SDK.9`、`Git.Git`），仅内置清单可装，用户点击才执行，展示输出，装完自动复检。winget 不可用时明确提示。
 
 ### 环境变量
