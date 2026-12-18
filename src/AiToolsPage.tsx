@@ -8,9 +8,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AI_PATH_KIND_LABELS, aiToolBadge, filterAiTools, formatBytes,
-  residualSelectedTotals, skillToolLabel, toggleResidualItem,
-  type AiPathItem, type AiToolDetail, type AiToolInfo,
-  type ResidualPreview, type ResidualSelection,
+  residualSelectedTotals, skillToolLabel, sortAiTools, toggleResidualItem,
+  type AiPathItem, type AiToolDetail, type AiToolInfo, type AiToolSort,
+  type AiToolUpdateInfo, type ResidualPreview, type ResidualSelection,
 } from "./lib";
 import { DEMO_AI_TOOL_DETAILS } from "./demo";
 import { formatScanTime } from "./cache";
@@ -46,6 +46,7 @@ async function copyText(text: string, toast: (m: string) => void) {
 
 const KINDS = ["全部", "IDE", "CLI", "插件"];
 const STATUSES = [
+  { key: "active", label: "已安装/残留" },
   { key: "all", label: "全部状态" },
   { key: "installed", label: "已安装" },
   { key: "config_only", label: "仅配置残留" },
@@ -61,7 +62,11 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
   const [query, setQuery] = useState("");
   const debouncedQuery = useDebounced(query);
   const [kind, setKind] = useState("全部");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<string>("active");
+  const [sort, setSort] = useState<AiToolSort>("size");
+  const [toolUpdates, setToolUpdates] = useState<Map<string, AiToolUpdateInfo>>(new Map());
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installTarget, setInstallTarget] = useState<{ tool: AiToolInfo; update: boolean } | null>(null);
   const [residualSelected, setResidualSelected] = useState<ReadonlySet<string>>(new Set());
   const [cleanTools, setCleanTools] = useState<AiToolInfo[] | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(() => {
@@ -73,9 +78,20 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
   useSearchShortcut(searchRef);
 
   const tools = useMemo(
-    () => filterAiTools(scanState.data?.tools ?? [], debouncedQuery, kind, false)
-      .filter((t) => statusFilter === "all" || t.status === statusFilter),
-    [scanState.data, debouncedQuery, kind, statusFilter],
+    () => sortAiTools(
+      filterAiTools(scanState.data?.tools ?? [], debouncedQuery, kind, false)
+        .filter((t) => statusFilter === "all"
+          || (statusFilter === "active" ? t.status !== "missing" : t.status === statusFilter)),
+      sort,
+    ),
+    [scanState.data, debouncedQuery, kind, statusFilter, sort],
+  );
+  const topOccupancy = useMemo(
+    () => [...(scanState.data?.tools ?? [])]
+      .filter((t) => t.status !== "missing" && t.total_size_bytes > 0)
+      .sort((a, b) => b.total_size_bytes - a.total_size_bytes)
+      .slice(0, 3),
+    [scanState.data],
   );
   const residualTools = (scanState.data?.tools ?? []).filter((t) => t.status === "config_only");
   const selectedResidualTools = residualTools.filter((t) => residualSelected.has(t.key));
@@ -93,6 +109,52 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
     } catch (e) { toast(String(e)); }
   };
 
+  const checkUpdates = async () => {
+    if (!isTauri) {
+      setToolUpdates(new Map([["qwen", {
+        key: "qwen", label: "Qwen Code", status: "update",
+        current: "0.9.1", latest: "0.11.1", detail: "npm 包 @qwen-code/qwen-code",
+      }]]));
+      toast("演示模式：已显示示例更新状态");
+      return;
+    }
+    setCheckingUpdates(true);
+    try {
+      const list = await invoke<AiToolUpdateInfo[]>("check_ai_tool_updates");
+      setToolUpdates(new Map(list.map((u) => [u.key, u])));
+      const count = list.filter((u) => u.status === "update").length;
+      toast(count > 0 ? `检查完成：${count} 个工具有新版` : "检查完成：已检测的工具均为最新（无 npm 包的工具无法比对）");
+    } catch (e) {
+      toast(`检查更新失败：${String(e)}`);
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const doInstall = () => {
+    if (!installTarget) return;
+    const { tool, update } = installTarget;
+    setInstallTarget(null);
+    if (!isTauri) {
+      toast(`演示模式：将${update ? "更新" : "安装"} ${tool.label}（${tool.install_hint}）`);
+      return;
+    }
+    const accepted = taskQueue.enqueue(
+      `ai-install:${tool.key}`,
+      `${update ? "更新" : "安装"} ${tool.label}`,
+      () => invoke<string>("install_ai_tool", { key: tool.key, update }),
+      (msg) => {
+        toast(msg);
+        historySlice.invalidate();
+        void aiToolsSlice.refresh().catch(() => {});
+      },
+      (error) => toast(`${update ? "更新" : "安装"}失败：${error}（详情见顶部「任务」）`),
+    );
+    toast(accepted
+      ? `已加入后台队列：${update ? "更新" : "安装"} ${tool.label}，可继续操作`
+      : "已在队列中，请勿重复点击");
+  };
+
   return (
     <div>
       <div className="flex flex-wrap items-center gap-3">
@@ -105,6 +167,9 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
           </p>
         </div>
         <div className="ml-auto flex flex-wrap gap-2">
+          <button className={btnGhost} disabled={checkingUpdates} onClick={() => void checkUpdates()}>
+            {checkingUpdates ? <><Spinner /> 检查中…</> : "检查工具更新"}
+          </button>
           <button className={btnGhost} disabled={scanState.loading} onClick={() => void refresh()}>
             {scanState.loading ? <><Spinner /> 检测中…</> : "重新检测"}
           </button>
@@ -115,6 +180,31 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
         任一强证据命中即「已安装」；只有配置目录时标注「仅配置残留」（可能已卸载），可清理（进回收站）；
         残留若近期仍有活动会特别提示，可能仍在使用，清理前请确认。
       </p>
+      {scanState.data && (topOccupancy.length > 0 || residualTools.length > 0) && (
+        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl bg-[#F8F9FF] px-3 py-2 text-[12px] text-[#434655]">
+          {topOccupancy.length > 0 && (
+            <span>
+              占用大户：
+              {topOccupancy.map((t, i) => (
+                <span key={t.key}>
+                  {i > 0 && "、"}
+                  <button className="font-medium text-[#185CE5] hover:underline"
+                    onClick={() => setSelectedKey(t.key)}>
+                    {t.label} {formatBytes(t.total_size_bytes)}
+                  </button>
+                </span>
+              ))}
+              （详情里可清理临时缓存）
+            </span>
+          )}
+          {residualTools.length > 0 && (
+            <button className="font-medium text-[#9A4D00] hover:underline"
+              onClick={() => setStatusFilter("config_only")}>
+              {residualTools.length} 个残留共约 {formatBytes(residualTools.reduce((sum, t) => sum + t.total_size_bytes, 0))}，可清理 →
+            </button>
+          )}
+        </div>
+      )}
       {scanState.error && (
         <div className="mt-3 rounded-xl bg-[#FFDAD6] p-3 text-[12px] text-[#93000A]" role="alert">
           检测失败：{scanState.error}（已保留上次结果）
@@ -144,6 +234,13 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
             </button>
           ))}
         </div>
+        <select className={inputCls} value={sort} aria-label="排序"
+          onChange={(e) => setSort(e.target.value as AiToolSort)}>
+          <option value="size">按占用</option>
+          <option value="name">按名称</option>
+          <option value="skills">按 Skills 数</option>
+          <option value="recent">按最近活动</option>
+        </select>
         <span className="text-[12px] text-[#434655]">显示 {tools.length} 个</span>
       </div>
 
@@ -169,6 +266,13 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
         </div>
       )}
 
+      {!scanState.data && (
+        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3" aria-hidden="true">
+          {[0, 1, 2, 3, 4, 5].map((i) => (
+            <div key={i} className="h-[132px] animate-pulse rounded-2xl bg-white ring-1 ring-[#C3C6D7]/60" />
+          ))}
+        </div>
+      )}
       <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
         {tools.map((tool) => {
           const badge = aiToolBadge(tool);
@@ -180,6 +284,11 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
                 <Badge tone="gray">{tool.kind}</Badge>
                 <Badge tone={badge.tone} dot={badge.dot}>{badge.label}</Badge>
                 {tool.running && <Badge tone="green">运行中</Badge>}
+                {toolUpdates.get(tool.key)?.status === "update" && (
+                  <Badge tone="amber">
+                    有新版 v{toolUpdates.get(tool.key)?.latest}
+                  </Badge>
+                )}
               </div>
               <p className="mt-1 text-[12px] text-[#434655]">
                 {tool.vendor}
@@ -190,8 +299,15 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
                 {tool.skills_key && <span> · Skills {tool.skills_count} 个</span>}
               </p>
               {tool.install_path && (
-                <p className="mono mt-1 truncate text-[11px] text-[#434655]" title={tool.install_path}>
-                  {tool.install_path}
+                <p className="mt-1 flex items-center gap-1.5 text-[11px] text-[#434655]">
+                  <span className="mono min-w-0 flex-1 truncate" title={tool.install_path}>
+                    {tool.install_path}
+                  </span>
+                  <button className="shrink-0 rounded px-1.5 py-0.5 font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+                    title="复制安装路径"
+                    onClick={() => void copyText(tool.install_path, toast)}>
+                    复制
+                  </button>
                 </p>
               )}
               {tool.detect_detail.length > 0 && (
@@ -237,6 +353,19 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
                     查看 Skills（{tool.skills_count}）
                   </button>
                 )}
+                {tool.status === "missing" && tool.can_install && (
+                  <button className={btnPrimary + " px-3 py-1.5 text-[12px]"}
+                    onClick={() => setInstallTarget({ tool, update: false })}>
+                    一键安装
+                  </button>
+                )}
+                {tool.status === "installed" && tool.can_install
+                  && toolUpdates.get(tool.key)?.status === "update" && (
+                  <button className={btnPrimary + " px-3 py-1.5 text-[12px]"}
+                    onClick={() => setInstallTarget({ tool, update: true })}>
+                    更新到 v{toolUpdates.get(tool.key)?.latest}
+                  </button>
+                )}
                 {tool.status === "missing" && tool.official_url && (
                   <button className={btnGhost + " px-3 py-1.5 text-[12px]"}
                     onClick={() => void openExternal(tool.official_url, toast)}>官网</button>
@@ -257,6 +386,26 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
           onClose={() => setSelectedKey(null)}
           onCleanResidual={() => setCleanTools([selected])}
           onGoSkills={() => { setSelectedKey(null); goSkills(selected.skills_key); }} />
+      )}
+      {installTarget && (
+        <ConfirmDialog
+          title={`${installTarget.update ? "更新" : "安装"} ${installTarget.tool.label}`}
+          confirmLabel={`确认${installTarget.update ? "更新" : "安装"}（后台执行）`}
+          body={<>
+            <p>
+              将执行核实过的官方命令：
+              <span className="mono block mt-1 break-all text-[12px]">
+                {installTarget.update
+                  ? installTarget.tool.install_hint.replace("npm install -g ", "npm install -g ").replace(/(@[\w-]+\/[\w-]+|[\w-]+)$/, "$1@latest")
+                  : installTarget.tool.install_hint}
+              </span>
+            </p>
+            <p className="mt-2">
+              后台队列执行不锁界面，可能需要几分钟；完成后自动重新检测。
+              {installTarget.tool.key === "copilot" && "winget 安装可能弹 UAC 确认。"}
+            </p>
+          </>}
+          onCancel={() => setInstallTarget(null)} onConfirm={doInstall} />
       )}
       {cleanTools && (
         <ResidualCleanDialog tools={cleanTools} toast={toast}
@@ -290,6 +439,8 @@ function AiToolDrawer({ tool, toast, useTrash, onClose, onGoSkills, onCleanResid
   const [error, setError] = useState("");
   const [cleanTargets, setCleanTargets] = useState<AiPathItem[] | null>(null);
   const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [savingMd, setSavingMd] = useState(false);
 
   const loadDetail = async () => {
     if (!isTauri) {
@@ -346,8 +497,9 @@ function AiToolDrawer({ tool, toast, useTrash, onClose, onGoSkills, onCleanResid
   };
 
   const doPreview = async (item: AiPathItem) => {
+    setEditing(null);
     if (!isTauri) {
-      setPreview({ path: item.path, text: "（演示模式：真实模式将只读预览，密钥类内容脱敏、超长截断）" });
+      setPreview({ path: item.path, text: "# 全局指令\n\n（演示模式：真实模式将只读预览，密钥类内容脱敏、超长截断；md 文件可切换应用内编辑）" });
       return;
     }
     try {
@@ -355,6 +507,40 @@ function AiToolDrawer({ tool, toast, useTrash, onClose, onGoSkills, onCleanResid
       setPreview({ path: item.path, text });
     } catch (e) {
       toast(String(e));
+    }
+  };
+
+  const startEditMd = async () => {
+    if (!preview) return;
+    if (!isTauri) { setEditing(preview.text); return; }
+    try {
+      // 编辑必须读原文（预览是脱敏截断版，直接编辑会损坏文件）
+      setEditing(await invoke<string>("read_ai_md_file", { path: preview.path }));
+    } catch (e) { toast(String(e)); }
+  };
+
+  const saveMd = async () => {
+    if (!preview || editing === null) return;
+    if (!isTauri) {
+      toast("演示模式：将保存 md 并备份原文件为 .bak-时间戳（未真正保存）");
+      setPreview({ path: preview.path, text: editing });
+      setEditing(null);
+      return;
+    }
+    setSavingMd(true);
+    try {
+      const msg = await invoke<string>("write_ai_md_file", {
+        path: preview.path, content: editing,
+      });
+      toast(msg);
+      historySlice.invalidate();
+      setPreview({ path: preview.path, text: editing });
+      setEditing(null);
+      void loadDetail();
+    } catch (e) {
+      toast(String(e));
+    } finally {
+      setSavingMd(false);
     }
   };
 
@@ -424,7 +610,13 @@ function AiToolDrawer({ tool, toast, useTrash, onClose, onGoSkills, onCleanResid
           <button onClick={onClose} aria-label="关闭详情（Esc）" title="关闭（Esc）"
             className="rounded-lg px-2 py-1 hover:bg-[#EFF4FF]">✕</button>
         </div>
-        <div className="flex gap-1 border-b border-[#C3C6D7]/60 px-5 pt-3" role="tablist">
+        <div className="flex gap-1 border-b border-[#C3C6D7]/60 px-5 pt-3" role="tablist"
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+            const idx = tabs.findIndex((t) => t.key === tab);
+            const next = tabs[(idx + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+            setTab(next.key);
+          }}>
           {tabs.map((t) => (
             <button key={t.key} role="tab" aria-selected={tab === t.key}
               className={`rounded-t-lg px-3 py-2 text-[13px] font-medium ${
@@ -611,15 +803,42 @@ function AiToolDrawer({ tool, toast, useTrash, onClose, onGoSkills, onCleanResid
               <h3 className="mono min-w-0 flex-1 truncate text-[13px] font-bold" title={preview.path}>
                 {preview.path}
               </h3>
+              {editing === null && preview.path.toLowerCase().endsWith(".md") && (
+                <button className={btnGhost + " px-3 py-1.5 text-[12px]"}
+                  onClick={() => void startEditMd()}>应用内编辑</button>
+              )}
               <button className={btnGhost + " px-3 py-1.5 text-[12px]"}
                 onClick={() => void openPath(preview.path, toast)}>打开编辑</button>
               <button className="rounded-lg px-2 py-1 hover:bg-[#EFF4FF]"
-                onClick={() => setPreview(null)} aria-label="关闭预览">✕</button>
+                onClick={() => { setPreview(null); setEditing(null); }} aria-label="关闭预览">✕</button>
             </div>
-            <pre className="mono mt-3 min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-[#F8F9FF] p-3 text-[12px] leading-relaxed">
-              {preview.text || "（空文件）"}
-            </pre>
-            <p className="mt-2 text-[11px] text-[#434655]">只读预览：密钥类内容已脱敏，超长截断。</p>
+            {editing !== null ? (
+              <>
+                <textarea className="mono mt-3 min-h-[320px] flex-1 resize-none rounded-xl bg-[#F8F9FF] p-3 text-[12px] leading-relaxed outline-none ring-1 ring-[#C3C6D7]/60 focus:ring-[#185CE5]"
+                  value={editing} onChange={(e) => setEditing(e.target.value)}
+                  aria-label="编辑 md 内容" spellCheck={false} />
+                <div className="mt-3 flex items-center gap-2">
+                  <span className="text-[11px] text-[#434655]">
+                    保存前自动备份原文件为同目录 .bak-时间戳
+                  </span>
+                  <div className="flex-1" />
+                  <button className={btnGhost} onClick={() => setEditing(null)}>取消编辑</button>
+                  <button className={btnPrimary} disabled={savingMd} onClick={() => void saveMd()}>
+                    {savingMd ? <><Spinner /> 保存中…</> : "保存（先备份）"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <pre className="mono mt-3 min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-[#F8F9FF] p-3 text-[12px] leading-relaxed">
+                  {preview.text || "（空文件）"}
+                </pre>
+                <p className="mt-2 text-[11px] text-[#434655]">
+                  只读预览：密钥类内容已脱敏，超长截断。
+                  {preview.path.toLowerCase().endsWith(".md") && "md 文件可「应用内编辑」（读原文、保存前备份）。"}
+                </p>
+              </>
+            )}
           </div>
         </div>
       )}

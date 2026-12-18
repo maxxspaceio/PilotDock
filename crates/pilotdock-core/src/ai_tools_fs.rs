@@ -8,7 +8,7 @@ use crate::core::{is_deletable, InstalledApp};
 use crate::core::parse_tasklist_csv;
 use crate::skills_fs::remove_link;
 use crate::platform::{
-    app_data_dir, home_dir, list_installed_apps, log_history, now_str,
+    app_data_dir, home_dir, list_installed_apps, log_history, now_str, official_agent,
     run_capture_timeout_status, which,
 };
 use crate::skills_fs::scan_skills_in;
@@ -389,9 +389,15 @@ fn scan_ai_tools_in_with_roots(
     let registry_apps = list_installed_apps().unwrap_or_default();
     let processes = running_processes();
     let skills_scan = scan_skills_in(home, app_data);
-    let tools: Vec<AiToolInfo> = AI_TOOLS
-        .iter()
-        .map(|def| {
+    // 22 个工具并行检测（--version 探测与占用统计是主要耗时），顺序稳定
+    let tools: Vec<AiToolInfo> = std::thread::scope(|scope| {
+        let handles: Vec<_> = AI_TOOLS
+            .iter()
+            .map(|def| {
+                let registry_apps = &registry_apps;
+                let processes = &processes;
+                let skills_scan = &skills_scan;
+                scope.spawn(move || {
             let evidence =
                 detect_strong_evidence(def, home, &registry_apps, npm_roots, true);
             let mut detail = evidence.detail;
@@ -460,9 +466,16 @@ fn scan_ai_tools_in_with_roots(
                 last_active: format_epoch(last_epoch),
                 recent_activity: status == "config_only"
                     && is_recent_activity(last_epoch, now_epoch),
+                can_install: !def.install_cmd.0.is_empty(),
             }
-        })
-        .collect();
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
     AiToolsScan {
         checked_at: now_str(),
         tools,
@@ -1062,6 +1075,218 @@ pub fn clean_ai_residuals(
     }
 }
 
+
+// ---------- 一键安装/更新与 md 编辑（v0.2.2） ----------
+
+/// 一键安装/更新 AI 工具：只执行注册表内核实过的 winget/npm 命令
+/// （参数数组、无 shell）；更新时 npm 包换 @latest、winget 换 upgrade。
+/// 调用方确认后放后台队列；耗时长，超时 15 分钟。
+pub fn install_ai_tool(key: &str, update: bool) -> Result<String, String> {
+    let def = ai_tool_def(key).ok_or_else(|| format!("未知 AI 工具：{key}"))?;
+    let (program, args) = def.install_cmd;
+    if program.is_empty() {
+        return Err(format!(
+            "{} 没有核实过的一键安装命令，请按官网引导安装：{}",
+            def.label, def.install_hint
+        ));
+    }
+    let mut final_args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    if update {
+        match program {
+            "npm" => {
+                if let Some(last) = final_args.last_mut() {
+                    if !last.contains('@') || last.starts_with('@') && last.matches('@').count() == 1 {
+                        *last = format!("{last}@latest");
+                    }
+                }
+            }
+            "winget" => {
+                if let Some(first) = final_args.first_mut() {
+                    if first == "install" {
+                        *first = "upgrade".to_string();
+                    }
+                }
+                final_args.push("--accept-package-agreements".into());
+                final_args.push("--accept-source-agreements".into());
+            }
+            _ => {}
+        }
+    } else if program == "winget" {
+        final_args.push("--accept-package-agreements".into());
+        final_args.push("--accept-source-agreements".into());
+    }
+    let arg_refs: Vec<&str> = final_args.iter().map(|a| a.as_str()).collect();
+    let (success, text) = run_capture_timeout_status(program, &arg_refs, 900)
+        .map_err(|e| format!("执行 {program} 失败：{e}"))?;
+    let tail: String = text
+        .lines()
+        .rev()
+        .take(30)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !success {
+        return Err(format!(
+            "{} {}失败（{program} {}）：\n{tail}",
+            def.label,
+            if update { "更新" } else { "安装" },
+            final_args.join(" ")
+        ));
+    }
+    log_history(
+        if update { "更新 AI 工具" } else { "安装 AI 工具" },
+        &format!("{}：{program} {}", def.label, final_args.join(" ")),
+    );
+    Ok(format!(
+        "{} {}完成：\n{tail}",
+        def.label,
+        if update { "更新" } else { "安装" }
+    ))
+}
+
+/// 检查 AI 工具更新：npm 包工具查 registry 最新版与当前版本比对；
+/// 无 npm 包/无当前版本标注 unknown，不编造。网络失败逐项 error。
+pub fn check_ai_tool_updates() -> Vec<AiToolUpdateInfo> {
+    let scan = scan_ai_tools();
+    let agent = official_agent();
+    let mut out: Vec<AiToolUpdateInfo> = Vec::new();
+    for tool in &scan.tools {
+        if tool.status != "installed" {
+            continue;
+        }
+        let Some(def) = ai_tool_def(&tool.key) else { continue };
+        let Some(pkg) = def.npm_packages.first() else { continue };
+        if tool.version.is_empty() {
+            out.push(AiToolUpdateInfo {
+                key: tool.key.clone(),
+                label: tool.label.clone(),
+                status: "unknown".into(),
+                current: String::new(),
+                latest: String::new(),
+                detail: "未检测到当前版本，无法比对".into(),
+            });
+            continue;
+        }
+        let url = format!(
+            "https://registry.npmjs.org/{}/latest",
+            pkg.replace('/', "%2F")
+        );
+        let result = agent
+            .get(&url)
+            .header("User-Agent", "PilotDock")
+            .call()
+            .map_err(|e| e.to_string())
+            .and_then(|mut resp| {
+                resp.body_mut()
+                    .read_to_string()
+                    .map_err(|e| e.to_string())
+            })
+            .and_then(|text| {
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(value) => {
+                let latest = value
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if latest.is_empty() {
+                    out.push(AiToolUpdateInfo {
+                        key: tool.key.clone(),
+                        label: tool.label.clone(),
+                        status: "error".into(),
+                        current: tool.version.clone(),
+                        latest,
+                        detail: "npm registry 未返回版本号".into(),
+                    });
+                } else {
+                    let cmp = compare_versions(&tool.version, &latest);
+                    out.push(AiToolUpdateInfo {
+                        key: tool.key.clone(),
+                        label: tool.label.clone(),
+                        status: if cmp < 0 { "update" } else { "latest" }.into(),
+                        current: tool.version.clone(),
+                        latest,
+                        detail: format!("npm 包 {pkg}"),
+                    });
+                }
+            }
+            Err(e) => out.push(AiToolUpdateInfo {
+                key: tool.key.clone(),
+                label: tool.label.clone(),
+                status: "error".into(),
+                current: tool.version.clone(),
+                latest: String::new(),
+                detail: format!("查询 npm registry 失败：{e}"),
+            }),
+        }
+    }
+    out
+}
+
+/// 读取 md 配置原文（应用内编辑用；不脱敏不截断，限主目录内 .md、1MB）。
+pub fn read_ai_md_file(path: &str) -> Result<String, String> {
+    let home = home_dir();
+    let target = PathBuf::from(path.trim());
+    let canonical = std::fs::canonicalize(&target)
+        .map_err(|_| format!("文件不存在：{path}"))?;
+    let home_canonical = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    if !norm_key(&canonical).starts_with(&format!("{}/", norm_key(&home_canonical))) {
+        return Err("仅允许读取用户主目录内的文件".into());
+    }
+    let ext = canonical
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext != "md" {
+        return Err("应用内编辑仅支持 .md 文件".into());
+    }
+    let bytes = std::fs::read(&canonical).map_err(|e| format!("读取失败：{e}"))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("文件超过 1MB，不支持应用内编辑，请打开编辑".into());
+    }
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// 应用内编辑 md 配置文件：仅主目录内 .md、大小上限 1MB，
+/// 保存前备份原文件为同目录 `.bak-时间戳`。
+pub fn write_ai_md_file(path: &str, content: &str) -> Result<String, String> {
+    if content.len() > 1024 * 1024 {
+        return Err("内容超过 1MB 上限，拒绝保存".into());
+    }
+    let home = home_dir();
+    let target = PathBuf::from(path.trim());
+    let canonical = std::fs::canonicalize(&target)
+        .map_err(|_| format!("文件不存在：{path}"))?;
+    let home_canonical = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    if !norm_key(&canonical).starts_with(&format!("{}/", norm_key(&home_canonical))) {
+        return Err("仅允许编辑用户主目录内的文件".into());
+    }
+    let ext = canonical
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext != "md" {
+        return Err("应用内编辑仅支持 .md 文件（配置类文件请打开编辑）".into());
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup = PathBuf::from(format!("{}.bak-{stamp}", path_str(&canonical)));
+    std::fs::copy(&canonical, &backup)
+        .map_err(|e| format!("备份原文件失败，已中止保存：{e}"))?;
+    std::fs::write(&canonical, content)
+        .map_err(|e| format!("保存失败：{e}（原文件备份在 {}）", path_str(&backup)))?;
+    log_history("编辑 md 配置", &path_str(&canonical));
+    Ok(format!(
+        "已保存 {}（原文件备份：{}）",
+        path_str(&canonical),
+        path_str(&backup)
+    ))
+}
+
 /// 只读预览 md/配置文件：限主目录内、限扩展名、拒绝凭据类文件、脱敏+截断。
 pub fn read_ai_file_preview(path: &str) -> Result<String, String> {
     let home = home_dir();
@@ -1250,6 +1475,40 @@ mod tests {
             .collect();
         assert!(names.iter().any(|n| n == "manifest.json"));
         assert!(names.iter().any(|n| n.ends_with(".codex/config.toml")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_md_file_backs_up_and_validates() {
+        let _guard = crate::skills_fs::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = temp_root("mdedit");
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::env::set_var("USERPROFILE", &home);
+        std::env::set_var("HOME", &home);
+        std::fs::write(home.join(".claude/CLAUDE.md"), "# 旧\n").unwrap();
+        let msg = write_ai_md_file(
+            &path_str(&home.join(".claude/CLAUDE.md")),
+            "# 新内容\n",
+        )
+        .unwrap();
+        assert!(msg.contains("已保存"));
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap(),
+            "# 新内容\n"
+        );
+        let backups: Vec<_> = std::fs::read_dir(home.join(".claude"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        // 非 md 与主目录外拒绝
+        std::fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+        assert!(write_ai_md_file(&path_str(&home.join(".claude/settings.json")), "x").is_err());
+        assert!(write_ai_md_file("/etc/hosts.md", "x").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

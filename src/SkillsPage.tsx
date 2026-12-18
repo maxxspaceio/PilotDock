@@ -7,8 +7,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   filterSkills, skillDeleteSummary, skillToolLabel, skillUpdateBadge,
-  validateGithubSource,
-  type SkillAggregate, type SkillInstallPreview, type SkillToolInfo, type SkillUpdateInfo,
+  sortFilterSkills, validateGithubSource,
+  type SkillAggregate, type SkillInstallPreview, type SkillSort,
+  type SkillStatusFilter, type SkillToolInfo, type SkillUpdateInfo,
 } from "./lib";
 import { formatScanTime } from "./cache";
 import { taskQueue } from "./tasks";
@@ -49,6 +50,14 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
   const [query, setQuery] = useState("");
   const debouncedQuery = useDebounced(query);
   const [toolFilter, setToolFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState<SkillStatusFilter>("all");
+  const [sort, setSort] = useState<SkillSort>("name");
+  const [visibleCount, setVisibleCount] = useState(60);
+  const [batchSelected, setBatchSelected] = useState<ReadonlySet<string>>(new Set());
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [toolsExpanded, setToolsExpanded] = useState(false);
+  const [importPath, setImportPath] = useState<string | null>(null);
+  const [convergeTarget, setConvergeTarget] = useState<SkillAggregate | null>(null);
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [installOpen, setInstallOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ skill: SkillAggregate; paths: string[] } | null>(null);
@@ -67,8 +76,16 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
     [updatesState.data],
   );
   const skills = useMemo(
-    () => filterSkills(scan?.skills ?? [], debouncedQuery, toolFilter),
-    [scan, debouncedQuery, toolFilter],
+    () => sortFilterSkills(
+      filterSkills(scan?.skills ?? [], debouncedQuery, toolFilter),
+      updates, statusFilter, sort,
+    ),
+    [scan, debouncedQuery, toolFilter, updates, statusFilter, sort],
+  );
+  useEffect(() => { setVisibleCount(60); }, [debouncedQuery, toolFilter, statusFilter, sort]);
+  const visibleSkills = skills.slice(0, visibleCount);
+  const batchSkills = (scan?.skills ?? []).filter(
+    (sk) => batchSelected.has(sk.name) && !sk.system_only,
   );
   const selected = scan?.skills.find((s) => s.name === selectedName) ?? null;
   const updateCount = [...updates.values()].filter((u) => u.status === "update").length;
@@ -128,6 +145,85 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
     );
   };
 
+  const doBatchDelete = () => {
+    setBatchDeleteOpen(false);
+    const targets = batchSkills;
+    setBatchSelected(new Set());
+    if (!isTauri) { toast(`演示模式：将批量删除 ${targets.length} 个技能（未真正删除）`); return; }
+    for (const skill of targets) {
+      const paths = skill.locations.filter((l) => l.deletable).map((l) => l.path);
+      enqueueSkillTask(
+        `skill-delete:${skill.name}:${paths.join("|")}`,
+        `删除技能 ${skill.name}`,
+        () => invoke<string>("delete_skill", { name: skill.name, paths, useTrash }),
+      );
+    }
+  };
+
+  const doBatchUpdate = () => {
+    const targets = batchSkills.filter((sk) => sk.source.kind !== "local");
+    if (targets.length === 0) { toast("勾选的技能都没有来源，无法更新"); return; }
+    if (!isTauri) { toast(`演示模式：将批量更新 ${targets.length} 个技能`); return; }
+    for (const skill of targets) {
+      enqueueSkillTask(
+        `skill-update:${skill.name}`,
+        `更新技能 ${skill.name}`,
+        () => invoke<string>("update_skill", { name: skill.name }),
+      );
+    }
+  };
+
+  const doExport = () => {
+    if (!isTauri) { toast("演示模式：将导出技能清单 JSON 到下载目录"); return; }
+    enqueueSkillTask("skill-export", "导出技能清单",
+      () => invoke<string>("export_skills_list"));
+  };
+
+  const doImport = () => {
+    const path = (importPath ?? "").trim();
+    if (!path) return;
+    setImportPath(null);
+    if (!isTauri) { toast(`演示模式：将从 ${path} 导入技能清单批量重装`); return; }
+    enqueueSkillTask("skill-import", "导入技能清单",
+      () => invoke<string>("import_skills_list", { path }));
+  };
+
+  const doToggle = (skill: SkillAggregate, path: string, enable: boolean) => {
+    if (!isTauri) {
+      toast(`演示模式：将${enable ? "启用" : "禁用"} ${skill.name} 的该位置（改名${enable ? "" : "加 .disabled"}，不删除）`);
+      return;
+    }
+    enqueueSkillTask(
+      `skill-toggle:${skill.name}:${path}`,
+      `${enable ? "启用" : "禁用"}技能 ${skill.name}`,
+      () => invoke<string>("toggle_skill_location", { name: skill.name, path, enable }),
+    );
+  };
+
+  const doDistribute = (skill: SkillAggregate, toolKeys: string[], mode: string) => {
+    if (!isTauri) {
+      toast(`演示模式：将把 ${skill.name} 分发到 ${toolKeys.map(skillToolLabel).join("、")}（${mode === "link" ? "链接" : "复制"}）`);
+      return;
+    }
+    enqueueSkillTask(
+      `skill-distribute:${skill.name}:${toolKeys.join(",")}`,
+      `分发技能 ${skill.name}`,
+      () => invoke<string>("distribute_skill", { name: skill.name, toolKeys, mode }),
+    );
+  };
+
+  const doConverge = () => {
+    if (!convergeTarget) return;
+    const skill = convergeTarget;
+    setConvergeTarget(null);
+    if (!isTauri) { toast(`演示模式：将把 ${skill.name} 的副本收敛为链接同源（副本先备份）`); return; }
+    enqueueSkillTask(
+      `skill-converge:${skill.name}`,
+      `收敛技能 ${skill.name}`,
+      () => invoke<string>("converge_skill", { name: skill.name }),
+    );
+  };
+
   return (
     <div>
       <div className="flex flex-wrap items-center gap-3">
@@ -148,6 +244,8 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
           <button className={btnGhost} disabled={updatesState.loading} onClick={() => void checkUpdates()}>
             {updatesState.loading ? <><Spinner /> 检查中…</> : "检查全部更新"}
           </button>
+          <button className={btnGhost} onClick={doExport}>导出清单</button>
+          <button className={btnGhost} onClick={() => setImportPath("")}>导入清单</button>
           <button className={btnPrimary} onClick={() => setInstallOpen(true)}>安装技能</button>
         </div>
       </div>
@@ -158,14 +256,55 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
         </div>
       )}
 
-      {/* 工具检测卡 */}
-      <div className="mt-4 grid grid-cols-2 gap-3 xl:grid-cols-3">
-        {(scan?.tools ?? []).map((tool) => (
-          <ToolCard key={tool.key} tool={tool} toast={toast}
-            active={toolFilter === tool.key}
-            onFilter={() => setToolFilter(toolFilter === tool.key ? "all" : tool.key)} />
-        ))}
-      </div>
+      {/* 工具检测：默认紧凑条（166+ 技能时不占首屏），可展开完整卡片 */}
+      {!scan && (
+        <div className="mt-4 grid grid-cols-2 gap-3 xl:grid-cols-3" aria-hidden="true">
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="h-[76px] animate-pulse rounded-2xl bg-white ring-1 ring-[#C3C6D7]/60" />
+          ))}
+        </div>
+      )}
+      {scan && !toolsExpanded && (
+        <div className="mt-4 flex flex-wrap items-center gap-1.5">
+          {scan.tools.map((tool) => (
+            <button key={tool.key} title={`${tool.detect_detail} · ${tool.install_dir}`}
+              aria-pressed={toolFilter === tool.key}
+              className={`rounded-full px-3 py-1.5 text-[12px] font-medium ring-1 ${
+                toolFilter === tool.key
+                  ? "bg-[#185CE5] text-white ring-[#185CE5]"
+                  : tool.detected
+                    ? "bg-white ring-[#C3C6D7] hover:bg-[#EFF4FF]"
+                    : "bg-white text-[#434655] opacity-60 ring-[#C3C6D7]/60 hover:bg-[#EFF4FF]"}`}
+              onClick={() => setToolFilter(toolFilter === tool.key ? "all" : tool.key)}>
+              <span className={`mr-1.5 inline-block h-1.5 w-1.5 rounded-full align-middle ${
+                tool.detected ? "bg-[#0E7C47]" : "bg-[#C3C6D7]"}`} />
+              {tool.label} {tool.own_count}
+              {tool.shared_count > 0 && tool.key !== "agents" && (
+                <span className="opacity-70"> +通用{tool.shared_count}</span>
+              )}
+            </button>
+          ))}
+          <button className="rounded-full px-3 py-1.5 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+            onClick={() => setToolsExpanded(true)}>
+            展开工具卡
+          </button>
+        </div>
+      )}
+      {scan && toolsExpanded && (
+        <>
+          <div className="mt-4 grid grid-cols-2 gap-3 xl:grid-cols-3">
+            {scan.tools.map((tool) => (
+              <ToolCard key={tool.key} tool={tool} toast={toast}
+                active={toolFilter === tool.key}
+                onFilter={() => setToolFilter(toolFilter === tool.key ? "all" : tool.key)} />
+            ))}
+          </div>
+          <button className="mt-2 rounded-full px-3 py-1.5 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+            onClick={() => setToolsExpanded(false)}>
+            收起工具卡
+          </button>
+        </>
+      )}
       {scan?.notes.map((note) => (
         <p key={note} className="mt-2 text-[12px] leading-relaxed text-[#434655]">{note}</p>
       ))}
@@ -182,7 +321,26 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
             <option key={t.key} value={t.key}>{t.label}</option>
           ))}
         </select>
-        <span className="text-[12px] text-[#434655]">显示 {skills.length} 个</span>
+        <select className={inputCls} value={statusFilter} aria-label="按状态筛选"
+          onChange={(e) => setStatusFilter(e.target.value as SkillStatusFilter)}>
+          <option value="all">全部状态</option>
+          <option value="update">有更新</option>
+          <option value="inconsistent">副本不一致</option>
+          <option value="invalid">校验未通过</option>
+          <option value="disabled">已禁用</option>
+          <option value="system">内置</option>
+          <option value="local">无来源</option>
+        </select>
+        <select className={inputCls} value={sort} aria-label="排序"
+          onChange={(e) => setSort(e.target.value as SkillSort)}>
+          <option value="name">按名称</option>
+          <option value="update">有更新优先</option>
+          <option value="tools">按应用工具数</option>
+          <option value="source">按来源</option>
+        </select>
+        <span className="text-[12px] text-[#434655]">
+          显示 {visibleSkills.length} / {skills.length} 个
+        </span>
         {updatesState.data && (
           <span className="text-[12px] text-[#434655]">
             更新状态 {formatScanTime(updatesState.savedAt).replace("上次扫描", "上次检查")}
@@ -190,11 +348,41 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
         )}
       </div>
 
-      {/* 聚合列表 */}
+      {batchSkills.length > 0 && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-[#EFF4FF] px-3 py-2 text-[12px]">
+          <span className="font-medium">已勾选 {batchSkills.length} 个技能</span>
+          <button className={btnGhost + " px-3 py-1 text-[12px]"} onClick={doBatchUpdate}>
+            批量更新（有来源的）
+          </button>
+          <button className="rounded-lg px-3 py-1 text-[12px] font-semibold text-[#BA1A1A] hover:bg-[#FFDAD6]/50"
+            onClick={() => setBatchDeleteOpen(true)}>
+            批量删除
+          </button>
+          <button className={btnGhost + " px-3 py-1 text-[12px]"}
+            onClick={() => setBatchSelected(new Set())}>
+            清空勾选
+          </button>
+        </div>
+      )}
+
+      {/* 聚合列表（分片渲染，166+ 行不卡） */}
       <div className="mt-3 overflow-x-auto rounded-2xl bg-white shadow-sm ring-1 ring-[#C3C6D7]/60">
         <table className="w-full min-w-[920px] text-left text-[13px]">
           <thead>
             <tr className="border-b border-[#C3C6D7]/60 text-[12px] text-[#434655]">
+              <th className="w-[40px] px-3 py-3">
+                <input type="checkbox" aria-label="勾选当前显示的全部技能"
+                  checked={visibleSkills.length > 0
+                    && visibleSkills.every((sk) => sk.system_only || batchSelected.has(sk.name))}
+                  onChange={(e) => {
+                    const next = new Set(batchSelected);
+                    for (const sk of visibleSkills) {
+                      if (sk.system_only) continue;
+                      if (e.target.checked) next.add(sk.name); else next.delete(sk.name);
+                    }
+                    setBatchSelected(next);
+                  }} />
+              </th>
               <th className="px-4 py-3 font-medium">技能</th>
               <th className="px-4 py-3 font-medium">来源</th>
               <th className="px-4 py-3 font-medium">应用工具</th>
@@ -203,11 +391,22 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
             </tr>
           </thead>
           <tbody>
-            {skills.map((skill) => {
+            {visibleSkills.map((skill) => {
               const badge = skillUpdateBadge(updates.get(skill.name));
               const info = updates.get(skill.name);
               return (
-                <tr key={skill.name} className="border-b border-[#C3C6D7]/40 last:border-0 hover:bg-[#F8F9FF]">
+                <tr key={skill.name} className={`border-b border-[#C3C6D7]/40 last:border-0 hover:bg-[#F8F9FF] ${skill.all_disabled ? "opacity-60" : ""}`}>
+                  <td className="px-3 py-3">
+                    {!skill.system_only && (
+                      <input type="checkbox" aria-label={`勾选 ${skill.name}`}
+                        checked={batchSelected.has(skill.name)}
+                        onChange={(e) => {
+                          const next = new Set(batchSelected);
+                          if (e.target.checked) next.add(skill.name); else next.delete(skill.name);
+                          setBatchSelected(next);
+                        }} />
+                    )}
+                  </td>
                   <td className="max-w-[340px] px-4 py-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="mono font-semibold">{skill.name}</span>
@@ -216,6 +415,11 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
                       {!skill.valid && <Badge tone="red">校验未通过</Badge>}
                       {skill.copies_inconsistent && <Badge tone="amber">副本不一致</Badge>}
                       {skill.linked_same_source && <Badge tone="green">链接同源</Badge>}
+                      {skill.all_disabled
+                        ? <Badge tone="gray">已禁用</Badge>
+                        : skill.disabled_count > 0 && (
+                          <Badge tone="gray">部分禁用 {skill.disabled_count}</Badge>
+                        )}
                     </div>
                     <p className="mt-0.5 truncate text-[12px] text-[#434655]" title={skill.description || skill.error}>
                       {skill.description || skill.error || "（无描述）"}
@@ -249,7 +453,8 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
                   <td className="whitespace-nowrap px-4 py-3 text-right">
                     <button className="rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
                       onClick={() => setSelectedName(skill.name)}>详情</button>
-                    {!skill.system_only && skill.source.kind !== "local" && (
+                    {!skill.system_only && skill.source.kind !== "local"
+                      && updates.get(skill.name)?.status !== "latest" && (
                       <button className="rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF] disabled:opacity-50"
                         disabled={busyTask(`skill-update:${skill.name}`)}
                         onClick={() => setUpdateTarget(skill)}>
@@ -269,7 +474,7 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
             })}
             {skills.length === 0 && (
               <tr>
-                <td colSpan={5} className="px-4 py-10 text-center text-[13px] text-[#434655]">
+                <td colSpan={6} className="px-4 py-10 text-center text-[13px] text-[#434655]">
                   {scan
                     ? "没有符合条件的技能。点「安装技能」从 GitHub / 本地文件夹 / zip 安装，或调整筛选。"
                     : "正在扫描…"}
@@ -278,13 +483,74 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
             )}
           </tbody>
         </table>
+        {visibleCount < skills.length && (
+          <button className="w-full py-3 text-[13px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+            onClick={() => setVisibleCount((c) => c + 120)}>
+            显示更多（剩余 {skills.length - visibleCount} 个）
+          </button>
+        )}
       </div>
 
       {selected && (
         <SkillDrawer skill={selected} updateInfo={updates.get(selected.name)} toast={toast}
+          tools={scan?.tools ?? []}
           onClose={() => setSelectedName(null)}
           onDelete={(paths) => setDeleteTarget({ skill: selected, paths })}
-          onUpdate={() => setUpdateTarget(selected)} />
+          onUpdate={() => setUpdateTarget(selected)}
+          onToggle={(path, enable) => doToggle(selected, path, enable)}
+          onDistribute={(toolKeys, mode) => doDistribute(selected, toolKeys, mode)}
+          onConverge={() => setConvergeTarget(selected)} />
+      )}
+      {batchDeleteOpen && (
+        <ConfirmDialog danger title={`批量删除 ${batchSkills.length} 个技能`}
+          confirmLabel={useTrash ? "确认批量删除（进回收站）" : "确认批量删除"}
+          body={<>
+            <p>将逐个删除以下技能的全部位置（链接只删链接、副本{useTrash ? "进回收站" : "直接删除"}），
+              后台串行执行：</p>
+            <ul className="mono mt-2 max-h-[220px] space-y-1 overflow-auto text-[12px]">
+              {batchSkills.map((sk) => (
+                <li key={sk.name}>
+                  {sk.name}（{sk.locations.filter((l) => l.deletable).length} 个位置
+                  {sk.disabled_count > 0 ? `，含 ${sk.disabled_count} 个已禁用` : ""}）
+                </li>
+              ))}
+            </ul>
+          </>}
+          onCancel={() => setBatchDeleteOpen(false)} onConfirm={doBatchDelete} />
+      )}
+      {importPath !== null && (
+        <ConfirmDialog title="导入技能清单"
+          confirmLabel="确认导入（后台批量重装）"
+          body={<>
+            <p>粘贴 PilotDock 导出的清单 JSON 路径（换机迁移用）。按 GitHub 来源分组批量重装，
+              链接分发、同名冲突跳过不覆盖；本地/无来源条目跳过并报告。</p>
+            <input className={`${inputCls} mt-3 w-full`} value={importPath}
+              onChange={(e) => setImportPath(e.target.value)}
+              placeholder="如 C:\Users\Maxx\Downloads\PilotDock-skills-20261218-160000.json"
+              aria-label="清单文件路径" autoFocus />
+          </>}
+          onCancel={() => setImportPath(null)} onConfirm={doImport} />
+      )}
+      {convergeTarget && (
+        <ConfirmDialog title={`收敛 ${convergeTarget.name} 为链接同源`}
+          confirmLabel="确认收敛（副本先备份）"
+          body={<>
+            <p>
+              以 PilotDock 仓库副本（无则首个副本）为基准内容，其余真实副本先备份到
+              skills-backups，再替换为指向仓库的链接；已有链接改指仓库。
+              {convergeTarget.copies_inconsistent
+                && "⚠ 当前副本内容不一致，非基准副本的差异只保留在备份里。"}
+            </p>
+            <ul className="mono mt-2 max-h-[200px] space-y-1 overflow-auto text-[12px]">
+              {convergeTarget.locations.map((loc) => (
+                <li key={loc.path} className="break-all">
+                  {loc.owner_label} · {loc.kind === "link" ? "链接" : loc.kind === "system" ? "内置（跳过）" : "副本"}
+                  {loc.disabled ? " · 已禁用（跳过）" : ""} · {loc.path}
+                </li>
+              ))}
+            </ul>
+          </>}
+          onCancel={() => setConvergeTarget(null)} onConfirm={doConverge} />
       )}
       {installOpen && (
         <InstallDialog tools={scan?.tools ?? []} toast={toast}
@@ -377,16 +643,37 @@ function ToolCard({ tool, toast, active, onFilter }: {
   );
 }
 
-function SkillDrawer({ skill, updateInfo, toast, onClose, onDelete, onUpdate }: {
+function SkillDrawer({ skill, updateInfo, toast, tools, onClose, onDelete, onUpdate, onToggle, onDistribute, onConverge }: {
   skill: SkillAggregate;
   updateInfo: SkillUpdateInfo | undefined;
   toast: (m: string) => void;
+  tools: SkillToolInfo[];
   onClose: () => void;
   onDelete: (paths: string[]) => void;
   onUpdate: () => void;
+  onToggle: (path: string, enable: boolean) => void;
+  onDistribute: (toolKeys: string[], mode: string) => void;
+  onConverge: () => void;
 }) {
   useEscape(onClose);
   const badge = skillUpdateBadge(updateInfo);
+  const [preview, setPreview] = useState<{ path: string; text: string } | null>(null);
+  const [distributeTools, setDistributeTools] = useState<Set<string>>(new Set());
+  const [distributeMode, setDistributeMode] = useState("link");
+  const missingTools = tools.filter((t) => !skill.tool_keys.includes(t.key));
+  const copyLocations = skill.locations.filter((l) => l.kind === "copy" && !l.disabled);
+  const doPreviewSkillMd = async (locPath: string) => {
+    const sep = locPath.includes("\\") ? "\\" : "/";
+    const mdPath = `${locPath}${sep}SKILL.md`;
+    if (!isTauri) {
+      setPreview({ path: mdPath, text: `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n\n（演示模式：真实模式只读预览 SKILL.md，密钥脱敏、超长截断）` });
+      return;
+    }
+    try {
+      const text = await invoke<string>("read_ai_file_preview", { path: mdPath });
+      setPreview({ path: mdPath, text });
+    } catch (e) { toast(String(e)); }
+  };
   return createPortal(
     <div className="fixed inset-0 z-40">
       <div className="absolute inset-0 bg-black/25" onClick={onClose} />
@@ -403,6 +690,9 @@ function SkillDrawer({ skill, updateInfo, toast, onClose, onDelete, onUpdate }: 
               <Badge tone={badge.tone}>{badge.label}</Badge>
               {skill.copies_inconsistent && <Badge tone="amber">副本不一致</Badge>}
               {skill.linked_same_source && <Badge tone="green">链接同源</Badge>}
+              {skill.all_disabled
+                ? <Badge tone="gray">已禁用</Badge>
+                : skill.disabled_count > 0 && <Badge tone="gray">部分禁用 {skill.disabled_count}</Badge>}
               {skill.tool_keys.map((key) => (
                 <Badge key={key} tone="gray">{skillToolLabel(key)}</Badge>
               ))}
@@ -445,8 +735,60 @@ function SkillDrawer({ skill, updateInfo, toast, onClose, onDelete, onUpdate }: 
             </dd>
           </dl>
 
-          {!skill.system_only && skill.source.kind !== "local" && (
-            <button className={`${btnPrimary} mt-4`} onClick={onUpdate}>一键更新（旧版自动备份）</button>
+          <div className="mt-4 flex flex-wrap gap-2">
+            {!skill.system_only && skill.source.kind !== "local" && (
+              <button className={btnPrimary} onClick={onUpdate}>一键更新（旧版自动备份）</button>
+            )}
+            {!skill.system_only && copyLocations.length > 0
+              && skill.locations.filter((l) => l.kind !== "system" && !l.disabled).length > 1 && (
+              <button className={btnGhost} onClick={onConverge}>
+                收敛为链接同源（{copyLocations.length} 个副本先备份）
+              </button>
+            )}
+          </div>
+
+          {!skill.system_only && missingTools.length > 0 && (
+            <div className="mt-6 rounded-xl bg-[#F8F9FF] p-3">
+              <h3 className="text-[13px] font-bold">分发到更多工具</h3>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {missingTools.map((tool) => (
+                  <label key={tool.key}
+                    className={`flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-medium ring-1 ${
+                      distributeTools.has(tool.key)
+                        ? "bg-[#185CE5] text-white ring-[#185CE5]"
+                        : "bg-white ring-[#C3C6D7] hover:bg-[#EFF4FF]"}`}>
+                    <input type="checkbox" className="hidden"
+                      checked={distributeTools.has(tool.key)}
+                      onChange={() => {
+                        const next = new Set(distributeTools);
+                        if (next.has(tool.key)) next.delete(tool.key); else next.add(tool.key);
+                        setDistributeTools(next);
+                      }} />
+                    {tool.label}{!tool.detected && <span className="opacity-70">未检测到</span>}
+                  </label>
+                ))}
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-3 text-[12px]">
+                <label className="flex items-center gap-1.5">
+                  <input type="radio" name="distribute-mode" checked={distributeMode === "link"}
+                    onChange={() => setDistributeMode("link")} />
+                  链接分发
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input type="radio" name="distribute-mode" checked={distributeMode === "copy"}
+                    onChange={() => setDistributeMode("copy")} />
+                  复制分发
+                </label>
+                <button className={btnPrimary + " ml-auto px-3 py-1.5 text-[12px]"}
+                  disabled={distributeTools.size === 0}
+                  onClick={() => {
+                    onDistribute([...distributeTools], distributeMode);
+                    setDistributeTools(new Set());
+                  }}>
+                  确认分发（冲突跳过）
+                </button>
+              </div>
+            </div>
           )}
 
           <h3 className="mt-6 text-[14px] font-bold">安装位置（{skill.locations.length}）</h3>
@@ -458,6 +800,7 @@ function SkillDrawer({ skill, updateInfo, toast, onClose, onDelete, onUpdate }: 
                   <Badge tone={loc.kind === "link" ? "green" : loc.kind === "system" ? "gray" : "amber"}>
                     {loc.kind === "link" ? "链接" : loc.kind === "system" ? "内置" : "副本"}
                   </Badge>
+                  {loc.disabled && <Badge tone="gray">已禁用</Badge>}
                   <span className="mono text-[11px] text-[#434655]">指纹 {loc.hash.slice(0, 8)}</span>
                 </div>
                 <p className="mono mt-1 break-all text-[11px] text-[#434655]">{loc.path}</p>
@@ -470,6 +813,14 @@ function SkillDrawer({ skill, updateInfo, toast, onClose, onDelete, onUpdate }: 
                     onClick={() => void openPath(loc.path, toast)}>打开目录</button>
                   <button className={btnGhost + " px-3 py-1 text-[12px]"}
                     onClick={() => void copyText(loc.path, toast)}>复制路径</button>
+                  <button className={btnGhost + " px-3 py-1 text-[12px]"}
+                    onClick={() => void doPreviewSkillMd(loc.path)}>预览 SKILL.md</button>
+                  {loc.deletable && (
+                    <button className={btnGhost + " px-3 py-1 text-[12px]"}
+                      onClick={() => onToggle(loc.path, loc.disabled)}>
+                      {loc.disabled ? "重新启用" : "禁用此位置"}
+                    </button>
+                  )}
                   {loc.deletable && (
                     <button className="rounded-lg px-3 py-1 text-[12px] font-medium text-[#BA1A1A] hover:bg-[#FFDAD6]/50"
                       onClick={() => onDelete([loc.path])}>
@@ -488,9 +839,31 @@ function SkillDrawer({ skill, updateInfo, toast, onClose, onDelete, onUpdate }: 
           )}
           <p className="mt-4 text-[12px] leading-relaxed text-[#434655]">
             占用大小见「AI 工具」页各工具详情；技能真实文件（链接分发）在 PilotDock 数据目录 skills-store。
+            禁用只是改名加 .disabled 后缀，文件不删，重新启用即恢复。
           </p>
         </div>
       </aside>
+      {preview && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/40 p-4"
+          onClick={() => setPreview(null)}>
+          <div className="modal flex max-h-[88vh] w-[720px] max-w-full flex-col rounded-2xl bg-white p-5 shadow-2xl"
+            role="dialog" aria-label="SKILL.md 预览" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center gap-3">
+              <h3 className="mono min-w-0 flex-1 truncate text-[13px] font-bold" title={preview.path}>
+                {preview.path}
+              </h3>
+              <button className={btnGhost + " px-3 py-1.5 text-[12px]"}
+                onClick={() => void openPath(preview.path, toast)}>打开文件</button>
+              <button className="rounded-lg px-2 py-1 hover:bg-[#EFF4FF]"
+                onClick={() => setPreview(null)} aria-label="关闭预览">✕</button>
+            </div>
+            <pre className="mono mt-3 min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-all rounded-xl bg-[#F8F9FF] p-3 text-[12px] leading-relaxed">
+              {preview.text || "（空文件）"}
+            </pre>
+            <p className="mt-2 text-[11px] text-[#434655]">只读预览：密钥类内容已脱敏，超长截断。</p>
+          </div>
+        </div>
+      )}
     </div>,
     document.body,
   );

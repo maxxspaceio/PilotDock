@@ -395,7 +395,7 @@ describe("Skills 管理（v0.2.0）", () => {
     name, description: desc, version: "", valid: true, error: "",
     source: { kind: "local", label: "本地 / 未知来源", source: "", git_ref: "", subdir: "", commit: "", installed_at: "", updated_at: "" },
     locations: [], tool_keys: toolKeys,
-    linked_same_source: false, copies_inconsistent: false, system_only: false,
+    linked_same_source: false, copies_inconsistent: false, system_only: false, disabled_count: 0, all_disabled: false,
   });
   it("按工具筛选与搜索", async () => {
     const { filterSkills } = await import("./lib");
@@ -427,9 +427,9 @@ describe("Skills 管理（v0.2.0）", () => {
     const s = {
       ...skill("pdf", ["claude"]),
       locations: [
-        { path: "C:\\a\\pdf", owner_key: "claude", owner_label: "Claude Code", tool_keys: ["claude"], kind: "link", link_target: "C:\\store\\pdf", hash: "", deletable: true, note: "" },
-        { path: "C:\\b\\pdf", owner_key: "cursor", owner_label: "Cursor", tool_keys: ["cursor"], kind: "copy", link_target: "", hash: "", deletable: true, note: "" },
-        { path: "C:\\c\\pdf", owner_key: "codex", owner_label: "Codex", tool_keys: ["codex"], kind: "system", link_target: "", hash: "", deletable: false, note: "" },
+        { path: "C:\\a\\pdf", owner_key: "claude", owner_label: "Claude Code", tool_keys: ["claude"], kind: "link", link_target: "C:\\store\\pdf", hash: "", deletable: true, note: "", disabled: false },
+        { path: "C:\\b\\pdf", owner_key: "cursor", owner_label: "Cursor", tool_keys: ["cursor"], kind: "copy", link_target: "", hash: "", deletable: true, note: "", disabled: false },
+        { path: "C:\\c\\pdf", owner_key: "codex", owner_label: "Codex", tool_keys: ["codex"], kind: "system", link_target: "", hash: "", deletable: false, note: "", disabled: false },
       ],
     };
     const lines = skillDeleteSummary(s, ["C:\\a\\pdf", "C:\\b\\pdf", "C:\\c\\pdf"]);
@@ -444,7 +444,7 @@ describe("AI 工具（v0.2.0）", () => {
     key, label: key, kind, vendor: "厂商", status, version: "", install_path: "",
     detect_detail: [], total_size_bytes: 0, size_estimated: false,
     skills_key: "", skills_count: 0, official_url: "", install_hint: "", note: "",
-    running: false, last_active: "", recent_activity: false,
+    running: false, last_active: "", recent_activity: false, can_install: false,
   });
   it("状态徽标与筛选", async () => {
     const { aiToolBadge, filterAiTools } = await import("./lib");
@@ -455,6 +455,48 @@ describe("AI 工具（v0.2.0）", () => {
     expect(filterAiTools(tools, "", "IDE", false)).toHaveLength(2);
     expect(filterAiTools(tools, "", "全部", true)).toHaveLength(2);
     expect(filterAiTools(tools, "qwen", "全部", false)).toHaveLength(1);
+  });
+
+  it("Skills 状态筛选与排序、AI 工具排序", async () => {
+    const { sortFilterSkills, sortAiTools } = await import("./lib");
+    const skill = (name: string, extra: Partial<import("./lib").SkillAggregate> = {}) => ({
+      name, description: "", version: "", valid: true, error: "",
+      source: { kind: "manifest", label: "src", source: "o/r", git_ref: "", subdir: "", commit: "", installed_at: "", updated_at: "" },
+      locations: [], tool_keys: ["claude"], linked_same_source: false,
+      copies_inconsistent: false, system_only: false,
+      disabled_count: 0, all_disabled: false, ...extra,
+    });
+    const skills = [
+      skill("beta", { tool_keys: ["claude", "codex", "cursor"] }),
+      skill("alpha", { copies_inconsistent: true }),
+      skill("gamma", { disabled_count: 1 }),
+    ];
+    const updates = new Map([["beta", {
+      name: "beta", status: "update", current: "a", latest: "b",
+      source_label: "", detail: "", checked_at: "",
+    }]]);
+    expect(sortFilterSkills(skills, updates, "all", "name").map((x) => x.name))
+      .toEqual(["alpha", "beta", "gamma"]);
+    expect(sortFilterSkills(skills, updates, "all", "tools")[0].name).toBe("beta");
+    expect(sortFilterSkills(skills, updates, "update", "name").map((x) => x.name))
+      .toEqual(["beta"]);
+    expect(sortFilterSkills(skills, updates, "inconsistent", "name").map((x) => x.name))
+      .toEqual(["alpha"]);
+    expect(sortFilterSkills(skills, updates, "disabled", "name").map((x) => x.name))
+      .toEqual(["gamma"]);
+    expect(sortFilterSkills(skills, updates, "all", "update")[0].name).toBe("beta");
+
+    const tool = (key: string, status: string, size: number) => ({
+      key, label: key, kind: "CLI", vendor: "", status, version: "",
+      install_path: "", detect_detail: [], total_size_bytes: size,
+      size_estimated: false, skills_key: "", skills_count: 0,
+      official_url: "", install_hint: "", note: "", running: false,
+      last_active: "", recent_activity: false, can_install: false,
+    });
+    const tools = [tool("missing-big", "missing", 999), tool("small", "installed", 1),
+      tool("residual", "config_only", 500), tool("big", "installed", 100)];
+    expect(sortAiTools(tools, "size").map((t) => t.key))
+      .toEqual(["big", "small", "residual", "missing-big"]);
   });
 
   it("残留勾选：父目录锁定子项、合计去重、共享默认不勾", async () => {

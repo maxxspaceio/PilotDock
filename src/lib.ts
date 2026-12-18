@@ -612,7 +612,7 @@ export interface SkillToolInfo {
 export interface SkillLocation {
   path: string; owner_key: string; owner_label: string; tool_keys: string[];
   kind: "link" | "copy" | "system" | string; link_target: string;
-  hash: string; deletable: boolean; note: string;
+  hash: string; deletable: boolean; note: string; disabled: boolean;
 }
 export interface SkillSource {
   kind: "manifest" | "lock" | "git" | "local" | string; label: string;
@@ -624,6 +624,7 @@ export interface SkillAggregate {
   valid: boolean; error: string; source: SkillSource;
   locations: SkillLocation[]; tool_keys: string[];
   linked_same_source: boolean; copies_inconsistent: boolean; system_only: boolean;
+  disabled_count: number; all_disabled: boolean;
 }
 export interface SkillsScan {
   checked_at: string; tools: SkillToolInfo[]; skills: SkillAggregate[]; notes: string[];
@@ -677,6 +678,48 @@ export function filterSkills(
   });
 }
 
+export type SkillStatusFilter =
+  | "all" | "update" | "inconsistent" | "invalid" | "disabled" | "system" | "local";
+export type SkillSort = "name" | "tools" | "source" | "update";
+
+/** Skills 状态筛选 + 排序（v0.2.2 审计：166+ 技能查找效率）。 */
+export function sortFilterSkills(
+  skills: SkillAggregate[],
+  updates: ReadonlyMap<string, SkillUpdateInfo>,
+  status: SkillStatusFilter,
+  sort: SkillSort,
+): SkillAggregate[] {
+  const filtered = skills.filter((s) => {
+    switch (status) {
+      case "update": return updates.get(s.name)?.status === "update";
+      case "inconsistent": return s.copies_inconsistent;
+      case "invalid": return !s.valid;
+      case "disabled": return s.disabled_count > 0;
+      case "system": return s.system_only;
+      case "local": return s.source.kind === "local";
+      default: return true;
+    }
+  });
+  const byName = (a: SkillAggregate, b: SkillAggregate) => a.name.localeCompare(b.name);
+  return [...filtered].sort((a, b) => {
+    switch (sort) {
+      case "tools":
+        return b.tool_keys.length - a.tool_keys.length || byName(a, b);
+      case "source":
+        return a.source.label.localeCompare(b.source.label) || byName(a, b);
+      case "update": {
+        const rank = (s: SkillAggregate) =>
+          updates.get(s.name)?.status === "update" ? 0
+            : s.copies_inconsistent ? 1
+            : !s.valid ? 2 : 3;
+        return rank(a) - rank(b) || byName(a, b);
+      }
+      default:
+        return byName(a, b);
+    }
+  });
+}
+
 /** GitHub 来源输入即时校验（与后端一致，后端再校验）：owner/repo 或 https 链接 */
 export function validateGithubSource(raw: string): string | null {
   const s = raw.trim();
@@ -713,7 +756,29 @@ export interface AiToolInfo {
   total_size_bytes: number; size_estimated: boolean;
   skills_key: string; skills_count: number;
   official_url: string; install_hint: string; note: string; running: boolean;
-  last_active: string; recent_activity: boolean;
+  last_active: string; recent_activity: boolean; can_install: boolean;
+}
+export interface AiToolUpdateInfo {
+  key: string; label: string;
+  status: "update" | "latest" | "unknown" | "error" | string;
+  current: string; latest: string; detail: string;
+}
+export type AiToolSort = "size" | "name" | "skills" | "recent";
+
+/** AI 工具排序（v0.2.2）：占用大户默认在前，未安装沉底。 */
+export function sortAiTools(tools: AiToolInfo[], sort: AiToolSort): AiToolInfo[] {
+  const statusRank = (t: AiToolInfo) =>
+    t.status === "installed" ? 0 : t.status === "config_only" ? 1 : 2;
+  return [...tools].sort((a, b) => {
+    const rankDiff = statusRank(a) - statusRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    switch (sort) {
+      case "name": return a.label.localeCompare(b.label);
+      case "skills": return b.skills_count - a.skills_count || b.total_size_bytes - a.total_size_bytes;
+      case "recent": return b.last_active.localeCompare(a.last_active) || b.total_size_bytes - a.total_size_bytes;
+      default: return b.total_size_bytes - a.total_size_bytes || a.label.localeCompare(b.label);
+    }
+  });
 }
 export interface AiToolsScan { checked_at: string; tools: AiToolInfo[] }
 export interface AiPathItem {

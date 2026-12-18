@@ -173,6 +173,9 @@ pub struct SkillLocation {
     pub hash: String,
     pub deletable: bool,
     pub note: String,
+    /// 已禁用（目录名带 .disabled 后缀，工具不会加载；可重新启用）
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -206,6 +209,11 @@ pub struct SkillAggregate {
     /// 存在内容指纹不一致的副本
     pub copies_inconsistent: bool,
     pub system_only: bool,
+    /// 已禁用的位置数 / 全部位置均已禁用
+    #[serde(default)]
+    pub disabled_count: usize,
+    #[serde(default)]
+    pub all_disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -731,7 +739,10 @@ pub fn aggregate_skills(
     let mut groups: Vec<(String, Vec<ScannedSkill>)> = Vec::new();
     for item in scanned {
         let name = if item.frontmatter.name.is_empty() {
-            item.dir_name.clone()
+            item.dir_name
+                .strip_suffix(".disabled")
+                .unwrap_or(&item.dir_name)
+                .to_string()
         } else {
             item.frontmatter.name.clone()
         };
@@ -786,6 +797,9 @@ pub fn aggregate_skills(
                 linked_same_source,
                 copies_inconsistent,
                 system_only: group.iter().all(|g| g.location.kind == "system"),
+                disabled_count: group.iter().filter(|g| g.location.disabled).count(),
+                all_disabled: !group.is_empty()
+                    && group.iter().all(|g| g.location.disabled),
             }
         })
         .collect();
@@ -1045,6 +1059,7 @@ mod tests {
                 hash: hash.into(),
                 deletable: kind != "system",
                 note: String::new(),
+                disabled: false,
             },
             canonical: canonical.into(),
             git_remote: String::new(),

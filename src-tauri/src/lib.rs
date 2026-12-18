@@ -1,6 +1,6 @@
 use pilotdock_core::{ai_tools, ai_tools_fs, core, platform, skills, skills_fs};
 use core::{AssocPath, EnvVar, InstalledApp, MiddlewareDetail, MiddlewareInfo, PackageSourceInfo, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, SystemComponents, WingetUpgrade};
-use ai_tools::{AiToolDetail, AiToolsScan, ResidualPreview, ResidualSelection};
+use ai_tools::{AiToolDetail, AiToolUpdateInfo, AiToolsScan, ResidualPreview, ResidualSelection};
 use skills::{SkillInstallPreview, SkillUpdateInfo, SkillsScan};
 
 // 所有命令一律 async + spawn_blocking：同步命令在 Tauri 2 主线程执行，
@@ -295,6 +295,36 @@ async fn update_skill(name: String) -> Result<String, String> {
     blocking(move || skills_fs::update_skill(&name)).await
 }
 
+/// 启用/禁用技能位置（改名 .disabled，不删除）。
+#[tauri::command]
+async fn toggle_skill_location(name: String, path: String, enable: bool) -> Result<String, String> {
+    blocking(move || skills_fs::toggle_skill_location(&name, &path, enable)).await
+}
+
+/// 把已有技能分发到更多工具（链接/复制，冲突跳过）。
+#[tauri::command]
+async fn distribute_skill(name: String, tool_keys: Vec<String>, mode: String) -> Result<String, String> {
+    blocking(move || skills_fs::distribute_skill(&name, &tool_keys, &mode)).await
+}
+
+/// 副本收敛为链接同源（副本先备份）。
+#[tauri::command]
+async fn converge_skill(name: String) -> Result<String, String> {
+    blocking(move || skills_fs::converge_skill(&name)).await
+}
+
+/// 导出技能清单 JSON 到下载目录。
+#[tauri::command]
+async fn export_skills_list() -> Result<String, String> {
+    blocking(skills_fs::export_skills_list).await
+}
+
+/// 导入技能清单（GitHub 来源分组批量重装）。
+#[tauri::command]
+async fn import_skills_list(path: String) -> Result<String, String> {
+    blocking(move || skills_fs::import_skills_list(&path)).await
+}
+
 // ---------------- AI 工具（v0.2.0） ----------------
 
 /// AI 工具多路检测（注册表/命令/npm/扩展/配置目录）与总占用。
@@ -331,6 +361,30 @@ async fn clean_ai_residuals(selections: Vec<ResidualSelection>, backup: bool) ->
 #[tauri::command]
 async fn read_ai_file_preview(path: String) -> Result<String, String> {
     blocking(move || ai_tools_fs::read_ai_file_preview(&path)).await
+}
+
+/// 一键安装/更新 AI 工具（注册表内核实过的 winget/npm 命令）。
+#[tauri::command]
+async fn install_ai_tool(key: String, update: bool) -> Result<String, String> {
+    blocking(move || ai_tools_fs::install_ai_tool(&key, update)).await
+}
+
+/// 检查 AI 工具更新（npm registry 最新版比对）。
+#[tauri::command]
+async fn check_ai_tool_updates() -> Vec<AiToolUpdateInfo> {
+    blocking(ai_tools_fs::check_ai_tool_updates).await
+}
+
+/// 读取 md 配置原文（应用内编辑用）。
+#[tauri::command]
+async fn read_ai_md_file(path: String) -> Result<String, String> {
+    blocking(move || ai_tools_fs::read_ai_md_file(&path)).await
+}
+
+/// 应用内编辑 md 配置（保存前备份）。
+#[tauri::command]
+async fn write_ai_md_file(path: String, content: String) -> Result<String, String> {
+    blocking(move || ai_tools_fs::write_ai_md_file(&path, &content)).await
 }
 
 /// 启动时把主窗口钳制到当前显示器工作区（扣除任务栏）内并按工作区居中。
@@ -389,8 +443,11 @@ pub fn run() {
             get_app_icon, export_env_file, import_env_vars, fix_runtime_env,
             scan_skills, preview_skill_install, install_skills, delete_skill,
             check_skill_updates, update_skill,
+            toggle_skill_location, distribute_skill, converge_skill,
+            export_skills_list, import_skills_list,
             scan_ai_tools, get_ai_tool_detail, clean_ai_tool_temp, read_ai_file_preview,
-            get_ai_residual_preview, clean_ai_residuals
+            get_ai_residual_preview, clean_ai_residuals,
+            install_ai_tool, check_ai_tool_updates, read_ai_md_file, write_ai_md_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running PilotDock");

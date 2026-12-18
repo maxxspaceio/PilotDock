@@ -317,32 +317,32 @@ export const DEMO_SKILLS: SkillsScan = {
       valid: true, error: "",
       source: { kind: "manifest", label: "PilotDock 安装 · anthropics/skills", source: "anthropics/skills", git_ref: "", subdir: "skills/pdf", commit: "a1b2c3d4e5f6", installed_at: "2026-12-10 10:00:00", updated_at: "2026-12-10 10:00:00" },
       locations: [
-        { path: `${H}\\.claude\\skills\\pdf-tools`, owner_key: "claude", owner_label: "Claude Code", tool_keys: ["claude"], kind: "link", link_target: `${H}\\AppData\\Roaming\\PilotDock\\skills-store\\pdf-tools`, hash: "aa11bb22cc33dd44", deletable: true, note: "链接：删除只删链接，不动目标目录" },
-        { path: `${H}\\.agents\\skills\\pdf-tools`, owner_key: "agents", owner_label: "通用 (.agents)", tool_keys: ["agents", "codex", "cursor", "copilot", "qwen"], kind: "link", link_target: `${H}\\AppData\\Roaming\\PilotDock\\skills-store\\pdf-tools`, hash: "aa11bb22cc33dd44", deletable: true, note: "链接：删除只删链接，不动目标目录" },
+        { path: `${H}\\.claude\\skills\\pdf-tools`, owner_key: "claude", owner_label: "Claude Code", tool_keys: ["claude"], kind: "link", link_target: `${H}\\AppData\\Roaming\\PilotDock\\skills-store\\pdf-tools`, hash: "aa11bb22cc33dd44", deletable: true, note: "链接：删除只删链接，不动目标目录", disabled: false },
+        { path: `${H}\\.agents\\skills\\pdf-tools`, owner_key: "agents", owner_label: "通用 (.agents)", tool_keys: ["agents", "codex", "cursor", "copilot", "qwen"], kind: "link", link_target: `${H}\\AppData\\Roaming\\PilotDock\\skills-store\\pdf-tools`, hash: "aa11bb22cc33dd44", deletable: true, note: "链接：删除只删链接，不动目标目录", disabled: false },
       ],
       tool_keys: ["claude", "codex", "cursor", "copilot", "qwen", "agents"],
-      linked_same_source: true, copies_inconsistent: false, system_only: false,
+      linked_same_source: true, copies_inconsistent: false, system_only: false, disabled_count: 0, all_disabled: false,
     },
     {
       name: "web-search", description: "联网搜索并总结来源", version: "",
       valid: true, error: "",
       source: { kind: "lock", label: "skills CLI · vercel-labs/agent-skills", source: "vercel-labs/agent-skills", git_ref: "main", subdir: "skills/web-search", commit: "", installed_at: "2026-12-01 09:00:00", updated_at: "" },
       locations: [
-        { path: `${H}\\.cursor\\skills\\web-search`, owner_key: "cursor", owner_label: "Cursor", tool_keys: ["cursor"], kind: "copy", link_target: "", hash: "1111222233334444", deletable: true, note: "" },
-        { path: `${H}\\.qwen\\skills\\web-search`, owner_key: "qwen", owner_label: "Qwen Code", tool_keys: ["qwen"], kind: "copy", link_target: "", hash: "9999888877776666", deletable: true, note: "" },
+        { path: `${H}\\.cursor\\skills\\web-search`, owner_key: "cursor", owner_label: "Cursor", tool_keys: ["cursor"], kind: "copy", link_target: "", hash: "1111222233334444", deletable: true, note: "", disabled: false },
+        { path: `${H}\\.qwen\\skills\\web-search`, owner_key: "qwen", owner_label: "Qwen Code", tool_keys: ["qwen"], kind: "copy", link_target: "", hash: "9999888877776666", deletable: true, note: "", disabled: true },
       ],
       tool_keys: ["cursor", "qwen"],
-      linked_same_source: false, copies_inconsistent: true, system_only: false,
+      linked_same_source: false, copies_inconsistent: true, system_only: false, disabled_count: 1, all_disabled: false,
     },
     {
       name: "builtin-helper", description: "Codex 内置技能示例", version: "",
       valid: true, error: "",
       source: { kind: "local", label: "本地 / 未知来源", source: "", git_ref: "", subdir: "", commit: "", installed_at: "", updated_at: "" },
       locations: [
-        { path: `${H}\\.codex\\skills\\.system\\builtin-helper`, owner_key: "codex", owner_label: "Codex", tool_keys: ["codex"], kind: "system", link_target: "", hash: "5555666677778888", deletable: false, note: "Codex 内置技能（.system），只读不可删" },
+        { path: `${H}\\.codex\\skills\\.system\\builtin-helper`, owner_key: "codex", owner_label: "Codex", tool_keys: ["codex"], kind: "system", link_target: "", hash: "5555666677778888", deletable: false, note: "Codex 内置技能（.system），只读不可删", disabled: false },
       ],
       tool_keys: ["codex"],
-      linked_same_source: false, copies_inconsistent: false, system_only: true,
+      linked_same_source: false, copies_inconsistent: false, system_only: true, disabled_count: 0, all_disabled: false,
     },
   ],
 };
@@ -356,7 +356,7 @@ const aiTool = (p: Partial<AiToolsScan["tools"][number]> & { key: string; label:
   kind: "CLI", vendor: "", status: "missing", version: "", install_path: "",
   detect_detail: [] as string[], total_size_bytes: 0, size_estimated: false,
   skills_key: "", skills_count: 0, official_url: "", install_hint: "", note: "",
-  running: false, last_active: "", recent_activity: false, ...p,
+  running: false, last_active: "", recent_activity: false, can_install: false, ...p,
 });
 export const DEMO_AI_TOOLS: AiToolsScan = {
   checked_at: "演示扫描",
@@ -369,7 +369,7 @@ export const DEMO_AI_TOOLS: AiToolsScan = {
     aiTool({ key: "codex", label: "Codex", kind: "CLI+IDE插件", vendor: "OpenAI", status: "installed", version: "0.5.1", detect_detail: ["VS Code 扩展已安装", "配置目录 ~/.codex"], total_size_bytes: 210_000_000, skills_key: "codex", skills_count: 2 }),
     aiTool({ key: "trae", label: "Trae", kind: "IDE", vendor: "字节跳动", status: "config_only", detect_detail: ["配置目录 ~/AppData/Roaming/Trae CN"], total_size_bytes: 900_000_000, last_active: "2026-12-17 22:10", recent_activity: true, note: "国际版配置 %APPDATA%\\Trae、国内版 %APPDATA%\\Trae CN；Skills 目录说法来自社区帖，未官方核实，仅探测展示。" }),
     aiTool({ key: "windsurf", label: "Windsurf", kind: "IDE", vendor: "Codeium / Cognition", status: "missing", official_url: "https://windsurf.com", install_hint: "官网下载安装包", skills_key: "windsurf" }),
-    aiTool({ key: "gemini", label: "Gemini CLI", kind: "CLI", vendor: "Google", status: "missing", install_hint: "npm install -g @google/gemini-cli", skills_key: "gemini" }),
+    aiTool({ key: "gemini", label: "Gemini CLI", kind: "CLI", vendor: "Google", status: "missing", install_hint: "npm install -g @google/gemini-cli", skills_key: "gemini", can_install: true }),
   ],
 };
 

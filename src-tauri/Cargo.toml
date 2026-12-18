@@ -1,6 +1,6 @@
 [package]
 name = "pilotdock"
-version = "0.2.1"
+version = "0.2.2"
 description = "PilotDock — Windows 系统驾驶舱：已安装程序、开发环境、环境变量"
 authors = ["MaxxSpace"]
 edition = "2021"
