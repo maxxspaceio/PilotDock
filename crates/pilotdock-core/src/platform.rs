@@ -147,6 +147,24 @@ fn run_capture_timeout_status(program: &str, args: &[&str], timeout_secs: u64) -
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn().map_err(|e| format!("无法运行 {program}：{e}"))?;
+    // stdout/stderr 并发读取：长输出（pip install 等）超过管道缓冲时，
+    // 先 wait 再读会让子进程写阻塞、误判超时。
+    let mut stdout_pipe = child.stdout.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut so) = stdout_pipe.take() {
+            let _ = so.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut se) = stderr_pipe.take() {
+            let _ = se.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     let success = loop {
         match child.try_wait() {
@@ -155,6 +173,8 @@ fn run_capture_timeout_status(program: &str, args: &[&str], timeout_secs: u64) -
                 if std::time::Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
                     return Err(format!("{program} 执行超时（>{timeout_secs}s），已终止"));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -162,14 +182,8 @@ fn run_capture_timeout_status(program: &str, args: &[&str], timeout_secs: u64) -
             Err(e) => return Err(format!("等待 {program} 失败：{e}")),
         }
     };
-    let mut stdout = Vec::new();
-    if let Some(mut so) = child.stdout.take() {
-        let _ = so.read_to_end(&mut stdout);
-    }
-    let mut stderr = Vec::new();
-    if let Some(mut se) = child.stderr.take() {
-        let _ = se.read_to_end(&mut stderr);
-    }
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
     Ok((success, output_text(&stdout, &stderr)))
 }
 
@@ -1239,6 +1253,216 @@ pub fn check_pip_outdated() -> Result<Vec<RuntimeDetailEntry>, String> {
         return Err(format!("pip list --outdated 未返回可解析结果：{}", out.trim().chars().take(300).collect::<String>()));
     }
     Ok(entries)
+}
+
+
+/// npm 程序名：Windows 上是 npm.cmd（.cmd 需经 cmd 解释，Command 直接
+/// 以参数数组启动 .cmd 在新版 Rust 中可正常工作且参数不经 shell 拼接）。
+fn npm_program() -> &'static str {
+    if cfg!(windows) { "npm.cmd" } else { "npm" }
+}
+
+/// npm 全局包可更新检查。注意 npm outdated 有可更新时退出码为 1，
+/// 不能只看退出码，要解析 JSON 输出。
+pub fn check_npm_outdated() -> Result<Vec<RuntimeDetailEntry>, String> {
+    let (success, out) = run_capture_timeout_status(
+        npm_program(), &["outdated", "-g", "--json"], 60)?;
+    let entries = parse_npm_outdated_json(&out);
+    if entries.is_empty() && !success && !out.trim().starts_with('{') {
+        return Err(format!("npm outdated -g 未返回可解析结果：{}",
+            out.trim().chars().take(300).collect::<String>()));
+    }
+    Ok(entries)
+}
+
+fn tail_text(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        text.trim().to_string()
+    } else {
+        format!("…（输出过长，仅保留末尾）\n{}",
+            chars[chars.len() - max_chars..].iter().collect::<String>().trim())
+    }
+}
+
+/// 包增删更新执行：参数数组传递（核心已做白名单校验），后台队列串行调用。
+/// 成功/失败都写历史日志；失败保留完整输出尾部供任务面板查看。
+pub fn manage_package(manager: &str, action: &str, spec: &str) -> Result<String, String> {
+    let args = package_command_args(manager, action, spec)?;
+    let (program, manager_label) = match manager {
+        "pip" => ("python", "Python 库"),
+        "npm" => (npm_program(), "npm 全局包"),
+        _ => return Err(format!("未知包管理器：{manager}")),
+    };
+    let action_label = match action {
+        "install" => "安装", "uninstall" => "删除", "update" => "更新",
+        _ => return Err(format!("未知包管理操作：{action}")),
+    };
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let timeout = if action == "uninstall" { 180 } else { 600 };
+    let result = run_capture_timeout_status(program, &arg_refs, timeout);
+    match result {
+        Ok((true, out)) => {
+            log_history(&format!("{manager_label}{action_label}"),
+                &format!("{spec} 成功"));
+            Ok(format!("{manager_label}「{spec}」{action_label}完成。\n{}", tail_text(&out, 4000)))
+        }
+        Ok((false, out)) => {
+            log_history(&format!("{manager_label}{action_label}"),
+                &format!("{spec} 失败"));
+            Err(format!("{manager_label}「{spec}」{action_label}失败（命令退出码非 0）。\n{}",
+                tail_text(&out, 6000)))
+        }
+        Err(e) => {
+            log_history(&format!("{manager_label}{action_label}"),
+                &format!("{spec} 失败：{e}"));
+            Err(format!("{manager_label}「{spec}」{action_label}失败：{e}"))
+        }
+    }
+}
+
+/// pip 用户配置文件候选（与详情展示一致）；返回现有文件或将写入的目标路径。
+fn pip_config_path() -> PathBuf {
+    let home = home_dir();
+    let candidates = [
+        std::env::var("APPDATA").map(|d| PathBuf::from(d).join("pip").join("pip.ini"))
+            .unwrap_or_default(),
+        home.join("pip").join("pip.ini"),
+        home.join(".config").join("pip").join("pip.conf"),
+    ];
+    for c in &candidates {
+        if !c.as_os_str().is_empty() && c.exists() {
+            return c.clone();
+        }
+    }
+    if cfg!(windows) {
+        candidates[0].clone()
+    } else {
+        candidates[2].clone()
+    }
+}
+
+/// npm userconfig 路径：优先问 npm 本人，失败回退 ~/.npmrc。
+fn npm_userconfig_path() -> PathBuf {
+    if let Ok(out) = run_capture_timeout(npm_program(), &["config", "get", "userconfig"], 15) {
+        let p = out.trim().lines().next().unwrap_or("").trim();
+        if !p.is_empty() && p != "undefined" {
+            return PathBuf::from(p);
+        }
+    }
+    home_dir().join(".npmrc")
+}
+
+/// 配置写入前备份：同目录 .bak-时间戳；文件不存在则无需备份。
+fn backup_config_file(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let backup = path.with_extension(format!(
+        "{}.bak-{stamp}",
+        path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()));
+    std::fs::copy(path, &backup).ok()
+        .map(|_| backup.to_string_lossy().to_string())
+}
+
+fn env_override(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// 当前更新源信息（pip index-url / npm registry）。
+pub fn get_package_source(manager: &str) -> Result<PackageSourceInfo, String> {
+    let presets = package_source_presets(manager);
+    let (current_url, config_path, note) = match manager {
+        "pip" => {
+            let path = pip_config_path();
+            if let Some(env_url) = env_override(&["PIP_INDEX_URL", "PIP_INDEXURL"]) {
+                (redact_url_credentials(&env_url), path,
+                 "环境变量 PIP_INDEX_URL 正在覆盖配置文件，切换配置后需清除该变量才生效。".to_string())
+            } else {
+                let configured = read_config_text(&path)
+                    .and_then(|t| parse_config_value(&t, "index-url"));
+                match configured {
+                    Some(url) => (url, path, String::new()),
+                    None => (PIP_OFFICIAL_INDEX.to_string(), path,
+                             "未配置（使用官方 PyPI 默认源）".to_string()),
+                }
+            }
+        }
+        "npm" => {
+            let path = npm_userconfig_path();
+            if let Some(env_url) = env_override(&["npm_config_registry", "NPM_CONFIG_REGISTRY"]) {
+                (redact_url_credentials(&env_url), path,
+                 "环境变量 npm_config_registry 正在覆盖配置文件，切换配置后需清除该变量才生效。".to_string())
+            } else {
+                let out = run_capture_timeout(npm_program(), &["config", "get", "registry"], 15)
+                    .map_err(|e| format!("读取 npm registry 失败（npm 可能未安装）：{e}"))?;
+                let url = out.trim().lines().next().unwrap_or("").trim().to_string();
+                let url = if url.is_empty() || url == "undefined" {
+                    NPM_OFFICIAL_REGISTRY.to_string()
+                } else {
+                    redact_url_credentials(&url)
+                };
+                let configured = read_config_text(&path)
+                    .and_then(|t| parse_config_value(&t, "registry")).is_some();
+                let note = if !configured && match_source_preset("npm", &url)
+                    .map(|p| p.name == "官方 npm").unwrap_or(false) {
+                    "未配置（使用官方 npm 默认源）".to_string()
+                } else { String::new() };
+                (url, path, note)
+            }
+        }
+        _ => return Err(format!("未知包管理器：{manager}")),
+    };
+    let preset = match_source_preset(manager, &current_url);
+    let is_default = preset.as_ref().map(|p| {
+        p.url == PIP_OFFICIAL_INDEX || p.url == NPM_OFFICIAL_REGISTRY
+    }).unwrap_or(false);
+    Ok(PackageSourceInfo {
+        manager: manager.to_string(),
+        current_name: preset.map(|p| p.name).unwrap_or_else(|| "自定义".to_string()),
+        current_url,
+        is_default,
+        config_path: config_path.to_string_lossy().to_string(),
+        note,
+        presets,
+    })
+}
+
+/// 切换更新源：url 为空 = 恢复官方源。写入前备份原配置文件，
+/// 通过 pip/npm 自身的 config 命令写入（不手改文件格式）。
+pub fn set_package_source(manager: &str, url: &str) -> Result<PackageSourceInfo, String> {
+    let target = if url.trim().is_empty() {
+        match manager {
+            "pip" => PIP_OFFICIAL_INDEX.to_string(),
+            "npm" => NPM_OFFICIAL_REGISTRY.to_string(),
+            _ => return Err(format!("未知包管理器：{manager}")),
+        }
+    } else {
+        validate_source_url(url)?
+    };
+    let (program, args, config_path, label) = match manager {
+        "pip" => ("python",
+                  vec!["-m".to_string(), "pip".to_string(), "config".to_string(),
+                       "set".to_string(), "global.index-url".to_string(), target.clone()],
+                  pip_config_path(), "pip 更新源"),
+        "npm" => (npm_program(),
+                  vec!["config".to_string(), "set".to_string(),
+                       "registry".to_string(), target.clone()],
+                  npm_userconfig_path(), "npm 更新源"),
+        _ => return Err(format!("未知包管理器：{manager}")),
+    };
+    let backup = backup_config_file(&config_path);
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (success, out) = run_capture_timeout_status(program, &arg_refs, 30)?;
+    if !success {
+        return Err(format!("切换{label}失败（命令退出码非 0）。\n{}", tail_text(&out, 3000)));
+    }
+    log_history(&format!("切换{label}"), &format!(
+        "切换为 {target}{}",
+        backup.as_ref().map(|b| format!("（原配置已备份：{b}）")).unwrap_or_default()));
+    get_package_source(manager)
 }
 
 pub fn runtime_details(key: &str) -> Result<RuntimeDetail, String> {

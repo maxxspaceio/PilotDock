@@ -2141,6 +2141,334 @@ pub fn classify_add_appx_error(output: &str) -> String {
         output.trim())
 }
 
+
+// ---------- 包管理（pip 库 / npm 全局包增删更新 + 更新源） ----------
+//
+// 安全模型：包名/版本约束严格白名单校验，子进程参数数组传递，
+// 绝不拼 shell 字符串；自定义更新源只允许 http/https 合法主机、
+// 不带凭据。所有写操作由前端确认后进后台串行队列执行。
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackageSourcePreset {
+    pub name: String,
+    pub url: String,
+}
+
+/// 当前更新源信息：抽屉「目录与配置」页签显著展示，可复制/打开/切换。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PackageSourceInfo {
+    /// pip / npm
+    pub manager: String,
+    pub current_url: String,
+    /// 预设名（官方 PyPI/清华大学/…）；不匹配任何预设为「自定义」
+    pub current_name: String,
+    /// 当前是否为官方源（未配置时 current_url 即官方源，标注默认）
+    pub is_default: bool,
+    /// 配置文件路径（pip.ini / .npmrc），不存在时为将写入的目标路径
+    pub config_path: String,
+    /// 补充说明（如环境变量覆盖配置时提示）
+    pub note: String,
+    pub presets: Vec<PackageSourcePreset>,
+}
+
+pub const PIP_OFFICIAL_INDEX: &str = "https://pypi.org/simple";
+pub const NPM_OFFICIAL_REGISTRY: &str = "https://registry.npmjs.org/";
+
+/// 更新源预设：只填确切知道的官方/知名镜像地址，绝不猜 URL。
+pub fn package_source_presets(manager: &str) -> Vec<PackageSourcePreset> {
+    let raw: &[(&str, &str)] = match manager {
+        "pip" => &[
+            ("官方 PyPI", PIP_OFFICIAL_INDEX),
+            ("清华大学", "https://pypi.tuna.tsinghua.edu.cn/simple"),
+            ("阿里云", "https://mirrors.aliyun.com/pypi/simple/"),
+            ("腾讯云", "https://mirrors.cloud.tencent.com/pypi/simple"),
+            ("中科大", "https://pypi.mirrors.ustc.edu.cn/simple/"),
+        ],
+        "npm" => &[
+            ("官方 npm", NPM_OFFICIAL_REGISTRY),
+            ("npmmirror（淘宝）", "https://registry.npmmirror.com/"),
+            ("腾讯云", "https://mirrors.cloud.tencent.com/npm/"),
+            ("华为云", "https://repo.huaweicloud.com/repository/npm/"),
+        ],
+        _ => &[],
+    };
+    raw.iter().map(|(n, u)| PackageSourcePreset {
+        name: n.to_string(), url: u.to_string(),
+    }).collect()
+}
+
+fn normalize_source_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_lowercase()
+}
+
+/// 当前源匹配预设（忽略尾斜杠与大小写）；不匹配返回 None（自定义源）。
+pub fn match_source_preset(manager: &str, url: &str) -> Option<PackageSourcePreset> {
+    let target = normalize_source_url(url);
+    package_source_presets(manager).into_iter()
+        .find(|p| normalize_source_url(&p.url) == target)
+}
+
+/// 自定义更新源 URL 校验：只允许 http/https、合法主机、不带凭据/查询串。
+/// 凭据型私有源不在支持范围（避免把密码写进配置与日志）。
+pub fn validate_source_url(url: &str) -> Result<String, String> {
+    let u = url.trim();
+    let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"))
+        .ok_or_else(|| "更新源必须是 http:// 或 https:// 开头的完整链接".to_string())?;
+    if u.len() > 512 || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("更新源链接含空白或异常字符".into());
+    }
+    if u.contains(['?', '#', '"', '\'', '<', '>', '`', ';', '|', '&', '$', '\\']) {
+        return Err("更新源链接含不允许的字符（不支持查询串/凭据）".into());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("更新源链接不能带账号密码凭据".into());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h, Some(p)),
+        _ => (authority, None),
+    };
+    if let Some(p) = port {
+        if p.parse::<u32>().map(|n| n == 0 || n > 65535).unwrap_or(true) {
+            return Err("更新源端口不合法".into());
+        }
+    }
+    let host_ok = host == "localhost"
+        || (host.contains('.')
+            && host.split('.').all(|label| {
+                !label.is_empty() && label.len() <= 63
+                    && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    && !label.starts_with('-') && !label.ends_with('-')
+            }));
+    if !host_ok {
+        return Err("更新源主机名不合法".into());
+    }
+    let path = &rest[authority.len()..];
+    if !path.chars().all(|c| c.is_ascii_alphanumeric() || "._~%/-".contains(c)) {
+        return Err("更新源路径含不允许的字符".into());
+    }
+    Ok(u.to_string())
+}
+
+fn is_pkg_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+/// 单个包名片段（pip 名 / npm scope / npm 名）：首尾必须是字母数字。
+fn validate_pkg_name_segment(seg: &str) -> bool {
+    !seg.is_empty() && seg.len() <= 128
+        && seg.chars().all(is_pkg_name_char)
+        && seg.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && seg.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
+/// pip 包规格：name[extra1,extra2] 后接可选版本约束（==/>=/<=/~/!=/>/<，
+/// 逗号分隔多条）。拒绝空格、URL 直引（@）、注入字符。
+fn validate_pip_spec(spec: &str) -> Result<String, String> {
+    let s = spec.trim();
+    if s.is_empty() || s.len() > 214 {
+        return Err("包名不能为空且不能过长".into());
+    }
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("包规格不能含空格（一次添加一个库）".into());
+    }
+    // 拆 extras
+    let (name_part, rest) = match s.find('[') {
+        Some(i) => {
+            let close = s[i..].find(']').map(|j| i + j)
+                .ok_or_else(|| "extras 的 [ ] 不配对".to_string())?;
+            let extras = &s[i + 1..close];
+            if extras.is_empty()
+                || !extras.split(',').all(validate_pkg_name_segment) {
+                return Err("extras 名称不合法".into());
+            }
+            (&s[..i], &s[close + 1..])
+        }
+        None => {
+            // 无 extras 时约束从第一个比较运算符开始
+            let cut = s.find(['<', '>', '=', '!', '~']).unwrap_or(s.len());
+            (&s[..cut], &s[cut..])
+        }
+    };
+    if !validate_pkg_name_segment(name_part) {
+        return Err(format!("包名不合法：{name_part}（只允许字母、数字、-、_、.）"));
+    }
+    if !rest.is_empty() {
+        for clause in rest.split(',') {
+            let op_len = ["==", ">=", "<=", "~=", "!="].iter()
+                .find(|op| clause.starts_with(**op)).map(|op| op.len())
+                .or_else(|| clause.starts_with(['>', '<']).then_some(1))
+                .ok_or_else(|| format!("版本约束不合法：{clause}（支持 ==、>=、<=、~=、!=、>、<）"))?;
+            let version = &clause[op_len..];
+            if version.is_empty() || version.len() > 64
+                || !version.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+                || !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '*' | '+' | '!' | '_' | '-')) {
+                return Err(format!("版本号不合法：{version}"));
+            }
+        }
+    }
+    Ok(s.to_string())
+}
+
+/// npm 包规格：name[@版本/标签] 或 @scope/name[@版本/标签]。
+/// 拒绝 git/file/URL 规格（含 :）、路径穿越与注入字符。
+fn validate_npm_spec(spec: &str) -> Result<String, String> {
+    let s = spec.trim();
+    if s.is_empty() || s.len() > 214 {
+        return Err("包名不能为空且不能过长".into());
+    }
+    if s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("包规格不能含空格（一次添加一个包）".into());
+    }
+    if s.contains([':', ';', '|', '&', '$', '`', '"', '\'', '<', '>', '\\', '#', '?']) {
+        return Err("只支持包名[@版本] 规格，不支持 git/file/URL 地址".into());
+    }
+    let (name_part, version) = if let Some(scoped) = s.strip_prefix('@') {
+        // @scope/name[@version]
+        let slash = scoped.find('/')
+            .ok_or_else(|| "作用域包格式应为 @scope/name".to_string())?;
+        let scope = &scoped[..slash];
+        if !validate_pkg_name_segment(scope) {
+            return Err(format!("作用域不合法：@{scope}"));
+        }
+        let after = &scoped[slash + 1..];
+        match after.rfind('@') {
+            Some(i) => (&s[..1 + slash + 1 + i], Some(&after[i + 1..])),
+            None => (s, None),
+        }
+    } else {
+        match s.rfind('@') {
+            Some(i) if i > 0 => (&s[..i], Some(&s[i + 1..])),
+            _ => (s, None),
+        }
+    };
+    let bare_name = name_part.strip_prefix('@')
+        .map(|scoped| scoped.split('/').nth(1).unwrap_or(""))
+        .unwrap_or(name_part);
+    if !validate_pkg_name_segment(bare_name) {
+        return Err(format!("包名不合法：{name_part}（只允许字母、数字、-、_、.）"));
+    }
+    if let Some(v) = version {
+        let v = v.strip_prefix(['^', '~']).unwrap_or(v);
+        if v.is_empty() || v.len() > 64
+            || !v.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+            || !v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | 'x' | 'X')) {
+            return Err(format!("版本号/标签不合法：{v}"));
+        }
+    }
+    Ok(s.to_string())
+}
+
+/// 添加库的包规格校验（manager: pip / npm），返回规范化规格。
+pub fn validate_package_spec(manager: &str, spec: &str) -> Result<String, String> {
+    match manager {
+        "pip" => validate_pip_spec(spec),
+        "npm" => validate_npm_spec(spec),
+        _ => Err(format!("未知包管理器：{manager}")),
+    }
+}
+
+/// 从规格提取纯包名（删除/更新用；npm 保留 @scope/）。
+pub fn package_name_of(manager: &str, spec: &str) -> String {
+    let s = spec.trim();
+    match manager {
+        "pip" => {
+            let cut = s.find(['[', '<', '>', '=', '!', '~']).unwrap_or(s.len());
+            s[..cut].to_string()
+        }
+        "npm" => {
+            if let Some(scoped) = s.strip_prefix('@') {
+                if let Some(slash) = scoped.find('/') {
+                    let after = &scoped[slash + 1..];
+                    return match after.rfind('@') {
+                        Some(i) => s[..1 + slash + 1 + i].to_string(),
+                        None => s.to_string(),
+                    };
+                }
+                s.to_string()
+            } else {
+                match s.rfind('@') {
+                    Some(i) if i > 0 => s[..i].to_string(),
+                    _ => s.to_string(),
+                }
+            }
+        }
+        _ => s.to_string(),
+    }
+}
+
+/// 删除/更新的纯包名校验（不带版本约束）。
+pub fn validate_package_name(manager: &str, name: &str) -> Result<String, String> {
+    let spec = validate_package_spec(manager, name)?;
+    let pure = package_name_of(manager, &spec);
+    if pure != spec {
+        return Err("删除/更新只接受纯包名，不带版本约束".into());
+    }
+    Ok(pure)
+}
+
+/// 基础包：删除需额外警告（删 pip/npm 自身会让包管理失效）。
+pub fn is_protected_package(manager: &str, name: &str) -> bool {
+    let n = package_name_of(manager, name).to_lowercase();
+    match manager {
+        "pip" => matches!(n.as_str(), "pip" | "setuptools" | "wheel"),
+        "npm" => n == "npm" || n == "corepack",
+        _ => false,
+    }
+}
+
+/// 构造包管理命令参数（参数数组，绝不拼 shell）。
+/// pip 的程序是 python（参数含 -m pip），npm 的程序是 npm(.cmd)。
+/// action: install（spec 可带版本约束）/ uninstall / update（纯包名）。
+pub fn package_command_args(manager: &str, action: &str, spec: &str) -> Result<Vec<String>, String> {
+    match (manager, action) {
+        ("pip", "install") => {
+            let spec = validate_package_spec(manager, spec)?;
+            return Ok(vec!["-m".into(), "pip".into(), "install".into(),
+                "--disable-pip-version-check".into(), "--no-input".into(), spec]);
+        }
+        ("pip", "update") => {
+            let name = validate_package_name(manager, spec)?;
+            return Ok(vec!["-m".into(), "pip".into(), "install".into(),
+                "--disable-pip-version-check".into(), "--no-input".into(),
+                "--upgrade".into(), name]);
+        }
+        ("pip", "uninstall") => {
+            let name = validate_package_name(manager, spec)?;
+            return Ok(vec!["-m".into(), "pip".into(), "uninstall".into(),
+                "-y".into(), name]);
+        }
+        ("npm", "install") => {
+            let spec = validate_package_spec(manager, spec)?;
+            return Ok(vec!["install".into(), "-g".into(), spec]);
+        }
+        ("npm", "update") => {
+            let name = validate_package_name(manager, spec)?;
+            return Ok(vec!["install".into(), "-g".into(), format!("{name}@latest")]);
+        }
+        ("npm", "uninstall") => {
+            let name = validate_package_name(manager, spec)?;
+            return Ok(vec!["uninstall".into(), "-g".into(), name]);
+        }
+        _ => return Err(format!("不支持的包管理操作：{manager}/{action}")),
+    };
+}
+
+/// 解析 npm outdated -g --json：{name: {current, wanted, latest}}。
+/// 注意 npm outdated 有可更新时退出码为 1，调用方不能只看退出码。
+pub fn parse_npm_outdated_json(text: &str) -> Vec<RuntimeDetailEntry> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) else { return vec![] };
+    let Some(obj) = v.as_object() else { return vec![] };
+    let mut out: Vec<_> = obj.iter().map(|(name, info)| {
+        let current = info.get("current").and_then(|x| x.as_str()).unwrap_or("");
+        let latest = info.get("latest").and_then(|x| x.as_str()).unwrap_or("");
+        entry(name.clone(), format!("{current} → {latest}"))
+    }).collect();
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2172,6 +2500,99 @@ mod tests {
         let tc = parse_rustup_lines("stable-x86_64-pc-windows-msvc (default)\nnightly-x86_64-pc-windows-msvc");
         assert_eq!(tc.len(), 2);
         assert_eq!(tc[0].detail, "(default)");
+    }
+
+    #[test]
+    fn package_spec_validation() {
+        // pip 合法规格
+        for ok in ["requests", "requests==2.32.0", "requests>=2.30", "uvicorn[standard]",
+                   "django>=4.2,<5.0", "my-pkg_name.core~=1.4", "numpy!=2.0.*"] {
+            assert!(validate_package_spec("pip", ok).is_ok(), "{ok}");
+        }
+        // pip 注入/非法规格必须拒绝
+        for bad in ["", "requests; rm -rf /", "requests | cat", "a b", "-r requirements.txt",
+                    "requests @ https://evil.example/x.whl", "requests==2.32.0;id",
+                    "../evil", "requests>=", "requests==2.32.0 --index-url https://evil.example",
+                    "requests[", "requests[]", ".hidden", "requests===2.0"] {
+            assert!(validate_package_spec("pip", bad).is_err(), "{bad}");
+        }
+        // npm 合法规格（含作用域包与版本/标签）
+        for ok in ["typescript", "typescript@5.7.2", "pnpm@latest", "@vue/cli",
+                   "@vue/cli@5.0.8", "eslint@^9.0.0", "@scope/my-pkg@1.0.0-beta.1"] {
+            assert!(validate_package_spec("npm", ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "typescript; rm -rf /", "a b", "git+https://github.com/x/y",
+                    "file:../local", "../evil", "@scope", "@scope/", "pkg@",
+                    "-g typescript", "pkg@1.0.0 && id"] {
+            assert!(validate_package_spec("npm", bad).is_err(), "{bad}");
+        }
+        // 纯包名提取与校验
+        assert_eq!(package_name_of("pip", "requests[security]>=2.30"), "requests");
+        assert_eq!(package_name_of("npm", "@vue/cli@5.0.8"), "@vue/cli");
+        assert_eq!(package_name_of("npm", "typescript@5.7.2"), "typescript");
+        assert!(validate_package_name("pip", "requests").is_ok());
+        assert!(validate_package_name("pip", "requests==2.32.0").is_err());
+        assert!(validate_package_name("npm", "@vue/cli").is_ok());
+        assert!(validate_package_name("npm", "typescript@5.7.2").is_err());
+        // 基础包保护
+        assert!(is_protected_package("pip", "pip"));
+        assert!(is_protected_package("pip", "SetupTools"));
+        assert!(is_protected_package("npm", "npm"));
+        assert!(!is_protected_package("pip", "requests"));
+        assert!(!is_protected_package("npm", "typescript"));
+    }
+
+    #[test]
+    fn package_command_args_are_arrays() {
+        assert_eq!(package_command_args("pip", "install", "requests==2.32.0").unwrap(),
+            vec!["-m", "pip", "install", "--disable-pip-version-check", "--no-input", "requests==2.32.0"]);
+        assert_eq!(package_command_args("pip", "uninstall", "requests").unwrap(),
+            vec!["-m", "pip", "uninstall", "-y", "requests"]);
+        assert_eq!(package_command_args("pip", "update", "requests").unwrap().last().unwrap(), "requests");
+        assert!(package_command_args("pip", "update", "requests").unwrap().contains(&"--upgrade".to_string()));
+        assert_eq!(package_command_args("npm", "install", "@vue/cli@5.0.8").unwrap(),
+            vec!["install", "-g", "@vue/cli@5.0.8"]);
+        assert_eq!(package_command_args("npm", "update", "@vue/cli").unwrap(),
+            vec!["install", "-g", "@vue/cli@latest"]);
+        assert_eq!(package_command_args("npm", "uninstall", "typescript").unwrap(),
+            vec!["uninstall", "-g", "typescript"]);
+        assert!(package_command_args("pip", "install", "x;id").is_err());
+        assert!(package_command_args("cargo", "install", "ripgrep").is_err());
+        assert!(package_command_args("pip", "frobnicate", "requests").is_err());
+    }
+
+    #[test]
+    fn package_source_presets_and_url_validation() {
+        let pip = package_source_presets("pip");
+        assert_eq!(pip.len(), 5);
+        assert_eq!(pip[0].url, PIP_OFFICIAL_INDEX);
+        assert!(pip.iter().any(|p| p.name == "清华大学"));
+        let npm = package_source_presets("npm");
+        assert_eq!(npm.len(), 4);
+        assert!(npm.iter().any(|p| p.url.contains("npmmirror")));
+        assert!(package_source_presets("cargo").is_empty());
+        // 预设匹配忽略尾斜杠
+        assert_eq!(match_source_preset("pip", "https://pypi.org/simple/").unwrap().name, "官方 PyPI");
+        assert_eq!(match_source_preset("npm", "https://registry.npmmirror.com").unwrap().name,
+            "npmmirror（淘宝）");
+        assert!(match_source_preset("pip", "https://example.com/simple").is_none());
+        // 自定义源校验
+        assert!(validate_source_url("https://mirrors.example.com/pypi/simple").is_ok());
+        assert!(validate_source_url("http://localhost:4873/").is_ok());
+        for bad in ["pypi.org/simple", "ftp://example.com/simple",
+                    "https://user:pass@example.com/simple", "https://exa mple.com/simple",
+                    "https://example.com/simple?token=x", "javascript:alert(1)",
+                    "https://-bad-.example.com/simple", "https://example/simple"] {
+            assert!(validate_source_url(bad).is_err(), "{bad}");
+        }
+        // npm outdated 解析
+        let out = parse_npm_outdated_json(
+            r#"{"typescript":{"current":"5.7.2","wanted":"5.7.3","latest":"5.8.0"},"@vue/cli":{"current":"5.0.8","latest":"5.0.9"}}"#);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "@vue/cli");
+        assert_eq!(out[1].detail, "5.7.2 → 5.8.0");
+        assert!(parse_npm_outdated_json("{}").is_empty());
+        assert!(parse_npm_outdated_json("not json").is_empty());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use pilotdock_core::{core, platform};
-use core::{AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, SystemComponents, WingetUpgrade};
+use core::{AssocPath, EnvVar, InstalledApp, PackageSourceInfo, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, SystemComponents, WingetUpgrade};
 
 // 所有命令一律 async + spawn_blocking：同步命令在 Tauri 2 主线程执行，
 // 注册表枚举/winget/网络/目录遍历会阻塞 UI 事件循环（扫描时菜单卡死、
@@ -63,6 +63,30 @@ async fn get_runtime_details(key: String) -> Result<RuntimeDetail, String> {
 #[tauri::command]
 async fn check_pip_outdated() -> Result<Vec<RuntimeDetailEntry>, String> {
     blocking(platform::check_pip_outdated).await
+}
+
+#[tauri::command]
+async fn check_npm_outdated() -> Result<Vec<RuntimeDetailEntry>, String> {
+    blocking(platform::check_npm_outdated).await
+}
+
+/// 包增删更新（pip 库 / npm 全局包）：核心白名单校验 + 参数数组执行，
+/// 前端确认后放后台串行队列，不锁界面。
+#[tauri::command]
+async fn manage_package(manager: String, action: String, spec: String) -> Result<String, String> {
+    blocking(move || platform::manage_package(&manager, &action, &spec)).await
+}
+
+/// 当前更新源（pip index-url / npm registry）与预设清单。
+#[tauri::command]
+async fn get_package_source(manager: String) -> Result<PackageSourceInfo, String> {
+    blocking(move || platform::get_package_source(&manager)).await
+}
+
+/// 切换更新源（url 为空 = 恢复官方源）；写入前备份原配置文件。
+#[tauri::command]
+async fn set_package_source(manager: String, url: String) -> Result<PackageSourceInfo, String> {
+    blocking(move || platform::set_package_source(&manager, &url)).await
 }
 
 #[tauri::command]
@@ -252,6 +276,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_apps, app_assoc, check_app_updates, run_uninstall, delete_paths,
             detect_runtimes, check_runtime_latest, get_runtime_details, check_pip_outdated,
+            check_npm_outdated, manage_package, get_package_source, set_package_source,
             install_runtime, winget_status, check_system_components, install_winget,
             get_env_vars, set_env_var, delete_env_var, path_analysis,
             list_env_backups, backup_env_now, restore_env_backup,
