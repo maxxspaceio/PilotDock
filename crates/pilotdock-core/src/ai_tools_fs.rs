@@ -517,6 +517,9 @@ mod tests {
 
     #[test]
     fn detail_enumerates_md_and_sizes() {
+        let _guard = crate::skills_fs::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = temp_root("detail");
         let home = root.join("home");
         std::env::set_var("USERPROFILE", &home);

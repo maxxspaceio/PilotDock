@@ -11,6 +11,11 @@ use crate::skills::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// 测试串行锁：全流程测试改 USERPROFILE/HOME/APPDATA 环境变量，
+/// 并行执行会互相污染（CI Windows 上已因此失败），必须串行。
+#[cfg(test)]
+pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const MAX_FILES: usize = 5000;
 const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const GIT_CLONE_TIMEOUT_SECS: u64 = 180;
@@ -1419,6 +1424,7 @@ mod tests {
     /// 依赖环境变量指向临时目录，单测试内串行执行避免并行竞态。
     #[test]
     fn install_update_delete_flow() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = temp_root("flow");
         let home = root.join("home");
         let appdata = root.join("appdata");
