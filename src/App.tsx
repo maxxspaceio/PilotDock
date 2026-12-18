@@ -27,6 +27,7 @@ import {
 } from "./store";
 import { AiToolsPage } from "./AiToolsPage";
 import { SkillsPage, type SkillsNav } from "./SkillsPage";
+import { PortsSection } from "./PortsSection";
 import {
   Badge, ConfirmDialog, Spinner, btnGhost, btnPrimary, inputCls,
   useDebounced, useEscape, useSearchShortcut, useSlice, useTasks,
@@ -2118,6 +2119,7 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
         ))}
       </div>
       <MiddlewareSection toast={toast} />
+      <PortsSection toast={toast} />
       {detailKey && runtimes.find((r) => r.key === detailKey) && (
         <RuntimeDrawer
           runtime={runtimes.find((r) => r.key === detailKey)!}

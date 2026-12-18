@@ -528,3 +528,38 @@ describe("AI 工具（v0.2.0）", () => {
     expect(residualSelectedTotals(items, checked).size).toBe(800);
   });
 });
+
+describe("端口管理", () => {
+  const entry = (port: number, pid: number, name: string, category = "dev") => ({
+    protocol: "TCP", local_addr: "0.0.0.0", local_port: port, state: "LISTENING",
+    pid, process_name: name, process_path: "", started_at: "", uptime_secs: 0,
+    memory_bytes: 0, parent_pid: 0, command_line: "", known_service: "",
+    middleware_key: "", category, protected: false, protected_reason: "",
+  });
+  const entries = [
+    entry(5173, 9100, "node.exe"), entry(3000, 9100, "node.exe"),
+    entry(3306, 4200, "mysqld.exe"), entry(135, 1100, "svchost.exe", "system"),
+  ];
+
+  it("筛选与排序", async () => {
+    const { filterSortPorts } = await import("./lib");
+    expect(filterSortPorts(entries, "5173", "all", "port").map((e) => e.local_port))
+      .toEqual([5173]);
+    expect(filterSortPorts(entries, "node", "all", "port").map((e) => e.local_port))
+      .toEqual([3000, 5173]);
+    expect(filterSortPorts(entries, "", "system", "port").map((e) => e.local_port))
+      .toEqual([135]);
+    expect(filterSortPorts(entries, "", "all", "process")[0].process_name)
+      .toBe("mysqld.exe");
+  });
+
+  it("按进程聚合与 PID 端口清单", async () => {
+    const { groupPortsByProcess, portsOfPid, formatUptime } = await import("./lib");
+    const groups = groupPortsByProcess(entries);
+    const node = groups.find((g) => g.pid === 9100)!;
+    expect(node.entries.map((e) => e.local_port)).toEqual([3000, 5173]);
+    expect(portsOfPid(entries, 9100)).toHaveLength(2);
+    expect(formatUptime(3661)).toBe("1 小时 1 分");
+    expect(formatUptime(0)).toBe("—");
+  });
+});

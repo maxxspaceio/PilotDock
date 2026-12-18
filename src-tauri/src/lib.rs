@@ -1,4 +1,4 @@
-use pilotdock_core::{ai_tools, ai_tools_fs, core, platform, skills, skills_fs};
+use pilotdock_core::{ai_tools, ai_tools_fs, core, platform, ports, ports_fs, skills, skills_fs};
 use core::{AssocPath, EnvVar, InstalledApp, MiddlewareDetail, MiddlewareInfo, PackageSourceInfo, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, SystemComponents, WingetUpgrade};
 use ai_tools::{AiToolDetail, AiToolUpdateInfo, AiToolsScan, ResidualPreview, ResidualSelection};
 use skills::{SkillInstallPreview, SkillUpdateInfo, SkillsScan};
@@ -78,6 +78,18 @@ async fn get_middleware_detail(key: String) -> Result<MiddlewareDetail, String> 
 #[tauri::command]
 async fn install_middleware(key: String) -> Result<String, String> {
     blocking(move || platform::install_middleware(&key)).await
+}
+
+/// 端口管理：监听端口实时列表（netstat + CIM 进程详情，不缓存）。
+#[tauri::command]
+async fn list_ports() -> Result<ports::PortScan, String> {
+    blocking(ports_fs::list_ports).await
+}
+
+/// 停止端口占用：结束进程（受保护进程硬拒绝，权限不足明确提示）。
+#[tauri::command]
+async fn kill_port_process(pid: u32, process_name: String, tree: bool, force: bool) -> Result<String, String> {
+    blocking(move || ports_fs::kill_port_process(pid, &process_name, tree, force)).await
 }
 
 /// 服务启停/重启（白名单校验 + sc.exe 参数数组；权限不足明确提示）。
@@ -433,6 +445,7 @@ pub fn run() {
             list_apps, app_assoc, check_app_updates, run_uninstall, delete_paths,
             detect_runtimes, check_runtime_latest, get_runtime_details, check_pip_outdated,
             detect_middleware, get_middleware_detail, install_middleware, control_middleware_service,
+            list_ports, kill_port_process,
             check_npm_outdated, manage_package, get_package_source, set_package_source,
             install_runtime, winget_status, check_system_components, install_winget,
             get_env_vars, set_env_var, delete_env_var, path_analysis,

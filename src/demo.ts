@@ -1,4 +1,4 @@
-import type { AssocPath, EnvVar, InstalledApp, MiddlewareDetail, MiddlewareInfo, PackageSourceInfo, RuntimeDetail, RuntimeInfo, WingetUpgrade } from "./lib";
+import type { AssocPath, EnvVar, InstalledApp, MiddlewareDetail, MiddlewareInfo, PackageSourceInfo, PortScan, RuntimeDetail, RuntimeInfo, WingetUpgrade } from "./lib";
 
 /** 仅浏览器预览的演示数据；Tauri 真实模式绝不使用。界面有明确「演示数据」标注。 */
 const mk = (p: Partial<InstalledApp> & { name: string }): InstalledApp => ({
@@ -388,4 +388,15 @@ export const DEMO_AI_TOOL_DETAILS: Record<string, AiToolDetail> = {
       { kind: "skills", label: "Skills 目录", path: `${H}\\.qwen\\skills`, exists: true, is_dir: true, size_bytes: 2_000_000, file_count: 30, size_estimated: false, modified: "2026-12-16 18:02", cleanable: false },
     ],
   },
+};
+
+export const DEMO_PORTS: PortScan = {
+  scanned_at: "2026-12-18 16:20:00",
+  entries: [
+    { protocol: "TCP", local_addr: "0.0.0.0", local_port: 135, state: "LISTENING", pid: 1100, process_name: "svchost.exe", process_path: "C:\\Windows\\System32\\svchost.exe", started_at: "2026-12-18 08:01:00", uptime_secs: 30000, memory_bytes: 18_000_000, parent_pid: 900, command_line: "C:\\Windows\\System32\\svchost.exe -k rpcss", known_service: "RPC", middleware_key: "", category: "system", protected: true, protected_reason: "Windows 服务宿主，结束会中断系统服务；请改走服务停止" },
+    { protocol: "TCP", local_addr: "0.0.0.0", local_port: 3306, state: "LISTENING", pid: 4200, process_name: "mysqld.exe", process_path: "C:\\Program Files\\MySQL\\MySQL Server 8.0\\bin\\mysqld.exe", started_at: "2026-12-18 08:02:00", uptime_secs: 29940, memory_bytes: 420_000_000, parent_pid: 900, command_line: "mysqld --defaults-file=C:\\ProgramData\\MySQL\\my.ini MySQL80", known_service: "MySQL", middleware_key: "mysql", category: "dev", protected: false, protected_reason: "" },
+    { protocol: "TCP", local_addr: "127.0.0.1", local_port: 5173, state: "LISTENING", pid: 9100, process_name: "node.exe", process_path: "C:\\Program Files\\nodejs\\node.exe", started_at: "2026-12-18 15:40:00", uptime_secs: 2400, memory_bytes: 96_000_000, parent_pid: 8000, command_line: "node D:\\work\\app\\node_modules\\vite\\bin\\vite.js", known_service: "Vite 开发服务器", middleware_key: "", category: "dev", protected: false, protected_reason: "" },
+    { protocol: "TCP", local_addr: "::1", local_port: 3000, state: "LISTENING", pid: 9100, process_name: "node.exe", process_path: "C:\\Program Files\\nodejs\\node.exe", started_at: "2026-12-18 15:40:00", uptime_secs: 2400, memory_bytes: 96_000_000, parent_pid: 8000, command_line: "node D:\\work\\app\\node_modules\\vite\\bin\\vite.js", known_service: "前端开发（React/Node）", middleware_key: "", category: "dev", protected: false, protected_reason: "" },
+    { protocol: "UDP", local_addr: "0.0.0.0", local_port: 5353, state: "", pid: 4, process_name: "PID 4", process_path: "", started_at: "", uptime_secs: 0, memory_bytes: 0, parent_pid: 0, command_line: "", known_service: "mDNS", middleware_key: "", category: "system", protected: true, protected_reason: "系统内核进程，禁止结束" },
+  ],
 };

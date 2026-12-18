@@ -870,3 +870,89 @@ export function residualSelectedTotals(
     paths: roots.map((i) => i.path),
   };
 }
+
+// ---------------- 端口管理（v0.2.3） ----------------
+export interface PortEntry {
+  protocol: string;
+  local_addr: string;
+  local_port: number;
+  state: string;
+  pid: number;
+  process_name: string;
+  process_path: string;
+  started_at: string;
+  uptime_secs: number;
+  memory_bytes: number;
+  parent_pid: number;
+  command_line: string;
+  known_service: string;
+  middleware_key: string;
+  category: string; // dev / system / other
+  protected: boolean;
+  protected_reason: string;
+}
+export interface PortScan {
+  entries: PortEntry[];
+  scanned_at: string;
+}
+export type PortSort = "port" | "process";
+export type PortCategoryFilter = "all" | "dev" | "system";
+
+export function filterSortPorts(
+  entries: PortEntry[], query: string, category: PortCategoryFilter, sort: PortSort,
+): PortEntry[] {
+  const q = query.trim().toLowerCase();
+  const filtered = entries.filter((e) => {
+    if (category !== "all" && e.category !== category) return false;
+    if (!q) return true;
+    return String(e.local_port).includes(q)
+      || e.process_name.toLowerCase().includes(q)
+      || e.known_service.toLowerCase().includes(q)
+      || String(e.pid) === q;
+  });
+  return [...filtered].sort((a, b) => sort === "process"
+    ? a.process_name.localeCompare(b.process_name) || a.local_port - b.local_port
+    : a.local_port - b.local_port || a.protocol.localeCompare(b.protocol));
+}
+
+/** 同一进程多端口聚合（按进程名排序，组内端口升序）。 */
+export interface PortProcessGroup {
+  pid: number;
+  process_name: string;
+  process_path: string;
+  protected: boolean;
+  protected_reason: string;
+  entries: PortEntry[];
+}
+export function groupPortsByProcess(entries: PortEntry[]): PortProcessGroup[] {
+  const map = new Map<number, PortProcessGroup>();
+  for (const e of entries) {
+    let g = map.get(e.pid);
+    if (!g) {
+      g = {
+        pid: e.pid, process_name: e.process_name, process_path: e.process_path,
+        protected: e.protected, protected_reason: e.protected_reason, entries: [],
+      };
+      map.set(e.pid, g);
+    }
+    g.entries.push(e);
+  }
+  const groups = [...map.values()];
+  for (const g of groups) g.entries.sort((a, b) => a.local_port - b.local_port);
+  return groups.sort((a, b) =>
+    a.process_name.localeCompare(b.process_name) || a.pid - b.pid);
+}
+
+/** 某 PID 占用的全部端口（杀进程确认时明示）。 */
+export function portsOfPid(entries: PortEntry[], pid: number): PortEntry[] {
+  return entries.filter((e) => e.pid === pid)
+    .sort((a, b) => a.local_port - b.local_port);
+}
+
+export function formatUptime(secs: number): string {
+  if (!secs || secs <= 0) return "—";
+  if (secs < 60) return `${secs} 秒`;
+  if (secs < 3600) return `${Math.floor(secs / 60)} 分钟`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)} 小时 ${Math.floor((secs % 3600) / 60)} 分`;
+  return `${Math.floor(secs / 86400)} 天 ${Math.floor((secs % 86400) / 3600)} 小时`;
+}

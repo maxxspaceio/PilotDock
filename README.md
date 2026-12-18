@@ -3,7 +3,7 @@
 你的系统驾驶舱：已安装程序、开发环境、AI 工具、Skills、环境变量，一切尽在掌握。
 Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 
-## 功能（v0.2.2）
+## 功能（v0.2.3）
 
 ### 已安装程序
 - 注册表枚举 HKLM / HKCU 的 Uninstall 键 + WOW6432Node，并经 Get-AppxPackage 枚举 Store/UWP 应用（框架包过滤、系统签名包默认隐藏）：名称、版本、发布者、安装日期、预估大小、安装位置、卸载命令、图标路径、官网 URL；去重；系统组件/更新包默认隐藏，可在设置中显示。
@@ -21,6 +21,11 @@ Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 - 更新源显示与切换（v0.1.8）：抽屉「目录与配置」页签顶部显著展示当前 pip index-url / npm registry 链接（可复制/打开，未配置标注官方默认源）；预设切换（pip：官方 PyPI/清华/阿里/腾讯/中科大；npm：官方/npmmirror/腾讯/华为）+ 自定义 URL（http/https 合法主机校验，不带凭据）+ 一键恢复官方源；切换前确认并备份原配置文件（同目录 `.bak-时间戳`），经 `pip config set` / `npm config set` 写入，环境变量覆盖配置时明确提示。
 - 部署环境/中间件（v0.1.9，开发环境页内分区）：MySQL、PostgreSQL、Redis、MongoDB、Nginx、Tomcat、Docker Desktop、RabbitMQ、Elasticsearch 九个中间件的安装/服务/端口检测（注册表+常见目录+命令版本+Windows 服务+默认端口监听多路交叉，端口标注占用进程），卡片徽标区分运行中/已安装未运行/未安装；检测结果落盘缓存、手动刷新服务状态。一键安装走核实过的 winget 包（`Oracle.MySQL`、`PostgreSQL.PostgreSQL`、`Redis.Redis` 为微软旧版 3.0.504 并标注、`MongoDB.Server`、`freenginx.nginx` 社区包并标注、`Docker.DockerDesktop`、`RabbitMQ.RabbitMQ` 需先装 Erlang、`Elastic.Elasticsearch`；Tomcat 无可靠 winget 包只给官网下载），确认后后台队列执行、装完复检，注意事项（Docker 需 WSL2/重启、MySQL 初始化等）安装前明示。服务启动/停止/重启（白名单校验+参数数组，权限不足提示管理员重启）；Docker 显示引擎状态。详情抽屉三页签（概览/配置/目录与日志）：定位 my.ini、postgresql.conf、redis.conf、mongod.cfg、nginx.conf、server.xml、daemon.json 等配置文件并只读展示关键项（端口/数据目录/绑定地址等，密码类脱敏），可打开配置文件/目录、复制路径；配置编辑本轮不开放。
 - 一键安装：经 winget 官方包 ID（`EclipseAdoptium.Temurin.21.JDK`、`Python.Python.3.13`、`OpenJS.NodeJS.LTS`、`GoLang.Go`、`Rustlang.Rustup`、`Microsoft.DotNet.SDK.9`、`Git.Git`），仅内置清单可装，用户点击才执行，展示输出，装完自动复检。winget 不可用时明确提示。
+
+### 端口管理（v0.2.3，开发环境页分区，中间件下方）
+- 本机监听端口实时列表（TCP LISTENING + UDP，netstat -ano 解析以外部端口 0 判监听抗本地化文案 + PowerShell CIM 批量补进程路径/启动时间/运行时长/内存/父进程/命令行脱敏；实时数据不缓存，标注刷新时间）：端口/协议/本地地址/占用进程/PID/已知服务标注（3306 MySQL、5173 Vite、3000 前端等，与中间件打通显示运行状态）/运行时长；搜索（端口号/进程/服务，查空闲端口明示空闲）、筛选（全部/开发常用/系统）、排序（端口/进程）、按进程聚合、自动刷新（5 秒）+ 手动刷新。
+- 停止端口 = 结束占用进程：确认列明进程名/PID/路径/该进程全部端口，可选结束进程树/强制结束；系统关键进程（System/svchost/lsass/explorer/PilotDock 自身等）硬保护禁止；权限不足提示管理员重启；中间件端口提示改走服务停止；后台队列执行、历史日志、完成后自动刷新验证释放。
+- 进程详情（命令行脱敏/父进程/内存/全部端口）、复制端口信息、打开进程所在目录。
 
 ### AI 工具（v0.2.0，残留清理 v0.2.1，审计优化 v0.2.2）
 - 22 个主流 AI 编程工具清单：IDE 类 Cursor、Windsurf、Trae、VS Code（含 Copilot）、Zed、JetBrains 系、CodeBuddy/WorkBuddy、豆包 MarsCode、通义灵码/Qoder CN、Antigravity；CLI 类 Claude Code、Codex、Gemini CLI、Qwen Code、Kimi Code CLI、OpenCode、Copilot CLI、Aider；插件类 Continue、Cline、Roo Code。多路检测：注册表/Store 已安装程序、PATH 命令+版本、常见 shim 目录探针（Roaming/npm、WinGet Links、volta、scoop、pnpm、bun、.local/bin，PATH 未含也不漏）、精确 bin 探针（如 Codex 官方独立安装器 %LOCALAPPDATA%\Programs\OpenAI\Codex\bin）、npm 全局包多根（默认 Roaming/bun/`npm root -g` 实查）、VS Code 扩展（如 Codex 的 openai.chatgpt）、安装目录/winget 便携包目录、配置目录；任一强证据命中即「已安装」，只有配置目录存在标注「仅配置残留」，残留若 14 天内仍有改动标注「近期仍有活动，可能仍在使用」，未安装给核实过的官网/npm/winget 安装引导。卡片显示类型、版本、安装路径、配置+记忆+缓存总占用（估算、嵌套去重）、Skills 数、运行中状态；结果落盘缓存、手动刷新。
