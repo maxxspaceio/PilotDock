@@ -2469,6 +2469,427 @@ pub fn parse_npm_outdated_json(text: &str) -> Vec<RuntimeDetailEntry> {
 }
 
 
+
+// ---------- 部署环境 / 中间件（v0.1.9） ----------
+// 检测口径：注册表卸载项 + 常见安装目录 + 命令版本 + Windows 服务 +
+// 默认端口监听，多路交叉，任一路命中即视为已安装；全部未命中才报未安装。
+// winget ID 逐个核实（2026-12-18）：Oracle.MySQL / PostgreSQL.PostgreSQL /
+// Redis.Redis（微软旧版 3.0.504）/ MongoDB.Server / Docker.DockerDesktop /
+// Elastic.Elasticsearch / RabbitMQ.RabbitMQ 存在；Nginx 官方无 winget 包，
+// 用社区包 freenginx.nginx 并明确标注；Tomcat 无可靠 winget 包，只给官网引导。
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiddlewareInfo {
+    pub key: String,
+    pub label: String,
+    pub category: String, // 数据库 / Web 服务器 / 容器 / 消息队列 / 搜索
+    pub installed: bool,
+    pub version: String,
+    pub install_dir: String,
+    pub data_dir: String,
+    pub service_name: String,
+    /// running / stopped / not_registered / unknown
+    pub service_status: String,
+    pub service_start_type: String,
+    pub port: u16,
+    pub port_listening: bool,
+    pub port_process: String,
+    pub winget_id: String, // 空 = 无可靠 winget 包，只给官网引导
+    pub official_url: String,
+    pub install_note: String,
+    pub config_path: String,
+    pub note: String, // 引擎状态等补充说明
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiddlewareDetail {
+    pub key: String,
+    pub checked_at: String,
+    pub items: Vec<RuntimeDetailItem>,
+    pub config_path: String,
+    pub config_items: Vec<RuntimeDetailEntry>,
+    pub notes: Vec<String>,
+}
+
+pub struct MiddlewareDef {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub category: &'static str,
+    pub port: u16,
+    pub winget_id: &'static str,
+    pub official_url: &'static str,
+    pub install_note: &'static str,
+    /// 注册表卸载项名称包含（小写）任一即命中
+    pub registry_names: &'static [&'static str],
+    /// 服务名/显示名包含（小写）任一即命中
+    pub service_patterns: &'static [&'static str],
+    /// 版本探测命令（PATH 中）
+    pub cmd: &'static str,
+    pub cmd_args: &'static [&'static str],
+}
+
+pub const MIDDLEWARES: &[MiddlewareDef] = &[
+    MiddlewareDef { key: "mysql", label: "MySQL", category: "数据库", port: 3306,
+        winget_id: "Oracle.MySQL", official_url: "https://dev.mysql.com/downloads/mysql/",
+        install_note: "安装后需初始化数据目录并注册 Windows 服务（mysqld --install），root 密码在初始化时设定；若安装器未自动完成，请按官网文档初始化。",
+        registry_names: &["mysql server"], service_patterns: &["mysql"],
+        cmd: "mysql", cmd_args: &["--version"] },
+    MiddlewareDef { key: "postgresql", label: "PostgreSQL", category: "数据库", port: 5432,
+        winget_id: "PostgreSQL.PostgreSQL", official_url: "https://www.postgresql.org/download/windows/",
+        install_note: "安装器会创建数据目录与 Windows 服务，并要求设置 postgres 超级用户密码，请妥善保存。",
+        registry_names: &["postgresql"], service_patterns: &["postgresql"],
+        cmd: "psql", cmd_args: &["--version"] },
+    MiddlewareDef { key: "redis", label: "Redis", category: "数据库", port: 6379,
+        winget_id: "Redis.Redis", official_url: "https://redis.io/download/",
+        install_note: "winget 的 Redis.Redis 是微软维护的旧版 3.0.504（已停止更新）；需要新版 Redis 建议用 Docker 或 WSL 运行官方镜像。",
+        registry_names: &["redis on windows", "redis"], service_patterns: &["redis"],
+        cmd: "redis-server", cmd_args: &["--version"] },
+    MiddlewareDef { key: "mongodb", label: "MongoDB", category: "数据库", port: 27017,
+        winget_id: "MongoDB.Server", official_url: "https://www.mongodb.com/try/download/community",
+        install_note: "安装时可选择注册为 Windows 服务；数据目录默认在安装目录的 data\\db 或 C:\\data\\db。",
+        registry_names: &["mongodb"], service_patterns: &["mongodb"],
+        cmd: "mongod", cmd_args: &["--version"] },
+    MiddlewareDef { key: "nginx", label: "Nginx", category: "Web 服务器", port: 80,
+        winget_id: "freenginx.nginx", official_url: "https://nginx.org/en/download.html",
+        install_note: "Nginx 官方未提供 winget 包；一键安装使用社区包 freenginx.nginx（nginx 分支）。也可从官网下载 zip 解压使用，默认不注册 Windows 服务。",
+        registry_names: &["nginx", "freenginx"], service_patterns: &["nginx"],
+        cmd: "nginx", cmd_args: &["-v"] },
+    MiddlewareDef { key: "tomcat", label: "Apache Tomcat", category: "Web 服务器", port: 8080,
+        winget_id: "", official_url: "https://tomcat.apache.org/download-10.cgi",
+        install_note: "Tomcat 无可靠 winget 包，请从官网下载 Windows zip/安装包；需要 JDK，解压后可用 bin\\service.bat install 注册服务。",
+        registry_names: &["apache tomcat"], service_patterns: &["tomcat"],
+        cmd: "", cmd_args: &[] },
+    MiddlewareDef { key: "docker", label: "Docker Desktop", category: "容器", port: 0,
+        winget_id: "Docker.DockerDesktop", official_url: "https://www.docker.com/products/docker-desktop/",
+        install_note: "需要 WSL2（或 Hyper-V），安装后通常需要重启并注销/登录一次；首次启动需接受许可并等待引擎就绪。",
+        registry_names: &["docker desktop"], service_patterns: &["docker"],
+        cmd: "docker", cmd_args: &["--version"] },
+    MiddlewareDef { key: "rabbitmq", label: "RabbitMQ", category: "消息队列", port: 5672,
+        winget_id: "RabbitMQ.RabbitMQ", official_url: "https://www.rabbitmq.com/docs/install-windows",
+        install_note: "依赖 Erlang/OTP，需先安装 Erlang（winget: Erlang.ErlangOTP）并设置 ERLANG_HOME；管理界面默认端口 15672 需启用插件。",
+        registry_names: &["rabbitmq"], service_patterns: &["rabbitmq"],
+        cmd: "rabbitmqctl", cmd_args: &["version"] },
+    MiddlewareDef { key: "elasticsearch", label: "Elasticsearch", category: "搜索", port: 9200,
+        winget_id: "Elastic.Elasticsearch", official_url: "https://www.elastic.co/downloads/elasticsearch",
+        install_note: "自带 JDK；首次启动会生成 elastic 用户密码与证书，请保存安装/启动输出；内存占用较高。",
+        registry_names: &["elasticsearch"], service_patterns: &["elasticsearch"],
+        cmd: "elasticsearch", cmd_args: &["--version"] },
+];
+
+pub fn middleware_def(key: &str) -> Option<&'static MiddlewareDef> {
+    MIDDLEWARES.iter().find(|d| d.key == key)
+}
+
+/// 安装白名单：只允许定义表中的 winget ID，Tomcat 等无包返回 None。
+pub fn middleware_winget_id(key: &str) -> Option<&'static str> {
+    middleware_def(key).map(|d| d.winget_id).filter(|id| !id.is_empty())
+}
+
+/// 服务控制白名单：动作只允许 start/stop/restart；服务名必须命中该中间件
+/// 的服务名模式且只含安全字符，防命令注入（子进程仍用参数数组）。
+pub fn validate_service_control(key: &str, service_name: &str, action: &str) -> Result<(), String> {
+    let def = middleware_def(key).ok_or_else(|| format!("未知中间件：{key}"))?;
+    if !matches!(action, "start" | "stop" | "restart") {
+        return Err(format!("不支持的服务动作：{action}"));
+    }
+    let name = service_name.trim();
+    if name.is_empty() || name.len() > 128
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
+    {
+        return Err("服务名不合法".into());
+    }
+    let lower = name.to_lowercase();
+    if !def.service_patterns.iter().any(|p| lower.contains(p)) {
+        return Err(format!("服务名 {name} 与 {} 不匹配，已拒绝", def.label));
+    }
+    Ok(())
+}
+
+/// 解析 PowerShell Get-Service JSON：[{Name,DisplayName,Status,StartType}]
+/// Status 可能是数字（4=Running,1=Stopped）或字符串，两种都认。
+pub fn parse_services_json(text: &str) -> Vec<(String, String, String, String)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) else { return vec![] };
+    let arr = match &v {
+        serde_json::Value::Array(a) => a.clone(),
+        serde_json::Value::Object(_) => vec![v.clone()],
+        _ => return vec![],
+    };
+    arr.iter().filter_map(|o| {
+        let name = o.get("Name")?.as_str()?.to_string();
+        let display = o.get("DisplayName").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let status = match o.get("Status") {
+            Some(serde_json::Value::Number(n)) => match n.as_i64() {
+                Some(4) => "running", Some(1) => "stopped",
+                Some(2) => "start_pending", Some(3) => "stop_pending",
+                _ => "unknown",
+            }.to_string(),
+            Some(serde_json::Value::String(s)) => match s.to_lowercase().as_str() {
+                "running" => "running", "stopped" => "stopped",
+                "startpending" => "start_pending", "stoppending" => "stop_pending",
+                _ => "unknown",
+            }.to_string(),
+            _ => "unknown".to_string(),
+        };
+        let start_type = match o.get("StartType") {
+            Some(serde_json::Value::Number(n)) => match n.as_i64() {
+                Some(2) => "自动", Some(3) => "手动", Some(4) => "禁用",
+                Some(0) => "引导", Some(1) => "系统", _ => "",
+            }.to_string(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        Some((name, display, status, start_type))
+    }).collect()
+}
+
+/// 解析 netstat -ano 输出，返回监听指定端口的 PID（LISTENING 行）。
+pub fn parse_netstat_listening_pid(text: &str, port: u16) -> Option<u32> {
+    if port == 0 { return None; }
+    let suffix = format!(":{port}");
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // TCP  0.0.0.0:3306  0.0.0.0:0  LISTENING  1234
+        if cols.len() >= 5 && cols[0].eq_ignore_ascii_case("TCP")
+            && cols[1].ends_with(&suffix)
+            && cols[3].eq_ignore_ascii_case("LISTENING")
+        {
+            if let Ok(pid) = cols[4].parse::<u32>() { return Some(pid); }
+        }
+    }
+    None
+}
+
+/// 解析 tasklist /fo csv 输出，PID → 进程名。
+pub fn parse_tasklist_csv(text: &str) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let fields: Vec<String> = split_csv_line(line);
+        if fields.len() >= 2 {
+            if let Ok(pid) = fields[1].trim().parse::<u32>() {
+                map.insert(pid, fields[0].trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if in_quotes && chars.peek() == Some(&'"') => { cur.push('"'); chars.next(); }
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => { out.push(std::mem::take(&mut cur)); }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// 从各中间件 --version 输出提取版本号。
+pub fn parse_middleware_version(key: &str, output: &str) -> String {
+    let text = output.trim();
+    if text.is_empty() { return String::new(); }
+    // 通用：找第一个 x.y(.z) 形态
+    let find_ver = |s: &str| -> String {
+        let bytes: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                let mut dots = 0;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == '.') {
+                    if bytes[i] == '.' { dots += 1; }
+                    i += 1;
+                }
+                let cand: String = bytes[start..i].iter().collect();
+                let cand = cand.trim_end_matches('.').to_string();
+                if dots >= 1 && cand.split('.').all(|p| !p.is_empty()) {
+                    return cand;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        String::new()
+    };
+    match key {
+        // mysql  Ver 8.0.36 for Win64 / psql (PostgreSQL) 16.2 /
+        // Redis server v=3.0.504 / db version v7.0.14 /
+        // nginx version: nginx/1.27.3 / Docker version 27.3.1, build ... /
+        // rabbitmqctl version: 4.0.5 / Version: 8.16.1
+        _ => find_ver(text),
+    }
+}
+
+/// 配置敏感项脱敏：密码/密钥/token 类一律不展示原值。
+pub fn redact_config_value(key: &str, value: &str) -> String {
+    let k = key.to_lowercase();
+    if ["password", "passwd", "pass", "pwd", "secret", "token", "requirepass",
+        "masterauth", "api_key", "apikey", "private", "credential"]
+        .iter().any(|s| k.contains(s))
+    {
+        if value.trim().is_empty() { return "（空）".into(); }
+        return "••••••（已脱敏）".into();
+    }
+    value.trim().trim_matches('"').trim_matches('\'').to_string()
+}
+
+fn config_entry(key: &str, value: &str) -> RuntimeDetailEntry {
+    entry(key.to_string(), redact_config_value(key, value))
+}
+
+/// 解析 INI 类配置（my.ini/my.cnf），只取关键项。
+pub fn parse_ini_config(text: &str, keys: &[&str]) -> Vec<RuntimeDetailEntry> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim().to_lowercase().replace('-', "_");
+            if keys.iter().any(|want| *want == k) && !out.iter().any(|e: &RuntimeDetailEntry| e.name == k) {
+                out.push(config_entry(&k, v.trim()));
+            }
+        }
+    }
+    out
+}
+
+/// 解析 postgresql.conf / redis.conf / rabbitmq.conf 类 key = value / key value。
+pub fn parse_kv_config(text: &str, keys: &[&str]) -> Vec<RuntimeDetailEntry> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let (k, v) = if let Some((k, v)) = line.split_once('=') {
+            (k.trim().to_lowercase(), v.split('#').next().unwrap_or("").trim().to_string())
+        } else if let Some((k, v)) = line.split_once(char::is_whitespace) {
+            (k.trim().to_lowercase(), v.trim().to_string())
+        } else {
+            continue;
+        };
+        if keys.iter().any(|want| *want == k) {
+            // 后出现覆盖先出现（配置文件语义），但保留首次位置
+            if let Some(existing) = out.iter_mut().find(|e: &&mut RuntimeDetailEntry| e.name == k) {
+                existing.detail = redact_config_value(&k, &v);
+            } else {
+                out.push(config_entry(&k, &v));
+            }
+        }
+    }
+    out
+}
+
+/// 解析 mongod.cfg（YAML 子集）：按缩进拼 path.key，只取关键项。
+pub fn parse_mongod_yaml(text: &str, keys: &[&str]) -> Vec<RuntimeDetailEntry> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') { continue; }
+        let indent = line.len() - line.trim_start().len();
+        let Some((k, v)) = line.trim().split_once(':') else { continue };
+        let k = k.trim().to_string();
+        let v = v.trim().to_string();
+        while stack.last().map(|(i, _)| *i >= indent).unwrap_or(false) { stack.pop(); }
+        if v.is_empty() {
+            stack.push((indent, k));
+        } else {
+            let full = stack.iter().map(|(_, s)| s.as_str())
+                .chain(std::iter::once(k.as_str())).collect::<Vec<_>>().join(".");
+            if keys.iter().any(|want| *want == full) {
+                out.push(config_entry(&full, &v));
+            }
+        }
+    }
+    out
+}
+
+/// 解析 nginx.conf 关键指令：listen / root / worker_processes / server_name。
+pub fn parse_nginx_config(text: &str) -> Vec<RuntimeDetailEntry> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim().trim_end_matches(';').trim();
+        if line.is_empty() { continue; }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(cmd) = parts.next() else { continue };
+        let arg = parts.next().unwrap_or("").trim();
+        if matches!(cmd, "listen" | "root" | "worker_processes" | "server_name" | "error_log" | "access_log")
+            && !arg.is_empty()
+        {
+            out.push(config_entry(cmd, arg));
+        }
+        if out.len() >= 12 { break; }
+    }
+    out
+}
+
+/// 解析 Tomcat server.xml：Server port、Connector port/protocol、Host appBase。
+pub fn parse_tomcat_server_xml(text: &str) -> Vec<RuntimeDetailEntry> {
+    let mut out = Vec::new();
+    let attr = |tag_text: &str, name: &str| -> String {
+        let pat = format!("{name}=\"");
+        tag_text.find(&pat)
+            .and_then(|i| tag_text[i + pat.len()..].find('"').map(|j| tag_text[i + pat.len()..i + pat.len() + j].to_string()))
+            .unwrap_or_default()
+    };
+    for chunk in text.split('<') {
+        let chunk = chunk.trim();
+        if chunk.starts_with("Server ") || chunk.starts_with("Server\n") {
+            let port = attr(chunk, "port");
+            if !port.is_empty() { out.push(config_entry("Server port（关闭端口）", &port)); }
+        } else if chunk.starts_with("Connector ") {
+            let port = attr(chunk, "port");
+            let protocol = attr(chunk, "protocol");
+            if !port.is_empty() {
+                out.push(config_entry("Connector port",
+                    &if protocol.is_empty() { port } else { format!("{port} ({protocol})") }));
+            }
+        } else if chunk.starts_with("Host ") {
+            let base = attr(chunk, "appBase");
+            if !base.is_empty() { out.push(config_entry("Host appBase", &base)); }
+        }
+    }
+    out
+}
+
+/// 解析 Docker daemon.json 关键项（registry-mirrors 等）。
+pub fn parse_docker_daemon_json(text: &str) -> Vec<RuntimeDetailEntry> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) else { return vec![] };
+    let Some(obj) = v.as_object() else { return vec![] };
+    obj.iter().map(|(k, val)| {
+        let shown = match val {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        config_entry(k, &shown)
+    }).collect()
+}
+
+/// 各中间件配置文件关键项清单（解析时只展示这些，避免整文件倾倒）。
+pub fn middleware_config_keys(key: &str) -> &'static [&'static str] {
+    match key {
+        "mysql" => &["port", "datadir", "basedir", "bind_address", "max_connections",
+                     "character_set_server", "default_storage_engine", "innodb_buffer_pool_size"],
+        "postgresql" => &["port", "data_directory", "listen_addresses", "max_connections",
+                          "shared_buffers", "wal_level", "logging_collector"],
+        "redis" => &["port", "bind", "dir", "dbfilename", "maxmemory", "requirepass",
+                     "appendonly", "daemonize", "protected-mode"],
+        "mongodb" => &["net.port", "net.bindIp", "storage.dbPath", "systemLog.path",
+                       "security.authorization", "processManagement.windowsService.serviceName"],
+        "rabbitmq" => &["listeners.tcp.default", "management.tcp.port", "default_user",
+                        "default_pass", "vm_memory_high_watermark.relative"],
+        "elasticsearch" => &["cluster.name", "node.name", "path.data", "path.logs",
+                             "network.host", "http.port", "discovery.type", "xpack.security.enabled"],
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3392,4 +3813,95 @@ mod tests {
         let other = classify_add_appx_error("some unknown failure");
         assert!(other.contains("Microsoft Store") && other.contains("some unknown failure"), "{other}");
     }
+    #[test]
+    fn middleware_winget_whitelist() {
+        assert_eq!(middleware_winget_id("mysql"), Some("Oracle.MySQL"));
+        assert_eq!(middleware_winget_id("docker"), Some("Docker.DockerDesktop"));
+        assert_eq!(middleware_winget_id("tomcat"), None); // 无可靠包，只给官网
+        assert_eq!(middleware_winget_id("nope"), None);
+        assert_eq!(MIDDLEWARES.len(), 9);
+    }
+
+    #[test]
+    fn service_control_validation() {
+        assert!(validate_service_control("mysql", "MySQL80", "start").is_ok());
+        assert!(validate_service_control("postgresql", "postgresql-x64-16", "restart").is_ok());
+        assert!(validate_service_control("mysql", "MySQL80", "delete").is_err());
+        assert!(validate_service_control("mysql", "Spooler", "stop").is_err());
+        assert!(validate_service_control("mysql", "MySQL80; rm", "stop").is_err());
+        assert!(validate_service_control("nope", "MySQL80", "stop").is_err());
+    }
+
+    #[test]
+    fn services_json_parsing() {
+        let text = r#"[{"Name":"MySQL80","DisplayName":"MySQL80","Status":4,"StartType":2},
+                        {"Name":"postgresql-x64-16","DisplayName":"PostgreSQL","Status":"Stopped","StartType":"Manual"}]"#;
+        let svcs = parse_services_json(text);
+        assert_eq!(svcs.len(), 2);
+        assert_eq!(svcs[0].2, "running");
+        assert_eq!(svcs[0].3, "自动");
+        assert_eq!(svcs[1].2, "stopped");
+        assert!(parse_services_json("not json").is_empty());
+        // 单个对象（Get-Service 只命中一个时 PowerShell 输出对象而非数组）
+        assert_eq!(parse_services_json(r#"{"Name":"Redis","Status":1}"#).len(), 1);
+    }
+
+    #[test]
+    fn netstat_and_tasklist_parsing() {
+        let netstat = "  TCP    0.0.0.0:3306    0.0.0.0:0    LISTENING    4321\n  TCP    127.0.0.1:33060    0.0.0.0:0    LISTENING    999\n  TCP    192.168.1.2:3306    10.0.0.1:5000    ESTABLISHED    777";
+        assert_eq!(parse_netstat_listening_pid(netstat, 3306), Some(4321));
+        assert_eq!(parse_netstat_listening_pid(netstat, 5432), None);
+        assert_eq!(parse_netstat_listening_pid(netstat, 0), None);
+        let tasks = parse_tasklist_csv("\"mysqld.exe\",\"4321\",\"Services\",\"0\",\"10,000 K\"\n\"chrome.exe\",\"999\",\"Console\",\"1\",\"20 K\"");
+        assert_eq!(tasks.get(&4321).map(|s| s.as_str()), Some("mysqld.exe"));
+    }
+
+    #[test]
+    fn middleware_version_parsing() {
+        assert_eq!(parse_middleware_version("mysql", "mysql  Ver 8.0.36 for Win64 on x86_64"), "8.0.36");
+        assert_eq!(parse_middleware_version("postgresql", "psql (PostgreSQL) 16.2"), "16.2");
+        assert_eq!(parse_middleware_version("redis", "Redis server v=3.0.504 sha=00000000"), "3.0.504");
+        assert_eq!(parse_middleware_version("nginx", "nginx version: nginx/1.27.3"), "1.27.3");
+        assert_eq!(parse_middleware_version("docker", "Docker version 27.3.1, build ce12230"), "27.3.1");
+        assert_eq!(parse_middleware_version("mongodb", "db version v7.0.14"), "7.0.14");
+        assert_eq!(parse_middleware_version("mysql", ""), "");
+    }
+
+    #[test]
+    fn config_parsing_and_redaction() {
+        let ini = "[mysqld]\nport=3306\ndatadir=C:/ProgramData/MySQL/Data\n# comment\nmax_connections=200\npassword=secret123";
+        let items = parse_ini_config(ini, middleware_config_keys("mysql"));
+        assert!(items.iter().any(|e| e.name == "port" && e.detail == "3306"));
+        assert!(items.iter().any(|e| e.name == "datadir"));
+        assert!(!items.iter().any(|e| e.detail.contains("secret123")));
+
+        let pg = "port = 5432\nlisten_addresses = 'localhost'\n#shared_buffers = 128MB\nshared_buffers = 256MB";
+        let items = parse_kv_config(pg, middleware_config_keys("postgresql"));
+        assert!(items.iter().any(|e| e.name == "port" && e.detail == "5432"));
+        assert!(items.iter().any(|e| e.name == "shared_buffers" && e.detail == "256MB"));
+
+        let redis = "port 6379\nbind 127.0.0.1\nrequirepass mysecret\nmaxmemory 256mb";
+        let items = parse_kv_config(redis, middleware_config_keys("redis"));
+        let pass = items.iter().find(|e| e.name == "requirepass").unwrap();
+        assert!(!pass.detail.contains("mysecret") && pass.detail.contains("脱敏"));
+
+        let mongo = "net:\n  port: 27017\n  bindIp: 127.0.0.1\nstorage:\n  dbPath: C:\\data\\db";
+        let items = parse_mongod_yaml(mongo, middleware_config_keys("mongodb"));
+        assert!(items.iter().any(|e| e.name == "net.port" && e.detail == "27017"));
+        assert!(items.iter().any(|e| e.name == "storage.dbPath"));
+
+        let nginx = "worker_processes  1;\nhttp { server { listen 80; server_name localhost; root html; } }";
+        let items = parse_nginx_config(nginx);
+        assert!(items.iter().any(|e| e.name == "worker_processes"));
+
+        let tomcat = r#"<Server port="8005"><Service><Connector port="8080" protocol="HTTP/1.1"/><Connector port="8443" protocol="org.apache.coyote.http11.Http11NioProtocol"/><Host name="localhost" appBase="webapps"/></Service></Server>"#;
+        let items = parse_tomcat_server_xml(tomcat);
+        assert!(items.iter().any(|e| e.detail.contains("8080")));
+        assert!(items.iter().any(|e| e.name == "Host appBase" && e.detail == "webapps"));
+
+        let docker = parse_docker_daemon_json(r#"{"registry-mirrors":["https://mirror.example.com"],"debug":true}"#);
+        assert!(docker.iter().any(|e| e.name == "registry-mirrors"));
+        assert_eq!(redact_config_value("default_pass", "guest"), "••••••（已脱敏）");
+    }
+
 }

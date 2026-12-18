@@ -2427,3 +2427,420 @@ pub fn fix_runtime_env(key: &str, dir: &str) -> Result<String, String> {
                    Some(&backup_id_from_path(&backup)));
     Ok(format!("已设置 {var_name}={}，并确保用户 PATH 含 %{var_name}%\\bin（写入前已自动备份，新开终端生效）", dir.trim()))
 }
+
+// ---------------- 部署环境 / 中间件（v0.1.9） ----------------
+
+fn program_files() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData", "LOCALAPPDATA"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.is_empty() { roots.push(PathBuf::from(v)); }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(PathBuf::from("C:\\Program Files"));
+        roots.push(PathBuf::from("C:\\ProgramData"));
+    }
+    roots
+}
+
+/// 常见安装目录候选（相对 Program Files 等根目录，* 为版本目录通配一段）。
+fn middleware_dir_candidates(key: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let patterns: &[&str] = match key {
+        "mysql" => &["MySQL\\MySQL Server *", "MySQL"],
+        "postgresql" => &["PostgreSQL\\*"],
+        "redis" => &["Redis", "Memurai"],
+        "mongodb" => &["MongoDB\\Server\\*"],
+        "nginx" => &["nginx-*", "nginx", "freenginx"],
+        "tomcat" => &["Apache Software Foundation\\Tomcat *", "Apache\\Tomcat*"],
+        "docker" => &["Docker\\Docker"],
+        "rabbitmq" => &["RabbitMQ Server\\rabbitmq_server-*", "RabbitMQ Server"],
+        "elasticsearch" => &["Elastic\\Elasticsearch\\*", "Elasticsearch"],
+        _ => &[],
+    };
+    for root in program_files() {
+        for pat in patterns {
+            if let Some((parent, leaf)) = pat.rsplit_once('\\') {
+                if leaf.contains('*') {
+                    let prefix = leaf.trim_end_matches('*');
+                    if let Ok(entries) = std::fs::read_dir(root.join(parent)) {
+                        for e in entries.filter_map(|r| r.ok()) {
+                            if e.path().is_dir()
+                                && e.file_name().to_string_lossy().to_lowercase()
+                                    .starts_with(&prefix.to_lowercase())
+                            {
+                                out.push(e.path());
+                            }
+                        }
+                    }
+                } else if root.join(pat).is_dir() {
+                    out.push(root.join(pat));
+                }
+            } else if pat.contains('*') {
+                let prefix = pat.trim_end_matches('*');
+                if let Ok(entries) = std::fs::read_dir(&root) {
+                    for e in entries.filter_map(|r| r.ok()) {
+                        if e.path().is_dir()
+                            && e.file_name().to_string_lossy().to_lowercase()
+                                .starts_with(&prefix.to_lowercase())
+                        {
+                            out.push(e.path());
+                        }
+                    }
+                }
+            } else if root.join(pat).is_dir() {
+                out.push(root.join(pat));
+            }
+        }
+    }
+    // 环境变量指向的安装目录（Tomcat/RabbitMQ/Erlang 常用）
+    let env_vars: &[&str] = match key {
+        "tomcat" => &["CATALINA_HOME", "TOMCAT_HOME"],
+        "rabbitmq" => &["RABBITMQ_HOME"],
+        "mongodb" => &["MONGODB_HOME"],
+        _ => &[],
+    };
+    for var in env_vars {
+        if let Ok(v) = std::env::var(var) {
+            let p = PathBuf::from(v.trim());
+            if p.is_dir() { out.insert(0, p); }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 配置文件候选路径（按优先级）。
+fn middleware_config_candidates(key: &str, install_dir: &Path) -> Vec<PathBuf> {
+    let home = home_dir();
+    let program_data = std::env::var("ProgramData").map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("C:\\ProgramData"));
+    match key {
+        "mysql" => vec![
+            program_data.join("MySQL").join("MySQL Server 8.0").join("my.ini"),
+            program_data.join("MySQL").join("MySQL Server 8.4").join("my.ini"),
+            install_dir.join("my.ini"),
+            install_dir.join("my.cnf"),
+        ],
+        "postgresql" => vec![
+            install_dir.join("data").join("postgresql.conf"),
+            program_data.join("PostgreSQL").join("postgresql.conf"),
+        ],
+        "redis" => vec![
+            install_dir.join("redis.windows-service.conf"),
+            install_dir.join("redis.windows.conf"),
+            install_dir.join("redis.conf"),
+        ],
+        "mongodb" => vec![
+            install_dir.join("bin").join("mongod.cfg"),
+            install_dir.join("mongod.cfg"),
+            program_data.join("MongoDB").join("mongod.cfg"),
+        ],
+        "nginx" => vec![install_dir.join("conf").join("nginx.conf")],
+        "tomcat" => vec![install_dir.join("conf").join("server.xml")],
+        "docker" => vec![home.join(".docker").join("daemon.json")],
+        "rabbitmq" => vec![
+            std::env::var("APPDATA").map(|a| PathBuf::from(a).join("RabbitMQ").join("rabbitmq.conf"))
+                .unwrap_or_default(),
+            install_dir.join("etc").join("rabbitmq.conf"),
+        ],
+        "elasticsearch" => vec![
+            install_dir.join("config").join("elasticsearch.yml"),
+            program_data.join("Elastic").join("Elasticsearch").join("config").join("elasticsearch.yml"),
+        ],
+        _ => vec![],
+    }
+}
+
+fn first_existing(paths: &[PathBuf]) -> String {
+    paths.iter().find(|p| !p.as_os_str().is_empty() && p.is_file())
+        .map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+/// 一次性采集：全部 Windows 服务 + 监听端口 + 进程名，避免逐个中间件重复调用。
+struct MiddlewareProbe {
+    services: Vec<(String, String, String, String)>,
+    netstat: String,
+    processes: HashMap<u32, String>,
+    apps: Vec<InstalledApp>,
+}
+
+fn collect_middleware_probe() -> MiddlewareProbe {
+    let services = run_capture_timeout("powershell",
+        &["-NoProfile", "-NonInteractive", "-Command",
+          "Get-Service | Select-Object Name,DisplayName,@{n='Status';e={[int]$_.Status}},@{n='StartType';e={[int]$_.StartType}} | ConvertTo-Json -Compress"],
+        30)
+        .map(|s| parse_services_json(&s)).unwrap_or_default();
+    let netstat = run_capture_timeout("netstat", &["-ano", "-p", "TCP"], 15).unwrap_or_default();
+    let processes = run_capture_timeout("tasklist", &["/fo", "csv", "/nh"], 15)
+        .map(|s| parse_tasklist_csv(&s)).unwrap_or_default();
+    let apps = list_installed_apps().unwrap_or_default();
+    MiddlewareProbe { services, netstat, processes, apps }
+}
+
+fn detect_one_middleware(def: &MiddlewareDef, probe: &MiddlewareProbe) -> MiddlewareInfo {
+    // 注册表卸载项
+    let mut version = String::new();
+    let mut install_dir = String::new();
+    for app in &probe.apps {
+        let name = app.name.to_lowercase();
+        // 排除客户端/工具类同名产品，避免把 Workbench 当 MySQL Server
+        if name.contains("workbench") || name.contains("compass") || name.contains("insight") {
+            continue;
+        }
+        if def.registry_names.iter().any(|n| name.contains(n)) {
+            if version.is_empty() { version = app.version.clone(); }
+            if install_dir.is_empty() && !app.install_location.is_empty() {
+                install_dir = app.install_location.clone();
+            }
+        }
+    }
+    // 常见安装目录
+    let dir_candidates = middleware_dir_candidates(def.key);
+    if install_dir.is_empty() {
+        if let Some(d) = dir_candidates.first() {
+            install_dir = d.to_string_lossy().to_string();
+        }
+    }
+    // 命令版本（PATH 或安装目录 bin 下）
+    let mut cmd_path = String::new();
+    if !def.cmd.is_empty() {
+        cmd_path = which(def.cmd);
+        let mut out = String::new();
+        if !cmd_path.is_empty() {
+            out = run_capture_timeout(def.cmd, def.cmd_args, 10).unwrap_or_default();
+        } else if !install_dir.is_empty() {
+            for cand in [Path::new(&install_dir).join("bin").join(format!("{}.exe", def.cmd)),
+                         Path::new(&install_dir).join(format!("{}.exe", def.cmd))] {
+                if cand.is_file() {
+                    out = run_capture_timeout(&cand.to_string_lossy(), def.cmd_args, 10)
+                        .unwrap_or_default();
+                    cmd_path = cand.to_string_lossy().to_string();
+                    break;
+                }
+            }
+        }
+        let v = parse_middleware_version(def.key, &out);
+        if !v.is_empty() { version = v; }
+    }
+    // Windows 服务
+    let mut service_name = String::new();
+    let mut service_status = "not_registered".to_string();
+    let mut service_start_type = String::new();
+    for (name, display, status, start_type) in &probe.services {
+        let hay = format!("{} {}", name.to_lowercase(), display.to_lowercase());
+        if def.service_patterns.iter().any(|p| hay.contains(p)) {
+            // Docker 只认 com.docker.service，避免把其它 docker 相关服务算进来
+            if def.key == "docker" && !name.to_lowercase().contains("docker") { continue; }
+            service_name = name.clone();
+            service_status = status.clone();
+            service_start_type = start_type.clone();
+            break;
+        }
+    }
+    // 默认端口监听
+    let pid = parse_netstat_listening_pid(&probe.netstat, def.port);
+    let port_listening = pid.is_some();
+    let port_process = pid
+        .map(|p| probe.processes.get(&p).cloned().unwrap_or_else(|| format!("PID {p}")))
+        .unwrap_or_default();
+    let installed = !version.is_empty() || !install_dir.is_empty()
+        || !cmd_path.is_empty() || !service_name.is_empty();
+    let config_path = if install_dir.is_empty() && def.key != "docker" {
+        String::new()
+    } else {
+        first_existing(&middleware_config_candidates(def.key, Path::new(&install_dir)))
+    };
+    // 数据目录（常见位置，存在才报）
+    let data_dir = match def.key {
+        "mysql" => {
+            let pd = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
+            ["MySQL Server 8.4", "MySQL Server 8.0"].iter()
+                .map(|v| PathBuf::from(&pd).join("MySQL").join(v).join("Data"))
+                .find(|p| p.is_dir()).map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        }
+        "postgresql" => {
+            let p = Path::new(&install_dir).join("data");
+            if p.is_dir() { p.to_string_lossy().to_string() } else { String::new() }
+        }
+        "mongodb" => {
+            let p = Path::new(&install_dir).join("data");
+            if p.is_dir() { p.to_string_lossy().to_string() }
+            else if Path::new("C:\\data\\db").is_dir() { "C:\\data\\db".into() }
+            else { String::new() }
+        }
+        "tomcat" => {
+            let p = Path::new(&install_dir).join("webapps");
+            if p.is_dir() { p.to_string_lossy().to_string() } else { String::new() }
+        }
+        "docker" => {
+            let p = home_dir().join(".docker");
+            if p.is_dir() { p.to_string_lossy().to_string() } else { String::new() }
+        }
+        _ => String::new(),
+    };
+    // Docker 引擎状态补充
+    let mut note = String::new();
+    if def.key == "docker" && installed {
+        match run_capture_timeout("docker", &["info", "--format", "{{.ServerVersion}}"], 12) {
+            Ok(v) if !v.trim().is_empty() && !v.to_lowercase().contains("error") => {
+                note = format!("引擎运行中（Server {}）", v.trim());
+                if service_status == "not_registered" { service_status = "running".into(); }
+            }
+            _ => {
+                note = "引擎未启动：请启动 Docker Desktop 后再刷新".into();
+            }
+        }
+    }
+    MiddlewareInfo {
+        key: def.key.into(), label: def.label.into(), category: def.category.into(),
+        installed, version, install_dir, data_dir,
+        service_name, service_status, service_start_type,
+        port: def.port, port_listening, port_process,
+        winget_id: def.winget_id.into(), official_url: def.official_url.into(),
+        install_note: def.install_note.into(), config_path, note,
+    }
+}
+
+/// 检测全部中间件：共享探针一次采集，9 个并行判定。
+pub fn detect_middleware() -> Vec<MiddlewareInfo> {
+    let probe = collect_middleware_probe();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = MIDDLEWARES.iter()
+            .map(|def| scope.spawn(|| detect_one_middleware(def, &probe)))
+            .collect();
+        handles.into_iter().zip(MIDDLEWARES.iter())
+            .map(|(h, def)| h.join().unwrap_or_else(|_| MiddlewareInfo {
+                key: def.key.into(), label: def.label.into(), category: def.category.into(),
+                installed: false, version: String::new(), install_dir: String::new(),
+                data_dir: String::new(), service_name: String::new(),
+                service_status: "unknown".into(), service_start_type: String::new(),
+                port: def.port, port_listening: false, port_process: String::new(),
+                winget_id: def.winget_id.into(), official_url: def.official_url.into(),
+                install_note: def.install_note.into(), config_path: String::new(),
+                note: "探测线程异常".into(),
+            }))
+            .collect()
+    })
+}
+
+/// 中间件详情：复检单个 + 配置文件关键项（只读、脱敏）+ 目录/日志定位。
+pub fn middleware_detail(key: &str) -> Result<MiddlewareDetail, String> {
+    let def = middleware_def(key).ok_or_else(|| format!("未知中间件：{key}"))?;
+    let probe = collect_middleware_probe();
+    let info = detect_one_middleware(def, &probe);
+    let mut items = vec![
+        detail_item("安装状态", if info.installed { "已安装".into() } else { "未安装".into() }),
+        detail_item("版本", if info.version.is_empty() { "未知".into() } else { info.version.clone() }),
+        detail_item("Windows 服务", if info.service_name.is_empty() {
+            "未注册服务".into()
+        } else {
+            format!("{}（{}）", info.service_name,
+                match info.service_status.as_str() {
+                    "running" => "运行中", "stopped" => "已停止", _ => "状态未知",
+                })
+        }),
+    ];
+    if info.port > 0 {
+        items.push(detail_item("默认端口", format!("{}（{}）", info.port,
+            if info.port_listening {
+                format!("监听中{}", if info.port_process.is_empty() { String::new() }
+                    else { format!("，进程 {}", info.port_process) })
+            } else { "未监听".into() })));
+    }
+    if !info.install_dir.is_empty() {
+        items.push(detail_path_item("安装目录", Path::new(&info.install_dir)));
+    }
+    if !info.data_dir.is_empty() {
+        items.push(detail_path_item("数据目录", Path::new(&info.data_dir)));
+    }
+    if !info.note.is_empty() {
+        items.push(detail_item("状态说明", info.note.clone()));
+    }
+    // 配置文件关键项（只读可视化；编辑未开放，避免改坏服务）
+    let mut config_items = Vec::new();
+    let mut notes = vec!["配置为只读可视化：敏感项已脱敏；修改配置请打开配置文件编辑，改后通常需重启服务。".to_string()];
+    if !info.config_path.is_empty() {
+        items.push(detail_path_item("配置文件", Path::new(&info.config_path)));
+        if let Some(text) = read_config_text(Path::new(&info.config_path)) {
+            config_items = match key {
+                "mysql" => parse_ini_config(&text, middleware_config_keys(key)),
+                "postgresql" | "redis" | "rabbitmq" | "elasticsearch" =>
+                    parse_kv_config(&text, middleware_config_keys(key)),
+                "mongodb" => parse_mongod_yaml(&text, middleware_config_keys(key)),
+                "nginx" => parse_nginx_config(&text),
+                "tomcat" => parse_tomcat_server_xml(&text),
+                "docker" => parse_docker_daemon_json(&text),
+                _ => vec![],
+            };
+        }
+        if config_items.is_empty() {
+            notes.push("配置文件已定位，但未解析到关键项（可能使用默认配置）。".into());
+        }
+    } else if info.installed {
+        notes.push("未定位到配置文件（可能使用默认配置或自定义路径）。".into());
+    }
+    // 日志目录（存在才展示）
+    if !info.install_dir.is_empty() {
+        for (label, sub) in [("日志目录", "logs"), ("日志目录", "log")] {
+            let p = Path::new(&info.install_dir).join(sub);
+            if p.is_dir() {
+                items.push(detail_path_item(label, &p));
+                break;
+            }
+        }
+    }
+    Ok(MiddlewareDetail {
+        key: key.into(), checked_at: now_str(), items,
+        config_path: info.config_path, config_items, notes,
+    })
+}
+
+/// 一键安装中间件（winget 白名单；无包的返回官网引导错误）。
+pub fn install_middleware(key: &str) -> Result<String, String> {
+    let def = middleware_def(key).ok_or_else(|| format!("未知中间件：{key}"))?;
+    let Some(id) = middleware_winget_id(key) else {
+        return Err(format!("{} 无可靠 winget 包，请从官网下载：{}", def.label, def.official_url));
+    };
+    let out = winget_install(id)?;
+    log_history("安装中间件", &format!("{}（{id}）", def.label));
+    Ok(out)
+}
+
+/// 服务启停/重启：白名单校验后 sc.exe 参数数组执行；
+/// 权限不足时明确提示以管理员重启 PilotDock。
+pub fn control_middleware_service(key: &str, service_name: &str, action: &str) -> Result<String, String> {
+    validate_service_control(key, service_name, action)?;
+    let def = middleware_def(key).unwrap();
+    let run_sc = |verb: &str| -> Result<String, String> {
+        let out = quiet_command("sc.exe").args([verb, service_name])
+            .output().map_err(|e| format!("启动 sc.exe 失败：{e}"))?;
+        let text = output_text(&out.stdout, &out.stderr);
+        if out.status.success() || text.contains("1056") || text.contains("1062") {
+            // 1056=已在运行，1062=未启动：视为达到目标状态
+            Ok(text)
+        } else if text.contains("5") && (text.to_lowercase().contains("access") || text.contains("拒绝")) {
+            Err(format!("权限不足：{action} {} 服务需要管理员权限。请用顶部「管理员重启」以管理员身份重新打开 PilotDock 后再试。\n{}", def.label, text.trim()))
+        } else {
+            Err(format!("sc {verb} {service_name} 失败（退出码 {:?}）：\n{}", out.status.code(), text.trim()))
+        }
+    };
+    let result = match action {
+        "start" => run_sc("start"),
+        "stop" => run_sc("stop"),
+        "restart" => {
+            let _ = run_sc("stop");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            run_sc("start")
+        }
+        _ => unreachable!(),
+    };
+    match &result {
+        Ok(_) => log_history("中间件服务", &format!("{} 服务 {service_name} {action} 成功", def.label)),
+        Err(e) => log_history("中间件服务失败", &format!("{} 服务 {service_name} {action}：{e}", def.label)),
+    }
+    result.map(|_| format!("{} 服务（{service_name}）{}已执行，正在自动复检状态",
+        def.label, match action { "start" => "启动", "stop" => "停止", _ => "重启" }))
+}
