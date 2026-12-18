@@ -1,9 +1,9 @@
 # PilotDock 领航台
 
-你的系统驾驶舱：已安装程序、开发环境、环境变量，一切尽在掌握。
+你的系统驾驶舱：已安装程序、开发环境、AI 工具、Skills、环境变量，一切尽在掌握。
 Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 
-## 功能（v0.1.9）
+## 功能（v0.2.0）
 
 ### 已安装程序
 - 注册表枚举 HKLM / HKCU 的 Uninstall 键 + WOW6432Node，并经 Get-AppxPackage 枚举 Store/UWP 应用（框架包过滤、系统签名包默认隐藏）：名称、版本、发布者、安装日期、预估大小、安装位置、卸载命令、图标路径、官网 URL；去重；系统组件/更新包默认隐藏，可在设置中显示。
@@ -21,6 +21,18 @@ Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 - 更新源显示与切换（v0.1.8）：抽屉「目录与配置」页签顶部显著展示当前 pip index-url / npm registry 链接（可复制/打开，未配置标注官方默认源）；预设切换（pip：官方 PyPI/清华/阿里/腾讯/中科大；npm：官方/npmmirror/腾讯/华为）+ 自定义 URL（http/https 合法主机校验，不带凭据）+ 一键恢复官方源；切换前确认并备份原配置文件（同目录 `.bak-时间戳`），经 `pip config set` / `npm config set` 写入，环境变量覆盖配置时明确提示。
 - 部署环境/中间件（v0.1.9，开发环境页内分区）：MySQL、PostgreSQL、Redis、MongoDB、Nginx、Tomcat、Docker Desktop、RabbitMQ、Elasticsearch 九个中间件的安装/服务/端口检测（注册表+常见目录+命令版本+Windows 服务+默认端口监听多路交叉，端口标注占用进程），卡片徽标区分运行中/已安装未运行/未安装；检测结果落盘缓存、手动刷新服务状态。一键安装走核实过的 winget 包（`Oracle.MySQL`、`PostgreSQL.PostgreSQL`、`Redis.Redis` 为微软旧版 3.0.504 并标注、`MongoDB.Server`、`freenginx.nginx` 社区包并标注、`Docker.DockerDesktop`、`RabbitMQ.RabbitMQ` 需先装 Erlang、`Elastic.Elasticsearch`；Tomcat 无可靠 winget 包只给官网下载），确认后后台队列执行、装完复检，注意事项（Docker 需 WSL2/重启、MySQL 初始化等）安装前明示。服务启动/停止/重启（白名单校验+参数数组，权限不足提示管理员重启）；Docker 显示引擎状态。详情抽屉三页签（概览/配置/目录与日志）：定位 my.ini、postgresql.conf、redis.conf、mongod.cfg、nginx.conf、server.xml、daemon.json 等配置文件并只读展示关键项（端口/数据目录/绑定地址等，密码类脱敏），可打开配置文件/目录、复制路径；配置编辑本轮不开放。
 - 一键安装：经 winget 官方包 ID（`EclipseAdoptium.Temurin.21.JDK`、`Python.Python.3.13`、`OpenJS.NodeJS.LTS`、`GoLang.Go`、`Rustlang.Rustup`、`Microsoft.DotNet.SDK.9`、`Git.Git`），仅内置清单可装，用户点击才执行，展示输出，装完自动复检。winget 不可用时明确提示。
+
+### AI 工具（v0.2.0）
+- 22 个主流 AI 编程工具清单：IDE 类 Cursor、Windsurf、Trae、VS Code（含 Copilot）、Zed、JetBrains 系、CodeBuddy/WorkBuddy、豆包 MarsCode、通义灵码/Qoder CN、Antigravity；CLI 类 Claude Code、Codex、Gemini CLI、Qwen Code、Kimi Code CLI、OpenCode、Copilot CLI、Aider；插件类 Continue、Cline、Roo Code。多路检测：注册表已安装程序、PATH 命令+版本、npm 全局包、VS Code 扩展、配置目录；只有配置目录存在标注「仅配置残留」，未安装给核实过的官网/npm/winget 安装引导。卡片显示类型、版本、安装路径、配置+记忆+缓存总占用（估算、嵌套去重）、Skills 数、运行中状态；结果落盘缓存、手动刷新。
+- 详情抽屉四页签：概览（状态/版本/检测依据/总占用）；配置与记忆（全局配置目录与关键配置文件、memory 目录、沙箱/检查点路径、md 配置文件 CLAUDE.md/AGENTS.md/GEMINI.md/QWEN.md/CODEBUDDY.md/rules 清单，路径+大小+文件数+修改时间，可打开/复制/只读预览，API key/token 脱敏、凭据类文件拒绝预览）；临时与缓存（temp/cache/logs 路径与占用，「清理临时文件」逐项确认列明路径大小，默认移入回收站，工具运行中提示先关闭，配置/记忆永不清理）；Skills（该工具已装技能，与 Skills 页互相跳转）。路径核实不到的（WorkBuddy 桌面版、Trae Skills 目录等）在界面明说，只展示真实存在的路径。
+
+### Skills 管理（v0.2.0）
+- 工具检测：Claude Code（~/.claude/skills）、Codex（现行 ~/.agents/skills，旧 ~/.codex/skills 含 .system 内置只读）、Cursor、Gemini CLI、Copilot、Windsurf、OpenCode（~/.config/opencode/skills 与 ~/.opencode/skills 双扫）、Antigravity、Qwen Code、CodeBuddy、通用 ~/.agents/skills；未检测到也列出标注，显示 skills 数、路径、可打开目录。通用目录被 Codex/Cursor/Copilot/Qwen Code 共同读取，徽标为推导、计数只归「通用」不重复计数。
+- 聚合列表：同名合并多工具徽标，名称/描述/版本（frontmatter 无标准 version，读到才显示）/来源（PilotDock 清单、skills CLI 全局锁 ~/.agents/.skill-lock.json、.git remote、本地/未知）/位置，区分链接同源与副本、副本内容指纹不一致标注；搜索+按工具筛选；详情抽屉列各路径、链接/副本、来源、更新状态，可打开目录、单位置删除。
+- 安装：①GitHub owner/repo 或 https URL（可选分支/标签、子目录，多技能多选）；②本地文件夹/zip（zip slip 路径穿越校验、拒绝符号链接条目）；③skills.sh 无确切公开 API 不编造，做打开搜索+粘贴仓库引导。目标工具多选默认已检测到；分发 junction/符号链接（Windows junction 免管理员优先，真实文件存 PilotDock skills-store）或复制；预览确认；SKILL.md 校验（name 1-64 小写连字符、description 必需）；同名冲突覆盖（旧版备份）/跳过；记录清单 skills-manifest.json（source/ref/subdir/commit/指纹/目标/分发/时间）。核心流程自有 git clone+分发，不依赖 npx。
+- 删除：单工具或全部，确认列明路径，链接只删链接、副本进回收站，.system 内置不可删，黑名单+已知目录白名单双重保护。
+- 更新：有来源者 git ls-remote commit 比对（无 commit 记录的全局锁/.git 来源浅克隆后内容指纹比对），显示当前/最新，一键更新确认后后台执行、旧版备份、链接自动多工具生效、副本逐个同步；无来源标注无法检测；「检查全部更新」一键全检。
+- 安全：git 仅 https 且无凭据、参数数组执行、删除确认+后台串行队列+历史日志、缓存落盘秒开手动刷新。
 
 ### 环境变量
 - 用户级（`HKCU\Environment`）与系统级（`HKLM\SYSTEM\...\Session Manager\Environment`）分组列表，增删查改；含 `%VAR%` 的值写为可展开字符串。
@@ -107,6 +119,6 @@ pnpm dev   # 非 Tauri 环境自动进入演示数据模式，界面有明确标
 ## 结构
 - `crates/pilotdock-core/` — 平台无关核心（分类/版本/黑名单/解析/打分/PATH 分析，含单测）+ Windows 平台实现（注册表/winget/卸载/环境变量）
 - `src-tauri/` — Tauri 外壳与命令层
-- `src/` — React 前端（四页面 + 详情抽屉 + 卸载确认 + PATH 编辑器 + 演示模式）
+- `src/` — React 前端（七页面 + 详情抽屉 + 卸载确认 + PATH 编辑器 + 演示模式）
 
 - v0.1.2：应用列表分片渲染（首批 60 行，滚动续载，DOM 减少约 90%）；winget 更新匹配预建索引（同机实测 600 应用×80 更新：每轮匹配 40.7ms → 0.32ms）；关联打分预计算归一化字段（20000 次 38.0ms → 23.2ms）；目录大小迭代遍历免额外 stat；总览页零新增扫描。测量脚本 `scripts/bench-frontend.mjs` 与 `crates/pilotdock-core/examples/bench.rs`，审计清单 `docs/loop-audit-2026-12-16.md`。
