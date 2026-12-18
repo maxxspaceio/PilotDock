@@ -561,3 +561,44 @@ export function validateSourceUrl(raw: string): string | null {
   }
   return null;
 }
+
+// ---------- 部署环境 / 中间件（v0.1.9） ----------
+export interface MiddlewareInfo {
+  key: string; label: string; category: string;
+  installed: boolean; version: string;
+  install_dir: string; data_dir: string;
+  service_name: string;
+  service_status: "running" | "stopped" | "not_registered" | "unknown" | string;
+  service_start_type: string;
+  port: number; port_listening: boolean; port_process: string;
+  winget_id: string; official_url: string; install_note: string;
+  config_path: string; note: string;
+}
+export interface MiddlewareDetail {
+  key: string; checked_at: string;
+  items: RuntimeDetailItem[];
+  config_path: string;
+  config_items: RuntimeDetailEntry[];
+  notes: string[];
+}
+
+/** 卡片徽标：运行中（绿点）/ 已安装未运行 / 未安装，一眼区分。 */
+export function middlewareBadge(m: MiddlewareInfo): { text: string; tone: "green" | "amber" | "gray" } {
+  if (!m.installed) return { text: "未安装", tone: "gray" };
+  if (m.service_status === "running" || m.port_listening) return { text: "运行中", tone: "green" };
+  return { text: "已安装 · 未运行", tone: "amber" };
+}
+
+export function middlewareServiceLabel(m: MiddlewareInfo): string {
+  if (!m.service_name) return "未注册服务";
+  const status = m.service_status === "running" ? "运行中"
+    : m.service_status === "stopped" ? "已停止" : "状态未知";
+  return `${m.service_name}（${status}${m.service_start_type ? ` · ${m.service_start_type}` : ""}）`;
+}
+
+export function middlewarePortLabel(m: MiddlewareInfo): string {
+  if (!m.port) return "—";
+  return m.port_listening
+    ? `${m.port} 监听中${m.port_process ? `（${m.port_process}）` : ""}`
+    : `${m.port} 未监听`;
+}

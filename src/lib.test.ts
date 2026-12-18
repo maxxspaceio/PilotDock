@@ -370,4 +370,22 @@ describe("包管理校验（pip/npm）", () => {
     expect(validateSourceUrl("https://user:pass@example.com/simple")).not.toBeNull();
     expect(validateSourceUrl("pypi.org/simple")).not.toBeNull();
   });
+  it("中间件徽标/服务/端口文案", async () => {
+    const { middlewareBadge, middlewareServiceLabel, middlewarePortLabel } = await import("./lib");
+    const base = {
+      key: "mysql", label: "MySQL", category: "数据库", installed: true, version: "8.0.36",
+      install_dir: "C:\\MySQL", data_dir: "", service_name: "MySQL80",
+      service_status: "running", service_start_type: "自动", port: 3306,
+      port_listening: true, port_process: "mysqld.exe", winget_id: "Oracle.MySQL",
+      official_url: "", install_note: "", config_path: "", note: "",
+    };
+    expect(middlewareBadge(base).text).toBe("运行中");
+    expect(middlewareBadge({ ...base, service_status: "stopped", port_listening: false }).tone).toBe("amber");
+    expect(middlewareBadge({ ...base, installed: false }).text).toBe("未安装");
+    expect(middlewareServiceLabel(base)).toContain("MySQL80");
+    expect(middlewareServiceLabel({ ...base, service_name: "" })).toBe("未注册服务");
+    expect(middlewarePortLabel(base)).toContain("mysqld.exe");
+    expect(middlewarePortLabel({ ...base, port: 0 })).toBe("—");
+  });
+
 });

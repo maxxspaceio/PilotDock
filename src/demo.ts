@@ -1,4 +1,4 @@
-import type { AssocPath, EnvVar, InstalledApp, PackageSourceInfo, RuntimeDetail, RuntimeInfo, WingetUpgrade } from "./lib";
+import type { AssocPath, EnvVar, InstalledApp, MiddlewareDetail, MiddlewareInfo, PackageSourceInfo, RuntimeDetail, RuntimeInfo, WingetUpgrade } from "./lib";
 
 /** 仅浏览器预览的演示数据；Tauri 真实模式绝不使用。界面有明确「演示数据」标注。 */
 const mk = (p: Partial<InstalledApp> & { name: string }): InstalledApp => ({
@@ -207,5 +207,83 @@ export const DEMO_PACKAGE_SOURCES: Record<string, PackageSourceInfo> = {
       { name: "腾讯云", url: "https://mirrors.cloud.tencent.com/npm/" },
       { name: "华为云", url: "https://repo.huaweicloud.com/repository/npm/" },
     ],
+  },
+};
+
+const mkMw = (p: Partial<MiddlewareInfo> & { key: string; label: string }): MiddlewareInfo => ({
+  category: "数据库", installed: false, version: "", install_dir: "", data_dir: "",
+  service_name: "", service_status: "not_registered", service_start_type: "",
+  port: 0, port_listening: false, port_process: "",
+  winget_id: "", official_url: "", install_note: "", config_path: "", note: "", ...p,
+});
+
+export const DEMO_MIDDLEWARE: MiddlewareInfo[] = [
+  mkMw({ key: "mysql", label: "MySQL", installed: true, version: "8.0.36",
+    install_dir: "C:\\Program Files\\MySQL\\MySQL Server 8.0",
+    data_dir: "C:\\ProgramData\\MySQL\\MySQL Server 8.0\\Data",
+    service_name: "MySQL80", service_status: "running", service_start_type: "自动",
+    port: 3306, port_listening: true, port_process: "mysqld.exe",
+    winget_id: "Oracle.MySQL", official_url: "https://dev.mysql.com/downloads/mysql/",
+    install_note: "安装后需初始化数据目录并注册 Windows 服务（mysqld --install），root 密码在初始化时设定。",
+    config_path: "C:\\ProgramData\\MySQL\\MySQL Server 8.0\\my.ini" }),
+  mkMw({ key: "postgresql", label: "PostgreSQL", installed: true, version: "16.2",
+    install_dir: "C:\\Program Files\\PostgreSQL\\16",
+    data_dir: "C:\\Program Files\\PostgreSQL\\16\\data",
+    service_name: "postgresql-x64-16", service_status: "stopped", service_start_type: "手动",
+    port: 5432, winget_id: "PostgreSQL.PostgreSQL",
+    official_url: "https://www.postgresql.org/download/windows/",
+    install_note: "安装器会创建数据目录与 Windows 服务，并要求设置 postgres 超级用户密码。",
+    config_path: "C:\\Program Files\\PostgreSQL\\16\\data\\postgresql.conf" }),
+  mkMw({ key: "redis", label: "Redis", port: 6379, winget_id: "Redis.Redis",
+    official_url: "https://redis.io/download/",
+    install_note: "winget 的 Redis.Redis 是微软维护的旧版 3.0.504（已停止更新）；需要新版建议用 Docker 或 WSL。" }),
+  mkMw({ key: "mongodb", label: "MongoDB", port: 27017, winget_id: "MongoDB.Server",
+    official_url: "https://www.mongodb.com/try/download/community",
+    install_note: "安装时可选择注册为 Windows 服务。" }),
+  mkMw({ key: "nginx", label: "Nginx", category: "Web 服务器", installed: true, version: "1.27.3",
+    install_dir: "C:\\Program Files\\nginx-1.27.3", port: 80,
+    port_listening: true, port_process: "nginx.exe",
+    winget_id: "freenginx.nginx", official_url: "https://nginx.org/en/download.html",
+    install_note: "Nginx 官方未提供 winget 包；一键安装使用社区包 freenginx.nginx（nginx 分支）。",
+    config_path: "C:\\Program Files\\nginx-1.27.3\\conf\\nginx.conf" }),
+  mkMw({ key: "tomcat", label: "Apache Tomcat", category: "Web 服务器", port: 8080,
+    official_url: "https://tomcat.apache.org/download-10.cgi",
+    install_note: "Tomcat 无可靠 winget 包，请从官网下载；需要 JDK。" }),
+  mkMw({ key: "docker", label: "Docker Desktop", category: "容器", installed: true, version: "27.3.1",
+    install_dir: "C:\\Program Files\\Docker\\Docker",
+    service_name: "com.docker.service", service_status: "running", service_start_type: "手动",
+    winget_id: "Docker.DockerDesktop", official_url: "https://www.docker.com/products/docker-desktop/",
+    install_note: "需要 WSL2（或 Hyper-V），安装后通常需要重启。",
+    config_path: "C:\\Users\\Maxx\\.docker\\daemon.json",
+    note: "引擎运行中（Server 27.3.1）" }),
+  mkMw({ key: "rabbitmq", label: "RabbitMQ", category: "消息队列", port: 5672,
+    winget_id: "RabbitMQ.RabbitMQ", official_url: "https://www.rabbitmq.com/docs/install-windows",
+    install_note: "依赖 Erlang/OTP，需先安装 Erlang 并设置 ERLANG_HOME。" }),
+  mkMw({ key: "elasticsearch", label: "Elasticsearch", category: "搜索", port: 9200,
+    winget_id: "Elastic.Elasticsearch", official_url: "https://www.elastic.co/downloads/elasticsearch",
+    install_note: "自带 JDK；首次启动会生成 elastic 用户密码与证书。" }),
+];
+
+export const DEMO_MIDDLEWARE_DETAILS: Record<string, MiddlewareDetail> = {
+  mysql: {
+    key: "mysql", checked_at: "演示检测",
+    items: [
+      { label: "安装状态", value: "已安装", path: "", exists: false, size_bytes: null },
+      { label: "版本", value: "8.0.36", path: "", exists: false, size_bytes: null },
+      { label: "Windows 服务", value: "MySQL80（运行中）", path: "", exists: false, size_bytes: null },
+      { label: "默认端口", value: "3306（监听中，进程 mysqld.exe）", path: "", exists: false, size_bytes: null },
+      { label: "安装目录", value: "C:\\Program Files\\MySQL\\MySQL Server 8.0", path: "C:\\Program Files\\MySQL\\MySQL Server 8.0", exists: true, size_bytes: 900_000_000 },
+      { label: "数据目录", value: "C:\\ProgramData\\MySQL\\MySQL Server 8.0\\Data", path: "C:\\ProgramData\\MySQL\\MySQL Server 8.0\\Data", exists: true, size_bytes: 420_000_000 },
+      { label: "配置文件", value: "C:\\ProgramData\\MySQL\\MySQL Server 8.0\\my.ini", path: "C:\\ProgramData\\MySQL\\MySQL Server 8.0\\my.ini", exists: true, size_bytes: 2048 },
+    ],
+    config_path: "C:\\ProgramData\\MySQL\\MySQL Server 8.0\\my.ini",
+    config_items: [
+      { name: "port", detail: "3306" },
+      { name: "datadir", detail: "C:/ProgramData/MySQL/MySQL Server 8.0/Data" },
+      { name: "max_connections", detail: "200" },
+      { name: "character_set_server", detail: "utf8mb4" },
+      { name: "default_storage_engine", detail: "INNODB" },
+    ],
+    notes: ["配置为只读可视化：敏感项已脱敏；修改配置请打开配置文件编辑，改后通常需重启服务。"],
   },
 };

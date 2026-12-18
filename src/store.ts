@@ -3,8 +3,8 @@
  * 切页不卸载数据；写操作只失效相关切片。
  */
 import { CachedSlice, type PersistAdapter } from "./cache";
-import type { AppMetaMap, AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeDetail, RuntimeInfo, SystemComponents, WingetUpgrade } from "./lib";
-import { DEMO_APPS, DEMO_ENV, DEMO_HISTORY, DEMO_RUNTIMES, DEMO_UPGRADES, demoAssoc, demoComponents } from "./demo";
+import type { AppMetaMap, AssocPath, EnvVar, InstalledApp, MiddlewareInfo, PathEntry, RuntimeDetail, RuntimeInfo, SystemComponents, WingetUpgrade } from "./lib";
+import { DEMO_APPS, DEMO_ENV, DEMO_HISTORY, DEMO_MIDDLEWARE, DEMO_RUNTIMES, DEMO_UPGRADES, demoAssoc, demoComponents } from "./demo";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -117,6 +117,20 @@ export const componentsSlice = new CachedSlice<SystemComponents>({
       return demoComponents(location.hash.includes("components=missing"));
     }
     return invoke<SystemComponents>("check_system_components");
+  },
+});
+
+
+/** 部署环境/中间件检测：落盘缓存切页秒开；服务状态易变，10 分钟后后台静默复检，
+ *  也可手动「刷新服务状态」立即复检。 */
+export const middlewareSlice = new CachedSlice<MiddlewareInfo[]>({
+  key: "middleware",
+  stage: "正在检测部署环境/中间件（服务/端口/安装目录）…",
+  persist,
+  ttlMs: 10 * 60 * 1000,
+  loader: async () => {
+    if (!isTauri) { await demoDelay(); return DEMO_MIDDLEWARE; }
+    return invoke<MiddlewareInfo[]>("detect_middleware");
   },
 });
 

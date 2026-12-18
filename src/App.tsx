@@ -7,21 +7,23 @@ import {
   matchUpgradeIndexed, parseEnvJson, parseEnvText, parseRuntimeDetailHash, pickBestRuntimeDir,
   isMainPackageList, isProtectedPackage, packageManagerForRuntime, packageNameOf,
   resolveRuntimeDetailTab, runtimeBadge, runtimeDetailTabs, runtimeLatestLine, runtimePathLabel,
+  middlewareBadge, middlewarePortLabel, middlewareServiceLabel,
   runtimeUpdateUnknownCount, sortApps, stepRuntimeDetailTab, validatePackageSpec, validateSourceUrl,
   wingetAvailableFrom, withMeta,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
+  type MiddlewareDetail, type MiddlewareInfo,
   type PackageManager, type PackageSourceInfo, type PathEntry, type RuntimeDetail,
   type RuntimeDetailEntry, type RuntimeDetailList, type RuntimeDetailTab,
   type RuntimeInfo,
   type SortKey, type WingetUpgrade,
 } from "./lib";
-import { DEMO_APPS, DEMO_PACKAGE_SOURCES, DEMO_RUNTIME_DETAILS } from "./demo";
+import { DEMO_APPS, DEMO_MIDDLEWARE_DETAILS, DEMO_PACKAGE_SOURCES, DEMO_RUNTIME_DETAILS } from "./demo";
 import { busy, formatScanTime, type CachedSlice } from "./cache";
 import { taskQueue } from "./tasks";
 import {
   appMetaSlice, appsSlice, assocSlice, componentsSlice, envVarsSlice, historySlice, invalidateAfterEnvChange,
   invalidateAfterInstall, invalidateAfterUninstall, invoke, isTauri, latestSlice,
-  pathHealthSlice, runtimeDetailsSlice, runtimesSlice, upgradesSlice,
+  middlewareSlice, pathHealthSlice, runtimeDetailsSlice, runtimesSlice, upgradesSlice,
 } from "./store";
 
 /** 订阅缓存切片：切页回来直接拿到上次数据，不重扫 */
@@ -2209,6 +2211,7 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
           </section>
         ))}
       </div>
+      <MiddlewareSection toast={toast} />
       {detailKey && runtimes.find((r) => r.key === detailKey) && (
         <RuntimeDrawer
           runtime={runtimes.find((r) => r.key === detailKey)!}
@@ -2252,6 +2255,337 @@ function EnvsPage({ toast }: { toast: (m: string) => void }) {
         </div>
       )}
     </div>
+  );
+}
+
+
+// ---------------- 部署环境 / 中间件（v0.1.9） ----------------
+// 入口选型：开发环境页内分区。中间件与运行时同属「本机开发环境」心智模型，
+// 卡片+抽屉模式一致；独立导航页会让侧栏多一项且与运行时割裂。
+function MiddlewareSection({ toast }: { toast: (m: string) => void }) {
+  const state = useSlice(middlewareSlice);
+  const tasks = useTasks();
+  const items = state.data ?? [];
+  const [detailKey, setDetailKey] = useState<string | null>(
+    !isTauri && location.hash.includes("middleware=mysql") ? "mysql" : null);
+  const [installTarget, setInstallTarget] = useState<MiddlewareInfo | null>(null);
+  const [serviceTarget, setServiceTarget] = useState<{ m: MiddlewareInfo; action: "start" | "stop" | "restart" } | null>(null);
+  const runningCount = items.filter((m) => middlewareBadge(m).tone === "green").length;
+  const installedCount = items.filter((m) => m.installed).length;
+
+  const refresh = async () => {
+    try { await middlewareSlice.refresh(); toast("已刷新中间件与服务状态"); }
+    catch (e) { toast(String(e)); }
+  };
+
+  const install = (m: MiddlewareInfo) => {
+    if (!isTauri) { toast(`演示模式：将执行 winget install --id ${m.winget_id} -e（未真正安装）`); return; }
+    const accepted = taskQueue.enqueue(
+      `install-middleware:${m.key}`,
+      `安装 ${m.label}（${m.winget_id}）`,
+      () => invoke<string>("install_middleware", { key: m.key }),
+      () => {
+        toast(`${m.label} 安装完成，正在自动复检`);
+        invalidateAfterInstall();
+        void middlewareSlice.refresh().catch(() => {});
+      },
+      (error) => toast(`${m.label} 安装失败：${error}（详情见顶部「任务」）`),
+    );
+    toast(accepted ? `${m.label} 已加入后台安装队列，可继续操作` : `${m.label} 已在安装队列中`);
+  };
+
+  const controlService = (m: MiddlewareInfo, action: "start" | "stop" | "restart") => {
+    const label = action === "start" ? "启动" : action === "stop" ? "停止" : "重启";
+    if (!isTauri) { toast(`演示模式：将${label}服务 ${m.service_name}（未真正执行）`); return; }
+    const accepted = taskQueue.enqueue(
+      `service:${m.key}`,
+      `${label} ${m.label} 服务（${m.service_name}）`,
+      () => invoke<string>("control_middleware_service",
+        { key: m.key, serviceName: m.service_name, action }),
+      (msg) => { toast(msg); void middlewareSlice.refresh().catch(() => {}); },
+      (error) => toast(`${label} ${m.label} 服务失败：${error}`),
+    );
+    if (accepted) toast(`已加入后台队列：${label} ${m.label} 服务`);
+  };
+
+  return (
+    <section className="mt-8">
+      <div className="flex flex-wrap items-center gap-3">
+        <div>
+          <h2 className="text-[18px] font-bold">部署环境 / 中间件</h2>
+          <p className="text-[12px] text-[#434655]">
+            数据库、Web 服务器、容器与消息队列的安装、服务与端口状态 · 已安装 {installedCount} / {items.length} · 运行中 {runningCount} · {formatScanTime(state.savedAt)}
+          </p>
+        </div>
+        <button className={`${btnGhost} ml-auto`} disabled={state.loading} onClick={() => void refresh()}>
+          {state.loading ? <><Spinner /> 正在检测…</> : "刷新服务状态"}
+        </button>
+      </div>
+      {state.error && <div className="mt-4 rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">{state.error}</div>}
+      {state.data === null && (
+        <div className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70" role="status">
+          <div className="flex items-center gap-2 text-[13px] font-medium text-[#0045B9]">
+            <Spinner /> {state.stage || "正在检测中间件…"}
+          </div>
+          <p className="mt-1 text-[12px] text-[#434655]">交叉检测注册表、安装目录、命令版本、Windows 服务与默认端口；之后切页直接显示缓存。</p>
+        </div>
+      )}
+      <div className="mt-4 grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2">
+        {items.map((m) => {
+          const badge = middlewareBadge(m);
+          const busyInstall = taskQueue.statusOf(`install-middleware:${m.key}`) !== undefined;
+          const busyService = taskQueue.statusOf(`service:${m.key}`) !== undefined;
+          return (
+            <section key={m.key} className="flex flex-col rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
+              <div className="flex items-center gap-3">
+                <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#EFF4FF] text-[13px] font-bold text-[#185CE5]">
+                  {m.label.replace(/[^A-Za-z]/g, "").slice(0, 2) || m.label.charAt(0)}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <h3 className="text-[15px] font-bold">{m.label}
+                    <span className="ml-2 text-[11px] font-medium text-[#434655]">{m.category}</span>
+                  </h3>
+                  <p className="mono truncate text-[12px] text-[#434655]" title={m.install_dir}>
+                    {m.installed ? (m.install_dir || "已安装（未定位目录）") : "未检测到安装"}
+                  </p>
+                </div>
+                <span className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                  badge.tone === "green" ? "bg-[#DCFCE7] text-[#166534]"
+                  : badge.tone === "amber" ? "bg-[#FEF3C7] text-[#78350F]"
+                  : "bg-[#EEF0F6] text-[#434655]"}`}>
+                  <span className={`h-2 w-2 rounded-full ${
+                    badge.tone === "green" ? "bg-[#16A34A]"
+                    : badge.tone === "amber" ? "bg-[#D97706]" : "bg-[#9AA0B5]"}`} />
+                  {badge.text}
+                </span>
+              </div>
+              <dl className="mt-4 grid grid-cols-[96px_minmax(0,1fr)] gap-y-2 text-[12px]">
+                <dt className="text-[#434655]">版本</dt>
+                <dd className="mono">{m.installed ? (m.version || "未知") : "—"}</dd>
+                <dt className="text-[#434655]">Windows 服务</dt>
+                <dd className="mono min-w-0 truncate" title={middlewareServiceLabel(m)}>{middlewareServiceLabel(m)}</dd>
+                {m.port > 0 && (<>
+                  <dt className="text-[#434655]">默认端口</dt>
+                  <dd className="mono">{middlewarePortLabel(m)}</dd>
+                </>)}
+                {m.note && (<>
+                  <dt className="text-[#434655]">状态</dt>
+                  <dd className="min-w-0 truncate" title={m.note}>{m.note}</dd>
+                </>)}
+              </dl>
+              <div className="mt-auto flex flex-wrap gap-2 pt-4">
+                <button className={btnGhost} aria-haspopup="dialog" onClick={() => setDetailKey(m.key)}>
+                  详情与配置
+                </button>
+                {m.installed && m.service_name && m.service_status !== "running" && (
+                  <button className={btnGhost} disabled={busyService}
+                    onClick={() => setServiceTarget({ m, action: "start" })}>启动服务</button>
+                )}
+                {m.installed && m.service_name && m.service_status === "running" && (<>
+                  <button className={btnGhost} disabled={busyService}
+                    onClick={() => setServiceTarget({ m, action: "restart" })}>重启服务</button>
+                  <button className={btnGhost} disabled={busyService}
+                    onClick={() => setServiceTarget({ m, action: "stop" })}>停止服务</button>
+                </>)}
+                {!m.installed && m.winget_id && (
+                  <button className={btnPrimary} disabled={busyInstall}
+                    onClick={() => setInstallTarget(m)}>
+                    {tasks.running?.id === `install-middleware:${m.key}` ? <><Spinner /> 后台安装中…</>
+                      : tasks.queued.some((t) => t.id === `install-middleware:${m.key}`) ? "排队中"
+                      : "一键安装"}
+                  </button>
+                )}
+                {!m.installed && !m.winget_id && (
+                  <button className={btnPrimary} onClick={() => void openExternal(m.official_url, toast)}>
+                    官网下载
+                  </button>
+                )}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+      {detailKey && items.find((m) => m.key === detailKey) && (
+        <MiddlewareDrawer
+          middleware={items.find((m) => m.key === detailKey)!}
+          onClose={() => setDetailKey(null)}
+          toast={toast} />
+      )}
+      {installTarget && (
+        <ConfirmDialog
+          title={`安装 ${installTarget.label}`}
+          body={<>
+            将通过 winget 安装 <span className="mono">{installTarget.winget_id}</span>。
+            {installTarget.install_note && <span className="mt-2 block rounded-lg bg-[#FEF3C7] p-3 text-[#78350F]">{installTarget.install_note}</span>}
+            <span className="mt-2 block">过程可能需要几分钟并弹出 UAC；确认后在后台串行执行，不锁界面，完成后通知并自动复检。</span>
+          </>}
+          confirmLabel="确认安装（后台执行）"
+          onCancel={() => setInstallTarget(null)}
+          onConfirm={() => { const m = installTarget; setInstallTarget(null); install(m); }} />
+      )}
+      {serviceTarget && (
+        <ConfirmDialog
+          title={`${serviceTarget.action === "start" ? "启动" : serviceTarget.action === "stop" ? "停止" : "重启"} ${serviceTarget.m.label} 服务`}
+          body={<>
+            将{serviceTarget.action === "start" ? "启动" : serviceTarget.action === "stop" ? "停止" : "重启"} Windows 服务
+            <span className="mono"> {serviceTarget.m.service_name}</span>。
+            {serviceTarget.action !== "start" && "正在使用该服务的连接会被中断。"}
+            服务控制通常需要管理员权限；权限不足时会明确提示以管理员重启 PilotDock。
+          </>}
+          confirmLabel="确认执行（后台）"
+          danger={serviceTarget.action === "stop"}
+          onCancel={() => setServiceTarget(null)}
+          onConfirm={() => { const t = serviceTarget; setServiceTarget(null); controlService(t.m, t.action); }} />
+      )}
+    </section>
+  );
+}
+
+function MiddlewareDrawer({ middleware: m, onClose, toast }: {
+  middleware: MiddlewareInfo; onClose: () => void; toast: (msg: string) => void;
+}) {
+  const [tab, setTab] = useState<"overview" | "config" | "dirs">("overview");
+  const [detail, setDetail] = useState<MiddlewareDetail | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  useEscape(onClose);
+
+  const load = useCallback(async () => {
+    setLoading(true); setError("");
+    try {
+      if (!isTauri) {
+        setDetail(DEMO_MIDDLEWARE_DETAILS[m.key] ?? {
+          key: m.key, checked_at: "演示检测",
+          items: [
+            { label: "安装状态", value: m.installed ? "已安装" : "未安装", path: "", exists: false, size_bytes: null },
+            { label: "版本", value: m.version || "未知", path: "", exists: false, size_bytes: null },
+          ],
+          config_path: m.config_path, config_items: [],
+          notes: ["演示数据：真实模式下解析本机配置文件关键项（敏感项脱敏）。", m.install_note].filter(Boolean),
+        });
+      } else {
+        setDetail(await invoke<MiddlewareDetail>("get_middleware_detail", { key: m.key }));
+      }
+    } catch (e) { setError(String(e)); }
+    finally { setLoading(false); }
+  }, [m]);
+  useEffect(() => { void load(); }, [load]);
+
+  const copyPath = async (path: string) => {
+    try { await navigator.clipboard.writeText(path); toast("路径已复制"); }
+    catch { toast("复制失败，请手动复制"); }
+  };
+  const openPath = async (path: string) => {
+    if (!isTauri) { toast(`演示模式：将打开 ${path}`); return; }
+    try { await invoke("open_path", { path, select: false }); }
+    catch (e) { toast(String(e)); }
+  };
+
+  const badge = middlewareBadge(m);
+  const dirItems = (detail?.items ?? []).filter((i) => i.path);
+  const overviewItems = (detail?.items ?? []).filter((i) => !i.path);
+
+  return createPortal(
+    <div className="fixed inset-0 z-40 flex justify-end bg-black/30" onClick={onClose}>
+      <aside role="dialog" aria-label={`${m.label} 详情`}
+        className="flex h-full w-[min(560px,94vw)] flex-col bg-white shadow-2xl"
+        onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center gap-3 border-b border-[#E3E6F2] p-5">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-[17px] font-bold">{m.label}
+              <span className="ml-2 text-[12px] font-medium text-[#434655]">{m.category} · {badge.text}</span>
+            </h2>
+            <p className="mono truncate text-[12px] text-[#434655]">
+              {m.installed ? `${m.version || "版本未知"} · ${middlewareServiceLabel(m)}` : "未安装"}
+              {detail?.checked_at ? ` · 检测于 ${detail.checked_at}` : ""}
+            </p>
+          </div>
+          <button className={btnGhost} disabled={loading} onClick={() => void load()}>
+            {loading ? <><Spinner /> 检测中…</> : "重新检测"}
+          </button>
+          <button className={btnGhost} onClick={onClose} aria-label="关闭详情">关闭</button>
+        </div>
+        <div className="flex gap-1 border-b border-[#E3E6F2] px-5 pt-3" role="tablist">
+          {([["overview", "概览"], ["config", "配置"], ["dirs", "目录与日志"]] as const).map(([key, label]) => (
+            <button key={key} role="tab" aria-selected={tab === key}
+              className={`rounded-t-lg px-4 py-2 text-[13px] font-medium ${
+                tab === key ? "bg-[#EFF4FF] text-[#185CE5]" : "text-[#434655] hover:bg-[#F8F9FF]"}`}
+              onClick={() => setTab(key)}>{label}</button>
+          ))}
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-5">
+          {error && <div className="rounded-xl bg-[#FFDAD6] p-4 text-[13px] text-[#93000A]">{error}</div>}
+          {loading && !detail && (
+            <div className="flex items-center gap-2 text-[13px] text-[#0045B9]"><Spinner /> 正在检测 {m.label}…</div>
+          )}
+          {detail && tab === "overview" && (
+            <dl className="grid grid-cols-[110px_minmax(0,1fr)] gap-y-2.5 text-[13px]">
+              {overviewItems.map((i) => (
+                <div key={i.label} className="contents">
+                  <dt className="text-[#434655]">{i.label}</dt>
+                  <dd className="mono min-w-0 break-all">{i.value}</dd>
+                </div>
+              ))}
+              {m.winget_id && (<>
+                <dt className="text-[#434655]">winget 包</dt>
+                <dd className="mono">{m.winget_id}</dd>
+              </>)}
+              <dt className="text-[#434655]">官网</dt>
+              <dd><button className="text-[13px] font-medium text-[#185CE5]"
+                onClick={() => void openExternal(m.official_url, toast)}>打开官网下载页</button></dd>
+            </dl>
+          )}
+          {detail && tab === "config" && (
+            <div>
+              {detail.config_path ? (
+                <div className="rounded-xl bg-[#F8F9FF] p-4">
+                  <div className="text-[12px] font-semibold">配置文件</div>
+                  <p className="mono mt-1 break-all text-[12px] text-[#434655]">{detail.config_path}</p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button className={btnGhost} onClick={() => void openPath(detail.config_path)}>打开配置文件</button>
+                    <button className={btnGhost} onClick={() => void copyPath(detail.config_path)}>复制路径</button>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-[13px] text-[#434655]">未定位到配置文件（可能未安装、使用默认配置或自定义路径）。</p>
+              )}
+              {detail.config_items.length > 0 && (
+                <dl className="mt-4 grid grid-cols-[170px_minmax(0,1fr)] gap-y-2.5 text-[13px]">
+                  {detail.config_items.map((i, idx) => (
+                    <div key={`${i.name}-${idx}`} className="contents">
+                      <dt className="mono text-[#434655]">{i.name}</dt>
+                      <dd className="mono min-w-0 break-all">{i.detail}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+              {detail.notes.map((n) => (
+                <p key={n} className="mt-3 rounded-lg bg-[#FEF3C7] p-3 text-[12px] text-[#78350F]">{n}</p>
+              ))}
+            </div>
+          )}
+          {detail && tab === "dirs" && (
+            <div className="flex flex-col gap-3">
+              {dirItems.length === 0 && <p className="text-[13px] text-[#434655]">未定位到安装/数据/日志目录。</p>}
+              {dirItems.map((i) => (
+                <div key={i.label + i.path} className="rounded-xl bg-[#F8F9FF] p-4">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] font-semibold">{i.label}</span>
+                    {i.size_bytes !== null && <span className="text-[11px] text-[#434655]">{formatBytes(i.size_bytes)}</span>}
+                  </div>
+                  <p className="mono mt-1 break-all text-[12px] text-[#434655]">{i.path}</p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button className={btnGhost} onClick={() => void openPath(i.path)}>打开</button>
+                    <button className={btnGhost} onClick={() => void copyPath(i.path)}>复制路径</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </aside>
+    </div>,
+    document.body,
   );
 }
 
