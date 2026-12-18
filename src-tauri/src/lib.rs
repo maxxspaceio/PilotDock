@@ -1,5 +1,7 @@
-use pilotdock_core::{core, platform};
+use pilotdock_core::{ai_tools, ai_tools_fs, core, platform, skills, skills_fs};
 use core::{AssocPath, EnvVar, InstalledApp, MiddlewareDetail, MiddlewareInfo, PackageSourceInfo, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, SystemComponents, WingetUpgrade};
+use ai_tools::{AiToolDetail, AiToolsScan};
+use skills::{SkillInstallPreview, SkillUpdateInfo, SkillsScan};
 
 // 所有命令一律 async + spawn_blocking：同步命令在 Tauri 2 主线程执行，
 // 注册表枚举/winget/网络/目录遍历会阻塞 UI 事件循环（扫描时菜单卡死、
@@ -255,6 +257,70 @@ async fn fix_runtime_env(key: String, dir: String) -> Result<String, String> {
     blocking(move || platform::fix_runtime_env(&key, &dir)).await
 }
 
+// ---------------- Skills 管理（v0.2.0） ----------------
+
+/// 扫描全部工具 skills 目录并聚合（缓存落盘由前端切片负责）。
+#[tauri::command]
+async fn scan_skills() -> SkillsScan {
+    blocking(skills_fs::scan_skills).await
+}
+
+/// 安装预览：git clone / 本地复制 / zip 解压到暂存，返回候选技能与冲突。
+#[tauri::command]
+async fn preview_skill_install(kind: String, source: String, git_ref: String, subdir: String) -> Result<SkillInstallPreview, String> {
+    blocking(move || skills_fs::preview_skill_install(&kind, &source, &git_ref, &subdir)).await
+}
+
+/// 确认安装：链接（junction 优先）或复制分发到所选工具，后台队列执行。
+#[tauri::command]
+async fn install_skills(preview_id: String, skill_names: Vec<String>, tool_keys: Vec<String>, mode: String, conflict: String) -> Result<String, String> {
+    blocking(move || skills_fs::install_skills(&preview_id, &skill_names, &tool_keys, &mode, &conflict)).await
+}
+
+/// 删除技能指定位置（链接只删链接、.system/黑名单保护、回收站）。
+#[tauri::command]
+async fn delete_skill(name: String, paths: Vec<String>, use_trash: bool) -> Result<String, String> {
+    blocking(move || skills_fs::delete_skill(&name, &paths, use_trash)).await
+}
+
+/// 全部技能更新检查（commit 或内容指纹比对，无来源标注无法检测）。
+#[tauri::command]
+async fn check_skill_updates() -> Vec<SkillUpdateInfo> {
+    blocking(skills_fs::check_skill_updates).await
+}
+
+/// 一键更新单个技能（旧版备份、链接自动生效、副本同步），后台队列执行。
+#[tauri::command]
+async fn update_skill(name: String) -> Result<String, String> {
+    blocking(move || skills_fs::update_skill(&name)).await
+}
+
+// ---------------- AI 工具（v0.2.0） ----------------
+
+/// AI 工具多路检测（注册表/命令/npm/扩展/配置目录）与总占用。
+#[tauri::command]
+async fn scan_ai_tools() -> AiToolsScan {
+    blocking(ai_tools_fs::scan_ai_tools).await
+}
+
+/// 单工具详情：配置/记忆/沙箱/临时/md/skills 路径与占用。
+#[tauri::command]
+async fn get_ai_tool_detail(key: String) -> Result<AiToolDetail, String> {
+    blocking(move || ai_tools_fs::ai_tool_detail(&key)).await
+}
+
+/// 清理临时文件（白名单路径+黑名单+回收站），后台队列执行。
+#[tauri::command]
+async fn clean_ai_tool_temp(key: String, paths: Vec<String>, use_trash: bool) -> Result<String, String> {
+    blocking(move || ai_tools_fs::clean_ai_tool_temp(&key, &paths, use_trash)).await
+}
+
+/// md/配置文件只读预览（脱敏+截断，凭据类文件拒绝）。
+#[tauri::command]
+async fn read_ai_file_preview(path: String) -> Result<String, String> {
+    blocking(move || ai_tools_fs::read_ai_file_preview(&path)).await
+}
+
 /// 启动时把主窗口钳制到当前显示器工作区（扣除任务栏）内并按工作区居中。
 /// 真机教训：center 按全屏居中，缩放后工作区高度不足时窗口底部被任务栏盖住。
 /// 窗口在配置里 visible:false，这里钳制完再 show，避免先闪现越界位置。
@@ -308,7 +374,10 @@ pub fn run() {
             restart_as_admin, get_history, get_settings, save_settings,
             read_cache, write_cache,
             uninstall_store_app, upgrade_app, open_path, open_url,
-            get_app_icon, export_env_file, import_env_vars, fix_runtime_env
+            get_app_icon, export_env_file, import_env_vars, fix_runtime_env,
+            scan_skills, preview_skill_install, install_skills, delete_skill,
+            check_skill_updates, update_skill,
+            scan_ai_tools, get_ai_tool_detail, clean_ai_tool_temp, read_ai_file_preview
         ])
         .run(tauri::generate_context!())
         .expect("error while running PilotDock");

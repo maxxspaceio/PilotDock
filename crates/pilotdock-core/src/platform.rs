@@ -1981,7 +1981,7 @@ mod tests {
 // {v, saved_at, data} 信封存到应用数据目录 cache/ 下；重启后先显示
 // 缓存、手动或过期（>24h）才后台刷新。后端只做文件 IO 与名称白名单，
 // 信封校验（损坏/版本不兼容降级）在前端 cache.ts。
-const CACHE_NAMES: &[&str] = &["apps", "upgrades", "runtimes", "runtime-latest", "env-vars", "app-meta", "path-health", "runtime-details", "skills", "skills-updates"];
+const CACHE_NAMES: &[&str] = &["apps", "upgrades", "runtimes", "runtime-latest", "env-vars", "app-meta", "path-health", "runtime-details", "skills", "skills-updates", "ai-tools"];
 
 fn cache_file_in(dir: &Path, name: &str) -> Result<PathBuf, String> {
     if !CACHE_NAMES.contains(&name) {
