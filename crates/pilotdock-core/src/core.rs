@@ -2023,6 +2023,123 @@ pub fn parse_git_config_list(text: &str) -> std::collections::HashMap<String, St
     map
 }
 
+// ---------- 系统组件依赖自检（winget / PowerShell / WebView2） ----------
+
+/// 单个系统组件状态：available + version + 人类可读 detail（路径/影响说明）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SystemComponent {
+    pub key: String, // winget / powershell / webview2
+    pub label: String,
+    pub available: bool,
+    pub version: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SystemComponents {
+    pub checked_at: String,
+    pub components: Vec<SystemComponent>,
+}
+
+/// winget 官方安装包下载短链（Microsoft 官方 aka.ms，重定向到官方 CDN）。
+pub const WINGET_DOWNLOAD_URL: &str = "https://aka.ms/getwinget";
+/// Microsoft Store「应用安装程序」产品页（手动安装兜底）。
+pub const APP_INSTALLER_STORE_URL: &str = "ms-windows-store://pdp/?productid=9NBLGGH4NNS1";
+/// WebView2 Evergreen 官方下载页（Microsoft 官方）。
+pub const WEBVIEW2_DOWNLOAD_URL: &str =
+    "https://developer.microsoft.com/en-us/microsoft-edge/webview2/";
+
+/// 官方 Microsoft 下载域名白名单：应用内下载只允许这些域名，
+/// 绝不从非官方源下载任何包。aka.ms 是微软官方短链服务。
+pub fn is_official_microsoft_url(url: &str) -> bool {
+    let u = url.trim();
+    let Some(rest) = u.strip_prefix("https://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("")
+        .split('@').last().unwrap_or("")
+        .split(':').next().unwrap_or("")
+        .to_lowercase();
+    host == "aka.ms"
+        || host == "microsoft.com"
+        || host.ends_with(".microsoft.com")
+}
+
+/// 前端可请求打开的外部链接白名单：http/https 官网 + Microsoft Store 产品页。
+/// Store 链接只允许 ms-windows-store://pdp/?productid=<字母数字> 形态，
+/// 防任意协议/命令注入。
+pub fn is_openable_external_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.starts_with("https://") || u.starts_with("http://") {
+        return true;
+    }
+    if let Some(rest) = u.strip_prefix("ms-windows-store://pdp/?productid=") {
+        return !rest.is_empty()
+            && rest.len() <= 32
+            && rest.chars().all(|c| c.is_ascii_alphanumeric());
+    }
+    false
+}
+
+/// 解析 `winget --version` 输出（如 "v1.9.25200"），取首个版本样式 token。
+pub fn parse_winget_version(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let t = token.trim().trim_start_matches('v');
+        if t.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && t.contains('.')
+            && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+/// 解析 PowerShell `$PSVersionTable.PSVersion.ToString()` 输出（如 "5.1.26100.2161"）。
+pub fn parse_powershell_version(text: &str) -> Option<String> {
+    parse_winget_version(text)
+}
+
+/// 校验下载到的 App Installer 包：msixbundle/appxbundle 是 ZIP 容器，
+/// 必须以 PK\x03\x04 开头且大小在合理区间（官方包约 20MB 量级，
+/// 过小多半是错误页 HTML，过大则异常），否则拒绝安装。
+pub fn validate_appx_bundle(head: &[u8], size_bytes: u64) -> Result<(), String> {
+    if size_bytes < 1024 * 1024 {
+        return Err(format!(
+            "下载文件过小（{size_bytes} 字节），不像官方 App Installer 包，可能下载到了错误页面"));
+    }
+    if size_bytes > 512 * 1024 * 1024 {
+        return Err(format!("下载文件异常过大（{size_bytes} 字节），拒绝安装"));
+    }
+    if head.len() < 4 || &head[..4] != b"PK\x03\x04" {
+        return Err("下载文件不是 msixbundle 包（文件头校验失败），拒绝安装".into());
+    }
+    Ok(())
+}
+
+/// Add-AppxPackage 失败分类：老系统缺 Microsoft.UI.Xaml / VCLibs 依赖时
+/// 报错与普通失败不同，要能区分并引导去 Microsoft Store 安装
+/// （Store 会自动补齐依赖），而不是让用户对着原始报错猜。
+pub fn classify_add_appx_error(output: &str) -> String {
+    let lower = output.to_lowercase();
+    let dependency_missing = lower.contains("microsoft.ui.xaml")
+        || lower.contains("vclibs")
+        || lower.contains("0x80073cf3")
+        || lower.contains("dependency")
+        || output.contains("依赖");
+    if dependency_missing {
+        return format!(
+            "安装失败：系统缺少 App Installer 的依赖组件（Microsoft.UI.Xaml / VCLibs）。\
+             建议改从 Microsoft Store 安装「应用安装程序」，Store 会自动补齐依赖。\n原始输出：{}",
+            output.trim());
+    }
+    if lower.contains("0x80073d02") || lower.contains("deployment operation") {
+        return format!(
+            "安装失败：系统正在进行其他应用部署操作，请稍后再试。\n原始输出：{}",
+            output.trim());
+    }
+    format!(
+        "Add-AppxPackage 安装失败。可改从 Microsoft Store 安装「应用安装程序」。\n原始输出：{}",
+        output.trim())
+}
 
 #[cfg(test)]
 mod tests {
@@ -2797,5 +2914,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn system_component_version_parsing() {
+        assert_eq!(parse_winget_version("v1.9.25200\n").as_deref(), Some("1.9.25200"));
+        assert_eq!(parse_winget_version("winget v1.7.10661").as_deref(), Some("1.7.10661"));
+        assert_eq!(parse_winget_version(""), None);
+        assert_eq!(parse_winget_version("无法运行 winget：系统找不到指定的文件"), None);
+        assert_eq!(parse_powershell_version("5.1.26100.2161\r\n").as_deref(), Some("5.1.26100.2161"));
+        assert_eq!(parse_powershell_version("7.4.6").as_deref(), Some("7.4.6"));
+    }
+
+    #[test]
+    fn official_microsoft_url_whitelist() {
+        assert!(is_official_microsoft_url(WINGET_DOWNLOAD_URL));
+        assert!(is_official_microsoft_url("https://download.microsoft.com/download/x.msixbundle"));
+        assert!(is_official_microsoft_url("https://developer.microsoft.com/en-us/microsoft-edge/webview2/"));
+        assert!(!is_official_microsoft_url("http://aka.ms/getwinget"));
+        assert!(!is_official_microsoft_url("https://aka.ms.evil.com/getwinget"));
+        assert!(!is_official_microsoft_url("https://evil-microsoft.com/x"));
+        assert!(!is_official_microsoft_url("https://microsoft.com@evil.com/x"));
+        assert!(!is_official_microsoft_url("https://github.com/microsoft/winget-cli/releases"));
+    }
+
+    #[test]
+    fn openable_external_url_whitelist() {
+        assert!(is_openable_external_url(APP_INSTALLER_STORE_URL));
+        assert!(is_openable_external_url("https://developer.microsoft.com/en-us/microsoft-edge/webview2/"));
+        assert!(is_openable_external_url("http://example.com"));
+        assert!(!is_openable_external_url("ms-windows-store://pdp/?productid=9NBLGGH4NNS1&x=1"));
+        assert!(!is_openable_external_url("ms-windows-store://search/?query=winget"));
+        assert!(!is_openable_external_url("javascript:alert(1)"));
+        assert!(!is_openable_external_url("file:///C:/Windows/System32/calc.exe"));
+    }
+
+    #[test]
+    fn appx_bundle_validation() {
+        assert!(validate_appx_bundle(b"PK\x03\x04rest", 20 * 1024 * 1024).is_ok());
+        // 错误页 HTML：大小过小
+        assert!(validate_appx_bundle(b"<html>", 4096).is_err());
+        // 大小正常但不是 ZIP 容器
+        assert!(validate_appx_bundle(b"<html>not a bundle", 20 * 1024 * 1024).is_err());
+        // 异常过大
+        assert!(validate_appx_bundle(b"PK\x03\x04", 600 * 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn add_appx_error_classification() {
+        let dep = classify_add_appx_error(
+            "Add-AppxPackage : Deployment failed with HRESULT: 0x80073CF3, \
+             Microsoft.DesktopAppInstaller 依赖 Microsoft.UI.Xaml.2.8");
+        assert!(dep.contains("缺少") && dep.contains("Microsoft Store"), "{dep}");
+        let busy = classify_add_appx_error("HRESULT: 0x80073D02 deployment operation in progress");
+        assert!(busy.contains("稍后再试"), "{busy}");
+        let other = classify_add_appx_error("some unknown failure");
+        assert!(other.contains("Microsoft Store") && other.contains("some unknown failure"), "{other}");
     }
 }

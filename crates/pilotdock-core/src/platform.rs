@@ -137,15 +137,20 @@ fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
 
 /// 带超时的子进程捕获：PowerShell 等可能挂起的命令超时后杀掉，不拖死扫描。
 fn run_capture_timeout(program: &str, args: &[&str], timeout_secs: u64) -> Result<String, String> {
+    run_capture_timeout_status(program, args, timeout_secs).map(|(_, text)| text)
+}
+
+/// 同上，但同时返回退出是否成功（Add-AppxPackage 等需区分成败的场景）。
+fn run_capture_timeout_status(program: &str, args: &[&str], timeout_secs: u64) -> Result<(bool, String), String> {
     use std::io::Read;
     let mut child = quiet_command(program).args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn().map_err(|e| format!("无法运行 {program}：{e}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    loop {
+    let success = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if std::time::Instant::now() > deadline {
                     let _ = child.kill();
@@ -156,7 +161,7 @@ fn run_capture_timeout(program: &str, args: &[&str], timeout_secs: u64) -> Resul
             }
             Err(e) => return Err(format!("等待 {program} 失败：{e}")),
         }
-    }
+    };
     let mut stdout = Vec::new();
     if let Some(mut so) = child.stdout.take() {
         let _ = so.read_to_end(&mut stdout);
@@ -165,7 +170,7 @@ fn run_capture_timeout(program: &str, args: &[&str], timeout_secs: u64) -> Resul
     if let Some(mut se) = child.stderr.take() {
         let _ = se.read_to_end(&mut stderr);
     }
-    Ok(output_text(&stdout, &stderr))
+    Ok((success, output_text(&stdout, &stderr)))
 }
 
 /// 解析 where/which 输出：只接受真实存在的路径行。
@@ -490,7 +495,7 @@ pub fn winget_available() -> bool {
 
 pub fn winget_upgrades() -> Result<Vec<WingetUpgrade>, String> {
     if !winget_available() {
-        return Err("未检测到 winget。请从 Microsoft Store 安装「应用安装程序」(App Installer) 后重试。".into());
+        return Err("未检测到 winget。可在页面横幅或系统设置「系统组件」中一键安装，或从 Microsoft Store 安装「应用安装程序」(App Installer)。".into());
     }
     let out = run_capture("winget", &["upgrade", "--include-unknown", "--accept-source-agreements"])?;
     Ok(parse_winget_table(&out))
@@ -498,7 +503,7 @@ pub fn winget_upgrades() -> Result<Vec<WingetUpgrade>, String> {
 
 pub fn winget_install(id: &str) -> Result<String, String> {
     if !winget_available() {
-        return Err("未检测到 winget。请从 Microsoft Store 安装「应用安装程序」(App Installer) 后重试。".into());
+        return Err("未检测到 winget。可在页面横幅或系统设置「系统组件」中一键安装，或从 Microsoft Store 安装「应用安装程序」(App Installer)。".into());
     }
     let out = quiet_command("winget")
         .args(["install", "--id", id, "-e", "--accept-source-agreements", "--accept-package-agreements"])
@@ -519,7 +524,7 @@ pub fn winget_upgrade(id: &str) -> Result<String, String> {
         return Err(format!("winget 包 ID 不合法，拒绝执行：{id}"));
     }
     if !winget_available() {
-        return Err("未检测到 winget。请从 Microsoft Store 安装「应用安装程序」(App Installer) 后重试。".into());
+        return Err("未检测到 winget。可在页面横幅或系统设置「系统组件」中一键安装，或从 Microsoft Store 安装「应用安装程序」(App Installer)。".into());
     }
     let out = quiet_command("winget")
         .args(["upgrade", "--id", id, "-e", "--accept-source-agreements", "--accept-package-agreements"])
@@ -531,6 +536,188 @@ pub fn winget_upgrade(id: &str) -> Result<String, String> {
     } else {
         log_history("升级应用失败", &format!("winget upgrade {id} 退出码 {:?}", out.status.code()));
         Err(format!("winget 升级失败（退出码 {:?}）：\n{}", out.status.code(), text.trim()))
+    }
+}
+
+// ---------------- 系统组件依赖自检与应用内安装 ----------------
+
+fn winget_version() -> Option<String> {
+    let out = run_capture("winget", &["--version"]).ok()?;
+    parse_winget_version(&out)
+}
+
+fn powershell_version() -> Option<String> {
+    let out = run_capture_timeout(
+        "powershell",
+        &["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"],
+        15,
+    ).ok()?;
+    parse_powershell_version(&out)
+}
+
+/// WebView2 Evergreen 运行时版本：EdgeUpdate Clients 注册表 pv 值。
+/// Win11 内置、Win10 随 Edge 基本都有；应用能打开本身也说明运行时存在，
+/// 这里如实读注册表，读不到标未检测到，不编造版本。
+#[cfg(windows)]
+fn webview2_version() -> Option<String> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+    const CLIENT: &str = "Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    for (root, path) in [
+        (HKEY_LOCAL_MACHINE, format!("SOFTWARE\\WOW6432Node\\{CLIENT}")),
+        (HKEY_LOCAL_MACHINE, format!("SOFTWARE\\{CLIENT}")),
+        (HKEY_CURRENT_USER, format!("SOFTWARE\\{CLIENT}")),
+    ] {
+        if let Ok(key) = RegKey::predef(root).open_subkey(&path) {
+            if let Ok(pv) = key.get_value::<String, _>("pv") {
+                let pv = pv.trim().to_string();
+                if !pv.is_empty() && pv != "0.0.0.0" {
+                    return Some(pv);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn webview2_version() -> Option<String> { None }
+
+/// 系统组件自检：winget / PowerShell / WebView2。
+/// 其余功能（注册表枚举、关联扫描、环境变量、官方源检测）不依赖外部组件，
+/// 官方源检测仅需网络。
+pub fn check_system_components() -> SystemComponents {
+    let winget = winget_version();
+    let powershell = powershell_version();
+    let webview2 = webview2_version();
+    SystemComponents {
+        checked_at: now_str(),
+        components: vec![
+            SystemComponent {
+                key: "winget".into(),
+                label: "winget（应用安装程序）".into(),
+                available: winget.is_some(),
+                version: winget.clone().unwrap_or_default(),
+                detail: if winget.is_some() {
+                    "版本检测、单应用升级、开发环境一键安装依赖它".into()
+                } else {
+                    "缺失影响：官方版本检测、单应用升级、开发环境一键安装不可用；其余功能不受影响".into()
+                },
+            },
+            SystemComponent {
+                key: "powershell".into(),
+                label: "Windows PowerShell".into(),
+                available: powershell.is_some(),
+                version: powershell.clone().unwrap_or_default(),
+                detail: if powershell.is_some() {
+                    "Store/UWP 应用枚举与卸载依赖它（系统自带 5.1）".into()
+                } else {
+                    "缺失影响：Store/UWP 应用不枚举、不可卸载；注册表应用不受影响".into()
+                },
+            },
+            SystemComponent {
+                key: "webview2".into(),
+                label: "WebView2 运行时".into(),
+                available: webview2.is_some(),
+                version: webview2.clone().unwrap_or_default(),
+                detail: if webview2.is_some() {
+                    "PilotDock 界面运行时（Win11 内置，Win10 随 Edge 提供）".into()
+                } else {
+                    "未从注册表检测到版本；NSIS 安装包会在缺失时联网下载引导，portable 版依赖系统已有".into()
+                },
+            },
+        ],
+    }
+}
+
+/// 下载专用 agent：与 official_agent 同 TLS 配置，超时放宽到 5 分钟。
+fn download_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(300)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+/// 应用内安装 winget：从 Microsoft 官方 aka.ms/getwinget 下载 App Installer
+/// 包 → 校验（官方域名白名单 + 包文件头/大小）→ PowerShell Add-AppxPackage
+/// 安装 → 复检 winget --version。失败分类提示（缺依赖引导去 Store）。
+/// 全程 quiet_command 无感执行；调用方放后台任务，不锁界面。
+pub fn install_winget() -> Result<String, String> {
+    if let Some(v) = winget_version() {
+        return Ok(format!("winget 已可用（v{v}），无需安装"));
+    }
+    #[cfg(not(windows))]
+    {
+        Err("应用内安装 winget 仅支持 Windows。".into())
+    }
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Write};
+        if !is_official_microsoft_url(WINGET_DOWNLOAD_URL) {
+            return Err("下载地址不在 Microsoft 官方域名白名单内，拒绝下载".into());
+        }
+        // 1) 下载官方包到临时目录（流式落盘，上限 512MB 防异常响应撑爆磁盘）
+        let dir = std::env::temp_dir().join("PilotDock");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
+        let part = dir.join("Microsoft.DesktopAppInstaller.msixbundle.part");
+        let bundle = dir.join("Microsoft.DesktopAppInstaller.msixbundle");
+        let agent = download_agent();
+        let mut resp = agent.get(WINGET_DOWNLOAD_URL)
+            .header("User-Agent", "PilotDock")
+            .call().map_err(|e| format!(
+                "下载官方 App Installer 包失败（{WINGET_DOWNLOAD_URL}）：{e}。\
+                 可改从 Microsoft Store 安装「应用安装程序」。"))?;
+        let mut reader = resp.body_mut().as_reader().take(512 * 1024 * 1024 + 1);
+        let mut file = std::fs::File::create(&part)
+            .map_err(|e| format!("创建临时文件失败：{e}"))?;
+        let size = std::io::copy(&mut reader, &mut file)
+            .map_err(|e| format!("下载写入失败：{e}"))?;
+        file.flush().map_err(|e| format!("写入临时文件失败：{e}"))?;
+        drop(file);
+        // 2) 校验包文件头与大小，不合格绝不安装
+        let mut head = [0u8; 4];
+        if let Ok(mut f) = std::fs::File::open(&part) {
+            let _ = f.read_exact(&mut head);
+        }
+        if let Err(e) = validate_appx_bundle(&head, size) {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("{e}。可改从 Microsoft Store 安装「应用安装程序」。"));
+        }
+        std::fs::rename(&part, &bundle).map_err(|e| format!("整理下载包失败：{e}"))?;
+        // 3) Add-AppxPackage 安装（路径单引号转义，无 shell 拼接注入面）
+        let bundle_str = bundle.to_string_lossy().replace('\'', "''");
+        let script = format!("Add-AppxPackage -Path '{bundle_str}'");
+        let (ok, out) = run_capture_timeout_status(
+            "powershell", &["-NoProfile", "-Command", &script], 300)?;
+        if !ok {
+            log_history("应用内安装 winget 失败", out.trim());
+            return Err(classify_add_appx_error(&out));
+        }
+        // 4) 复检：当前进程 PATH 可能未刷新，同时直查 WindowsApps 下的 winget.exe
+        let version = winget_version().or_else(|| {
+            let local = std::env::var("LOCALAPPDATA").ok()?;
+            let exe = Path::new(&local).join("Microsoft\\WindowsApps\\winget.exe");
+            let out = quiet_command(&exe.to_string_lossy()).arg("--version").output().ok()?;
+            parse_winget_version(&output_text(&out.stdout, &out.stderr))
+        });
+        match version {
+            Some(v) => {
+                log_history("应用内安装 winget", &format!("官方包安装成功，winget v{v}"));
+                Ok(format!(
+                    "winget 安装成功（v{v}），已自动复检可用。下载包 {:.1} MB，来源 {WINGET_DOWNLOAD_URL}。{}",
+                    size as f64 / 1048576.0,
+                    if out.trim().is_empty() { String::new() } else { format!("\n{}", out.trim()) }))
+            }
+            None => Err(
+                "Add-AppxPackage 已执行，但复检仍未找到 winget。\
+                 请重启 PilotDock 后再看系统组件状态，或改从 Microsoft Store 安装「应用安装程序」。".into()),
+        }
     }
 }
 
@@ -558,11 +745,12 @@ pub fn open_path(path: &str, select: bool) -> Result<(), String> {
     }
 }
 
-/// 打开官网：仅允许 http/https，ShellExecute 打开默认浏览器。
+/// 打开官网/Store 产品页：仅允许 http/https 与白名单形态的
+/// ms-windows-store 产品页链接，ShellExecute 打开。
 pub fn open_url(url: &str) -> Result<(), String> {
     let u = url.trim();
-    if !(u.starts_with("https://") || u.starts_with("http://")) {
-        return Err(format!("仅允许打开 http/https 链接：{url}"));
+    if !is_openable_external_url(u) {
+        return Err(format!("仅允许打开 http/https 或 Microsoft Store 产品页链接：{url}"));
     }
     #[cfg(windows)]
     {

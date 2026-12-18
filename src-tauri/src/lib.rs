@@ -1,5 +1,5 @@
 use pilotdock_core::{core, platform};
-use core::{AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, WingetUpgrade};
+use core::{AssocPath, EnvVar, InstalledApp, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, SystemComponents, WingetUpgrade};
 
 // 所有命令一律 async + spawn_blocking：同步命令在 Tauri 2 主线程执行，
 // 注册表枚举/winget/网络/目录遍历会阻塞 UI 事件循环（扫描时菜单卡死、
@@ -77,6 +77,19 @@ async fn install_runtime(winget_id: String) -> Result<String, String> {
 #[tauri::command]
 async fn winget_status() -> bool {
     blocking(platform::winget_available).await
+}
+
+/// 系统组件自检：winget / PowerShell / WebView2 可用性与版本。
+#[tauri::command]
+async fn check_system_components() -> SystemComponents {
+    blocking(platform::check_system_components).await
+}
+
+/// 应用内安装 winget：官方 aka.ms 包下载校验后 Add-AppxPackage，
+/// 前端放后台任务队列执行，不锁界面。
+#[tauri::command]
+async fn install_winget() -> Result<String, String> {
+    blocking(platform::install_winget).await
 }
 
 #[tauri::command]
@@ -239,7 +252,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_apps, app_assoc, check_app_updates, run_uninstall, delete_paths,
             detect_runtimes, check_runtime_latest, get_runtime_details, check_pip_outdated,
-            install_runtime, winget_status,
+            install_runtime, winget_status, check_system_components, install_winget,
             get_env_vars, set_env_var, delete_env_var, path_analysis,
             list_env_backups, backup_env_now, restore_env_backup,
             restart_as_admin, get_history, get_settings, save_settings,
