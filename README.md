@@ -30,6 +30,19 @@ Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 
 ### 系统设置与日志
 - 安全策略开关（删除进回收站默认开、卸载前确认、显示系统组件）、操作历史日志、关于。
+- 系统组件自检（v0.1.7）：winget / PowerShell / WebView2 可用性与版本，缺失时给出补救入口。
+
+## 依赖清单
+
+PilotDock 依赖的系统组件就以下三项，设置页「系统组件」可自检状态；
+注册表枚举、关联文件夹扫描、环境变量增删查改不依赖任何外部组件。
+
+| 依赖 | 用途 | 缺失时的影响 | 补救 |
+| --- | --- | --- | --- |
+| **winget**（应用安装程序 App Installer） | 已安装程序官方版本检测、单应用升级、开发环境一键安装/升级 | 上述三项不可用；程序列表、卸载清理、环境变量、运行时本机检测不受影响 | 程序页/环境页横幅或设置页「一键安装 winget」：应用内从 Microsoft 官方 `https://aka.ms/getwinget` 下载 App Installer 包（约 20 MB），校验后 `Add-AppxPackage` 安装并自动复检；也可去 Microsoft Store 手动安装「应用安装程序」。老系统缺 Microsoft.UI.Xaml/VCLibs 依赖时应用内安装会明确提示改走 Store（Store 自动补齐依赖） |
+| **Windows PowerShell**（系统自带 5.1） | Store/UWP 应用枚举（Get-AppxPackage）与卸载（Remove-AppxPackage）、应用内安装 winget 的 Add-AppxPackage | Store 应用不枚举、不可卸载；注册表应用不受影响 | 系统自带组件，缺失请用 DISM/SFC 系统修复恢复 |
+| **WebView2 运行时** | PilotDock 界面运行时（Tauri） | 应用无法打开界面 | Win11 内置、Win10 随 Edge 基本都有。NSIS 安装包显式配置 `webviewInstallMode: downloadBootstrapper`：安装时缺失会联网下载官方引导程序静默安装（包体积最小；`embedBootstrapper` 需多带约 2 MB 且仍要联网下运行时、`offlineInstaller` 多带约 130 MB，故选 downloadBootstrapper）。portable exe 不带引导，依赖系统已有 WebView2；设置页组件区缺失时提供 Microsoft 官方 Evergreen 下载引导 |
+| **网络** | 官方源版本检测（Adoptium/nodejs.org 等）、应用内下载 winget 包 | 官方检测失败并诚实标注，不影响本机功能 | 联网后重试 |
 
 ## 安全模型
 - **看得清楚、动得可逆**：所有删除必须用户逐项勾选确认，绝不自动删；默认移入回收站。
