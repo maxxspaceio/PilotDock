@@ -3,7 +3,7 @@
 你的系统驾驶舱：已安装程序、开发环境、环境变量，一切尽在掌握。
 Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 
-## 功能（v0.1.5）
+## 功能（v0.1.8）
 
 ### 已安装程序
 - 注册表枚举 HKLM / HKCU 的 Uninstall 键 + WOW6432Node，并经 Get-AppxPackage 枚举 Store/UWP 应用（框架包过滤、系统签名包默认隐藏）：名称、版本、发布者、安装日期、预估大小、安装位置、卸载命令、图标路径、官网 URL；去重；系统组件/更新包默认隐藏，可在设置中显示。
@@ -17,6 +17,8 @@ Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 ### 开发环境
 - 检测 Java / Python / Node.js / Go / Rust / .NET / Git：PATH 命令版本解析、安装路径、JAVA_HOME 等关键变量；多版本共存列出（多 JDK 根目录 Adoptium/Java/Microsoft/Corretto/Zulu/.jdks、`py -0p`、nvm 目录、dotnet SDK 列表）；JAVA_HOME/GOROOT 未设置或指向旧目录时可一键修复（校验目录、单次备份、补 PATH、广播）。
 - 官方最新版检测：Adoptium API（Temurin LTS）、nodejs.org dist index（LTS）、endoflife.date（Python）、go.dev、static.rust-lang.org channel、Microsoft .NET releases index、Git for Windows GitHub Releases。标注来源；网络失败诚实报错。
+- 包管理（v0.1.8，Python/Node 详情抽屉）：已装库/全局包可添加（pip 支持版本约束如 `requests==2.32.0`、npm 支持 `@scope/name@版本`）、删除、更新到最新；可更新列表（`pip list --outdated` / `npm outdated -g`）逐行更新或全部更新入后台串行队列。包名/版本约束严格白名单校验、参数数组执行不拼 shell；删除 pip/setuptools/wheel/npm 等基础包额外警告；所有写操作确认后后台执行、Toast 通知、写历史日志，失败保留完整输出。
+- 更新源显示与切换（v0.1.8）：抽屉「目录与配置」页签顶部显著展示当前 pip index-url / npm registry 链接（可复制/打开，未配置标注官方默认源）；预设切换（pip：官方 PyPI/清华/阿里/腾讯/中科大；npm：官方/npmmirror/腾讯/华为）+ 自定义 URL（http/https 合法主机校验，不带凭据）+ 一键恢复官方源；切换前确认并备份原配置文件（同目录 `.bak-时间戳`），经 `pip config set` / `npm config set` 写入，环境变量覆盖配置时明确提示。
 - 一键安装：经 winget 官方包 ID（`EclipseAdoptium.Temurin.21.JDK`、`Python.Python.3.13`、`OpenJS.NodeJS.LTS`、`GoLang.Go`、`Rustlang.Rustup`、`Microsoft.DotNet.SDK.9`、`Git.Git`），仅内置清单可装，用户点击才执行，展示输出，装完自动复检。winget 不可用时明确提示。
 
 ### 环境变量
