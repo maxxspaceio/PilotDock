@@ -444,7 +444,7 @@ describe("AI 工具（v0.2.0）", () => {
     key, label: key, kind, vendor: "厂商", status, version: "", install_path: "",
     detect_detail: [], total_size_bytes: 0, size_estimated: false,
     skills_key: "", skills_count: 0, official_url: "", install_hint: "", note: "",
-    running: false,
+    running: false, last_active: "", recent_activity: false,
   });
   it("状态徽标与筛选", async () => {
     const { aiToolBadge, filterAiTools } = await import("./lib");
@@ -455,5 +455,34 @@ describe("AI 工具（v0.2.0）", () => {
     expect(filterAiTools(tools, "", "IDE", false)).toHaveLength(2);
     expect(filterAiTools(tools, "", "全部", true)).toHaveLength(2);
     expect(filterAiTools(tools, "qwen", "全部", false)).toHaveLength(1);
+  });
+
+  it("残留勾选：父目录锁定子项、合计去重、共享默认不勾", async () => {
+    const { toggleResidualItem, residualSelectedTotals } = await import("./lib");
+    const item = (path: string, size: number, extra: Partial<import("./lib").ResidualItem> = {}) => ({
+      kind: "config", label: path, path, is_dir: true, size_bytes: size,
+      file_count: 1, size_estimated: false, modified: "", is_link: false,
+      link_target: "", shared: false, contains_user_data: true, warning: "",
+      default_checked: true, covered_by: "", skills_count: 0, ...extra,
+    });
+    const items = [
+      item("C:\\Users\\x\\.codex", 1000),
+      item("C:\\Users\\x\\.codex\\skills", 800, { kind: "skills", covered_by: "C:\\Users\\x\\.codex" }),
+      item("C:\\Users\\x\\.agents\\skills", 500, { kind: "skills", shared: true, default_checked: false }),
+    ];
+    let checked = new Set(items.filter((i) => i.default_checked).map((i) => i.path));
+    expect(checked.has(items[2].path)).toBe(false);
+    // 父+子都勾时合计只算父级
+    expect(residualSelectedTotals(items, checked)).toEqual({
+      size: 1000, files: 1, paths: [items[0].path],
+    });
+    // 父已勾，子项锁定不可单独取消
+    checked = toggleResidualItem(items, checked, items[1].path);
+    expect(checked.has(items[1].path)).toBe(true);
+    // 取消父目录连带取消子项，之后可单独勾子项
+    checked = toggleResidualItem(items, checked, items[0].path);
+    expect(checked.size).toBe(0);
+    checked = toggleResidualItem(items, checked, items[1].path);
+    expect(residualSelectedTotals(items, checked).size).toBe(800);
   });
 });

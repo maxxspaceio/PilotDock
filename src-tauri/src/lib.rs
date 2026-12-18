@@ -1,6 +1,6 @@
 use pilotdock_core::{ai_tools, ai_tools_fs, core, platform, skills, skills_fs};
 use core::{AssocPath, EnvVar, InstalledApp, MiddlewareDetail, MiddlewareInfo, PackageSourceInfo, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, SystemComponents, WingetUpgrade};
-use ai_tools::{AiToolDetail, AiToolsScan};
+use ai_tools::{AiToolDetail, AiToolsScan, ResidualPreview, ResidualSelection};
 use skills::{SkillInstallPreview, SkillUpdateInfo, SkillsScan};
 
 // 所有命令一律 async + spawn_blocking：同步命令在 Tauri 2 主线程执行，
@@ -315,6 +315,18 @@ async fn clean_ai_tool_temp(key: String, paths: Vec<String>, use_trash: bool) ->
     blocking(move || ai_tools_fs::clean_ai_tool_temp(&key, &paths, use_trash)).await
 }
 
+/// 残留清理预览：逐项路径/大小/警告/共享标注（状态复检同源）。
+#[tauri::command]
+async fn get_ai_residual_preview(key: String) -> Result<ResidualPreview, String> {
+    blocking(move || ai_tools_fs::ai_residual_preview(&key)).await
+}
+
+/// 清理残留（批量多工具，可选先备份 zip；回收站+白名单+运行中/已安装拒绝）。
+#[tauri::command]
+async fn clean_ai_residuals(selections: Vec<ResidualSelection>, backup: bool) -> Result<String, String> {
+    blocking(move || ai_tools_fs::clean_ai_residuals(&selections, backup)).await
+}
+
 /// md/配置文件只读预览（脱敏+截断，凭据类文件拒绝）。
 #[tauri::command]
 async fn read_ai_file_preview(path: String) -> Result<String, String> {
@@ -377,7 +389,8 @@ pub fn run() {
             get_app_icon, export_env_file, import_env_vars, fix_runtime_env,
             scan_skills, preview_skill_install, install_skills, delete_skill,
             check_skill_updates, update_skill,
-            scan_ai_tools, get_ai_tool_detail, clean_ai_tool_temp, read_ai_file_preview
+            scan_ai_tools, get_ai_tool_detail, clean_ai_tool_temp, read_ai_file_preview,
+            get_ai_residual_preview, clean_ai_residuals
         ])
         .run(tauri::generate_context!())
         .expect("error while running PilotDock");

@@ -7,8 +7,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  AI_PATH_KIND_LABELS, aiToolBadge, filterAiTools, formatBytes, skillToolLabel,
+  AI_PATH_KIND_LABELS, aiToolBadge, filterAiTools, formatBytes,
+  residualSelectedTotals, skillToolLabel, toggleResidualItem,
   type AiPathItem, type AiToolDetail, type AiToolInfo,
+  type ResidualPreview, type ResidualSelection,
 } from "./lib";
 import { DEMO_AI_TOOL_DETAILS } from "./demo";
 import { formatScanTime } from "./cache";
@@ -43,6 +45,12 @@ async function copyText(text: string, toast: (m: string) => void) {
 }
 
 const KINDS = ["全部", "IDE", "CLI", "插件"];
+const STATUSES = [
+  { key: "all", label: "全部状态" },
+  { key: "installed", label: "已安装" },
+  { key: "config_only", label: "仅配置残留" },
+  { key: "missing", label: "未安装" },
+] as const;
 
 export function AiToolsPage({ toast, useTrash, goSkills }: {
   toast: (m: string) => void;
@@ -53,7 +61,9 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
   const [query, setQuery] = useState("");
   const debouncedQuery = useDebounced(query);
   const [kind, setKind] = useState("全部");
-  const [onlyInstalled, setOnlyInstalled] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [residualSelected, setResidualSelected] = useState<ReadonlySet<string>>(new Set());
+  const [cleanTools, setCleanTools] = useState<AiToolInfo[] | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(() => {
     if (isTauri) return null;
     const m = location.hash.match(/tool=([a-z-]+)/);
@@ -63,9 +73,12 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
   useSearchShortcut(searchRef);
 
   const tools = useMemo(
-    () => filterAiTools(scanState.data?.tools ?? [], debouncedQuery, kind, onlyInstalled),
-    [scanState.data, debouncedQuery, kind, onlyInstalled],
+    () => filterAiTools(scanState.data?.tools ?? [], debouncedQuery, kind, false)
+      .filter((t) => statusFilter === "all" || t.status === statusFilter),
+    [scanState.data, debouncedQuery, kind, statusFilter],
   );
+  const residualTools = (scanState.data?.tools ?? []).filter((t) => t.status === "config_only");
+  const selectedResidualTools = residualTools.filter((t) => residualSelected.has(t.key));
   const all = scanState.data?.tools ?? [];
   const installedCount = all.filter((t) => t.status === "installed").length;
   const totalSize = all
@@ -98,8 +111,9 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
         </div>
       </div>
       <p className="mt-2 text-[12px] leading-relaxed text-[#434655]">
-        检测多路交叉：注册表已安装程序、PATH 命令与版本、npm 全局包、VS Code 扩展、配置目录。
-        只有配置目录存在时标注「仅配置残留」（可能已卸载）；路径核实不到的工具在详情中明说，只展示真实存在的路径。
+        检测多路交叉：注册表/Store 已安装程序、PATH 命令与常见 shim 目录、npm 全局包（多根）、VS Code 扩展、安装目录、配置目录。
+        任一强证据命中即「已安装」；只有配置目录时标注「仅配置残留」（可能已卸载），可清理（进回收站）；
+        残留若近期仍有活动会特别提示，可能仍在使用，清理前请确认。
       </p>
       {scanState.error && (
         <div className="mt-3 rounded-xl bg-[#FFDAD6] p-3 text-[12px] text-[#93000A]" role="alert">
@@ -118,13 +132,42 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
               onClick={() => setKind(k)}>{k}</button>
           ))}
         </div>
-        <label className="flex cursor-pointer items-center gap-2 text-[12px] font-medium">
-          <input type="checkbox" checked={onlyInstalled}
-            onChange={(e) => setOnlyInstalled(e.target.checked)} />
-          只看已安装/有残留
-        </label>
+        <div className="flex gap-1 rounded-lg bg-[#EFF4FF] p-1" role="tablist" aria-label="按状态筛选">
+          {STATUSES.map((st) => (
+            <button key={st.key} role="tab" aria-selected={statusFilter === st.key}
+              className={`rounded-md px-3 py-1.5 text-[12px] font-medium ${statusFilter === st.key ? "bg-white shadow-sm" : "text-[#434655]"}`}
+              onClick={() => setStatusFilter(st.key)}>
+              {st.label}
+              {st.key === "config_only" && residualTools.length > 0 && (
+                <span className="ml-1 text-[11px] opacity-70">{residualTools.length}</span>
+              )}
+            </button>
+          ))}
+        </div>
         <span className="text-[12px] text-[#434655]">显示 {tools.length} 个</span>
       </div>
+
+      {(statusFilter === "config_only" || selectedResidualTools.length > 0) && residualTools.length > 0 && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-[#FEF3C7]/70 px-3 py-2 text-[12px] text-[#78350F]">
+          <span>
+            残留工具 {residualTools.length} 个，已勾选 {selectedResidualTools.length} 个
+            （合计约 {formatBytes(selectedResidualTools.reduce((sum, t) => sum + t.total_size_bytes, 0))}）
+          </span>
+          <button className={btnGhost + " px-3 py-1 text-[12px]"}
+            onClick={() => setResidualSelected(new Set(residualTools.map((t) => t.key)))}>
+            全选残留
+          </button>
+          <button className={btnGhost + " px-3 py-1 text-[12px]"}
+            onClick={() => setResidualSelected(new Set())}>
+            清空勾选
+          </button>
+          <button className="ml-auto rounded-lg bg-[#BA1A1A] px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-[#93000A] disabled:opacity-50"
+            disabled={selectedResidualTools.length === 0}
+            onClick={() => setCleanTools(selectedResidualTools)}>
+            批量清理残留（{selectedResidualTools.length}）
+          </button>
+        </div>
+      )}
 
       <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
         {tools.map((tool) => {
@@ -156,14 +199,38 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
                   {tool.detect_detail.join("；")}
                 </p>
               )}
+              {tool.status === "config_only" && tool.recent_activity && (
+                <p className="mt-1 text-[11px] font-semibold text-[#9A4D00]">
+                  ⚠ 近期仍有活动（最后修改 {tool.last_active}），可能仍在使用，清理前请确认
+                </p>
+              )}
               {tool.status === "missing" && tool.install_hint && (
                 <p className="mono mt-1 truncate text-[11px] text-[#434655]" title={tool.install_hint}>
                   安装：{tool.install_hint}
                 </p>
               )}
-              <div className="mt-3 flex flex-wrap gap-2">
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                {tool.status === "config_only" && (
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[12px] font-medium"
+                    title="勾选后可批量清理">
+                    <input type="checkbox" checked={residualSelected.has(tool.key)}
+                      aria-label={`勾选 ${tool.label} 残留`}
+                      onChange={(e) => {
+                        const next = new Set(residualSelected);
+                        if (e.target.checked) next.add(tool.key); else next.delete(tool.key);
+                        setResidualSelected(next);
+                      }} />
+                    勾选
+                  </label>
+                )}
                 <button className={btnGhost + " px-3 py-1.5 text-[12px]"}
                   onClick={() => setSelectedKey(tool.key)}>详情</button>
+                {tool.status === "config_only" && (
+                  <button className="rounded-lg px-3 py-1.5 text-[12px] font-semibold text-[#BA1A1A] hover:bg-[#FFDAD6]/50"
+                    onClick={() => setCleanTools([tool])}>
+                    清理残留
+                  </button>
+                )}
                 {tool.skills_key && (
                   <button className={btnGhost + " px-3 py-1.5 text-[12px]"}
                     onClick={() => goSkills(tool.skills_key)}>
@@ -188,7 +255,17 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
       {selected && (
         <AiToolDrawer tool={selected} toast={toast} useTrash={useTrash}
           onClose={() => setSelectedKey(null)}
+          onCleanResidual={() => setCleanTools([selected])}
           onGoSkills={() => { setSelectedKey(null); goSkills(selected.skills_key); }} />
+      )}
+      {cleanTools && (
+        <ResidualCleanDialog tools={cleanTools} toast={toast}
+          onClose={() => setCleanTools(null)}
+          onDone={() => {
+            setCleanTools(null);
+            setResidualSelected(new Set());
+            setSelectedKey(null);
+          }} />
       )}
     </div>
   );
@@ -196,12 +273,13 @@ export function AiToolsPage({ toast, useTrash, goSkills }: {
 
 type DetailTab = "overview" | "config" | "temp" | "skills";
 
-function AiToolDrawer({ tool, toast, useTrash, onClose, onGoSkills }: {
+function AiToolDrawer({ tool, toast, useTrash, onClose, onGoSkills, onCleanResidual }: {
   tool: AiToolInfo;
   toast: (m: string) => void;
   useTrash: boolean;
   onClose: () => void;
   onGoSkills: () => void;
+  onCleanResidual: () => void;
 }) {
   useEscape(onClose);
   const tasks = useTasks();
@@ -390,6 +468,20 @@ function AiToolDrawer({ tool, toast, useTrash, onClose, onGoSkills }: {
                   <dd className="mono break-all">{tool.install_hint}</dd>
                 </>)}
               </dl>
+              {tool.status === "config_only" && (
+                <div className="mt-4 rounded-xl bg-[#FEF3C7]/70 p-3 text-[12px] leading-relaxed text-[#78350F]">
+                  未检测到命令、包、注册表或扩展等安装证据，只有配置等目录残留。
+                  {tool.recent_activity
+                    ? `但配置目录近期仍有活动（最后修改 ${tool.last_active}），可能仍在使用（如桌面应用/扩展未被检测到），清理前请先确认确实不用了。`
+                    : "确认已卸载且不再使用后，可清理残留（全部进回收站，可选先导出备份）。"}
+                  <div className="mt-2">
+                    <button className="rounded-lg bg-[#BA1A1A] px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-[#93000A]"
+                      onClick={onCleanResidual}>
+                      清理残留…
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="mt-4 flex flex-wrap gap-2">
                 {tool.install_path && (
                   <button className={btnGhost} onClick={() => void openPath(tool.install_path, toast)}>
@@ -531,6 +623,244 @@ function AiToolDrawer({ tool, toast, useTrash, onClose, onGoSkills }: {
           </div>
         </div>
       )}
+    </div>,
+    document.body,
+  );
+}
+
+
+/** 演示模式残留预览（真实模式走后端 get_ai_residual_preview）。 */
+function demoResidualPreview(tool: AiToolInfo): ResidualPreview {
+  const base = `C:\\Users\\Maxx\\AppData\\Roaming\\${tool.label}`;
+  const item = (kind: string, label: string, path: string, size: number, files: number,
+    extra: Partial<ResidualPreview["items"][number]> = {}) => ({
+    kind, label, path, is_dir: true, size_bytes: size, file_count: files,
+    size_estimated: false, modified: tool.last_active || "2026-11-02 10:00",
+    is_link: false, link_target: "", shared: false,
+    contains_user_data: kind !== "temp", warning: "",
+    default_checked: true, covered_by: "", skills_count: 0, ...extra,
+  });
+  const items = [
+    item("config", "配置目录", base, tool.total_size_bytes, 3200,
+      { warning: "含配置与可能的登录凭据，删除后重装需重新登录配置" }),
+    item("memory", "工作区状态/会话", `${base}\\User\\workspaceStorage`, 240_000_000, 900,
+      { covered_by: base, warning: "含会话/记忆数据，删除后工具重装也无法恢复（回收站清空前可还原）" }),
+    item("temp", "缓存 Cache", `${base}\\Cache`, 180_000_000, 1500, { covered_by: base }),
+  ];
+  return {
+    key: tool.key, label: tool.label, status: tool.status, running: tool.running,
+    recent_activity: tool.recent_activity, last_active: tool.last_active,
+    items, total_size_bytes: tool.total_size_bytes, total_files: 3200,
+  };
+}
+
+/**
+ * 残留清理预览对话框（单工具/批量）：逐项路径、大小、文件数、警告，
+ * 逐项勾选（共享目录默认不勾、父目录锁定子项），可选先导出备份 zip，
+ * 确认后后台队列执行（全部进回收站），完成自动重检。
+ */
+function ResidualCleanDialog({ tools, toast, onClose, onDone }: {
+  tools: AiToolInfo[];
+  toast: (m: string) => void;
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  useEscape(onClose);
+  const [previews, setPreviews] = useState<ResidualPreview[] | null>(null);
+  const [error, setError] = useState("");
+  const [checked, setChecked] = useState<Record<string, ReadonlySet<string>>>({});
+  const [backup, setBackup] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const loaded = isTauri
+          ? await Promise.all(tools.map((t) =>
+              invoke<ResidualPreview>("get_ai_residual_preview", { key: t.key })))
+          : tools.map(demoResidualPreview);
+        if (cancelled) return;
+        setPreviews(loaded);
+        const initial: Record<string, ReadonlySet<string>> = {};
+        for (const preview of loaded) {
+          initial[preview.key] = new Set(
+            preview.items.filter((i) => i.default_checked).map((i) => i.path),
+          );
+        }
+        setChecked(initial);
+      } catch (e) {
+        if (!cancelled) setError(String(e));
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [tools]);
+
+  const blocked = (previews ?? []).filter((p) => p.status === "installed" || p.running);
+  const selections: ResidualSelection[] = (previews ?? [])
+    .map((p) => ({
+      key: p.key,
+      paths: residualSelectedTotals(p.items, checked[p.key] ?? new Set()).paths,
+    }))
+    .filter((sel) => sel.paths.length > 0);
+  const totals = (previews ?? []).reduce(
+    (acc, p) => {
+      const t = residualSelectedTotals(p.items, checked[p.key] ?? new Set());
+      return { size: acc.size + t.size, files: acc.files + t.files };
+    },
+    { size: 0, files: 0 },
+  );
+
+  const doClean = () => {
+    if (selections.length === 0 || blocked.length > 0) return;
+    if (!isTauri) {
+      toast(`演示模式：将清理 ${selections.length} 个工具的残留（进回收站${backup ? "，先导出备份" : ""}，未真正清理）`);
+      onDone();
+      return;
+    }
+    setSubmitting(true);
+    const accepted = taskQueue.enqueue(
+      "ai-residual-clean",
+      `清理残留（${tools.map((t) => t.label).join("、")}）`,
+      () => invoke<string>("clean_ai_residuals", { selections, backup }),
+      (msg) => {
+        toast(msg);
+        historySlice.invalidate();
+        skillsSlice.invalidate();
+        void aiToolsSlice.refresh().catch(() => {});
+      },
+      (err) => toast(`残留清理失败：${err}（详情见顶部「任务」）`),
+    );
+    toast(accepted
+      ? "已加入后台队列：清理残留，可继续操作，完成后自动重检"
+      : "残留清理已在队列中，请勿重复点击");
+    onDone();
+  };
+
+  return createPortal(
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/40 p-4"
+      onClick={onClose}>
+      <div className="modal flex max-h-[90vh] w-[760px] max-w-full flex-col rounded-2xl bg-white p-5 shadow-2xl"
+        role="alertdialog" aria-label="清理残留预览" onClick={(e) => e.stopPropagation()}>
+        <h2 className="text-[16px] font-bold">
+          清理残留：{tools.map((t) => t.label).join("、")}
+        </h2>
+        <p className="mt-1 text-[12px] leading-relaxed text-[#434655]">
+          以下路径将全部移入回收站（可还原，不做永久删除）；链接只删链接本身。
+          勾选父目录即包含其全部子项；共享目录默认不勾选。
+        </p>
+        <div className="mt-3 min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+          {error && (
+            <div className="rounded-xl bg-[#FFDAD6] p-3 text-[12px] text-[#93000A]" role="alert">
+              预览加载失败：{error}
+            </div>
+          )}
+          {!previews && !error && (
+            <p className="flex items-center gap-2 text-[13px] text-[#434655]">
+              <Spinner /> 正在复检状态并统计残留路径…
+            </p>
+          )}
+          {(previews ?? []).map((preview) => (
+            <section key={preview.key}>
+              <h3 className="text-[13px] font-bold">
+                {preview.label}
+                <span className="ml-2 font-normal text-[#434655]">
+                  共约 {formatBytes(preview.total_size_bytes)} · {preview.total_files} 个文件
+                </span>
+              </h3>
+              {preview.status === "installed" && (
+                <p className="mt-1 rounded-lg bg-[#FFDAD6] px-3 py-2 text-[12px] font-semibold text-[#93000A]" role="alert">
+                  复检发现该工具仍已安装，已禁止按残留清理；如需卸载请走「已安装程序」页。
+                </p>
+              )}
+              {preview.running && preview.status !== "installed" && (
+                <p className="mt-1 rounded-lg bg-[#FFDAD6] px-3 py-2 text-[12px] font-semibold text-[#93000A]" role="alert">
+                  该工具正在运行，请先关闭后再清理。
+                </p>
+              )}
+              {preview.recent_activity && preview.status === "config_only" && (
+                <p className="mt-1 rounded-lg bg-[#FEF3C7] px-3 py-2 text-[12px] font-semibold text-[#78350F]" role="alert">
+                  ⚠ 近期仍有活动（最后修改 {preview.last_active}），可能仍在使用
+                  （如桌面应用/扩展未被检测到）。请先确认确实不用了再清理。
+                </p>
+              )}
+              <div className="mt-2 space-y-1.5">
+                {preview.items.map((item) => {
+                  const isChecked = (checked[preview.key] ?? new Set()).has(item.path);
+                  const locked = !!item.covered_by
+                    && (checked[preview.key] ?? new Set()).has(item.covered_by);
+                  return (
+                    <label key={item.path}
+                      className={`flex cursor-pointer items-start gap-2 rounded-xl p-2.5 ${
+                        item.shared ? "bg-[#FEF3C7]/60" : "bg-[#F8F9FF]"
+                      } ${locked ? "opacity-70" : ""}`}>
+                      <input type="checkbox" className="mt-0.5" checked={isChecked}
+                        disabled={locked}
+                        aria-label={`清理 ${item.label}`}
+                        onChange={() => setChecked((prev) => ({
+                          ...prev,
+                          [preview.key]: toggleResidualItem(
+                            preview.items, prev[preview.key] ?? new Set(), item.path),
+                        }))} />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone="gray">{AI_PATH_KIND_LABELS[item.kind] || item.kind}</Badge>
+                          <span className="text-[12px] font-semibold">{item.label}</span>
+                          {item.shared && <Badge tone="amber">共享目录</Badge>}
+                          {item.is_link && <Badge tone="amber">链接</Badge>}
+                          {item.contains_user_data && !item.shared && (
+                            <Badge tone="amber">含用户数据</Badge>
+                          )}
+                          <span className="ml-auto text-[11px] text-[#434655]">
+                            {item.is_link
+                              ? "只删链接"
+                              : `${formatBytes(item.size_bytes)}${item.size_estimated ? "（估算）" : ""} · ${item.file_count} 个文件`}
+                            {item.modified && ` · ${item.modified}`}
+                          </span>
+                        </span>
+                        <span className="mono mt-0.5 block break-all text-[11px] text-[#434655]">
+                          {item.path}
+                          {item.is_link && item.link_target && ` → ${item.link_target}`}
+                        </span>
+                        {item.warning && (
+                          <span className="mt-0.5 block text-[11px] font-medium text-[#9A4D00]">
+                            {item.warning}
+                          </span>
+                        )}
+                        {locked && (
+                          <span className="mt-0.5 block text-[11px] text-[#434655]">
+                            已包含在上级目录中，取消勾选上级目录后可单独选择
+                          </span>
+                        )}
+                      </span>
+                    </label>
+                  );
+                })}
+                {preview.items.length === 0 && (
+                  <p className="text-[12px] text-[#434655]">未找到残留路径（可能已被清理）。</p>
+                )}
+              </div>
+            </section>
+          ))}
+        </div>
+        <label className="mt-3 flex cursor-pointer items-center gap-2 text-[12px] font-medium">
+          <input type="checkbox" checked={backup}
+            onChange={(e) => setBackup(e.target.checked)} />
+          清理前先导出备份 zip 到「文档/PilotDock残留备份」（含清单，备份失败则中止清理）
+        </label>
+        <div className="mt-4 flex items-center gap-2">
+          <span className="text-[12px] text-[#434655]">
+            已选约 {formatBytes(totals.size)} · {totals.files} 个文件
+          </span>
+          <div className="flex-1" />
+          <button autoFocus className={btnGhost} onClick={onClose}>取消</button>
+          <button disabled={submitting || !previews || selections.length === 0 || blocked.length > 0}
+            onClick={doClean}
+            className="rounded-lg bg-[#BA1A1A] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#93000A] disabled:opacity-50">
+            确认清理（进回收站）
+          </button>
+        </div>
+      </div>
     </div>,
     document.body,
   );

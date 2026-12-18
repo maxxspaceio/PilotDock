@@ -356,7 +356,7 @@ const aiTool = (p: Partial<AiToolsScan["tools"][number]> & { key: string; label:
   kind: "CLI", vendor: "", status: "missing", version: "", install_path: "",
   detect_detail: [] as string[], total_size_bytes: 0, size_estimated: false,
   skills_key: "", skills_count: 0, official_url: "", install_hint: "", note: "",
-  running: false, ...p,
+  running: false, last_active: "", recent_activity: false, ...p,
 });
 export const DEMO_AI_TOOLS: AiToolsScan = {
   checked_at: "演示扫描",
@@ -366,8 +366,8 @@ export const DEMO_AI_TOOLS: AiToolsScan = {
     aiTool({ key: "codebuddy", label: "CodeBuddy / WorkBuddy Code", kind: "IDE+CLI", vendor: "腾讯云", status: "installed", version: "1.5.0", install_path: `${H}\\AppData\\Local\\Programs\\CodeBuddy`, detect_detail: ["已安装程序「CodeBuddy CN」", "配置目录 ~/.codebuddy"], total_size_bytes: 640_000_000, skills_key: "codebuddy", skills_count: 0, official_url: "https://www.codebuddy.cn" }),
     aiTool({ key: "workbuddy", label: "WorkBuddy（桌面智能体）", kind: "IDE", vendor: "腾讯云", status: "installed", version: "3.2.0", install_path: `${H}\\AppData\\Local\\Programs\\WorkBuddy`, detect_detail: ["已安装程序「WorkBuddy」"], total_size_bytes: 320_000_000, official_url: "https://www.codebuddy.cn", note: "配置/数据路径未找到官方文档核实，以下为候选探测路径，存在才展示；请以真机实际目录为准。" }),
     aiTool({ key: "claude", label: "Claude Code", kind: "CLI", vendor: "Anthropic", status: "installed", version: "2.1.5", detect_detail: ["命令 claude", "配置目录 ~/.claude"], total_size_bytes: 460_000_000, skills_key: "claude", skills_count: 1 }),
-    aiTool({ key: "codex", label: "Codex", kind: "CLI", vendor: "OpenAI", status: "installed", version: "0.5.1", detect_detail: ["命令 codex", "配置目录 ~/.codex"], total_size_bytes: 210_000_000, skills_key: "codex", skills_count: 2 }),
-    aiTool({ key: "trae", label: "Trae", kind: "IDE", vendor: "字节跳动", status: "config_only", detect_detail: ["配置目录 ~/AppData/Roaming/Trae CN"], total_size_bytes: 900_000_000, note: "国际版配置 %APPDATA%\\Trae、国内版 %APPDATA%\\Trae CN；Skills 目录说法来自社区帖，未官方核实，仅探测展示。" }),
+    aiTool({ key: "codex", label: "Codex", kind: "CLI+IDE插件", vendor: "OpenAI", status: "installed", version: "0.5.1", detect_detail: ["VS Code 扩展已安装", "配置目录 ~/.codex"], total_size_bytes: 210_000_000, skills_key: "codex", skills_count: 2 }),
+    aiTool({ key: "trae", label: "Trae", kind: "IDE", vendor: "字节跳动", status: "config_only", detect_detail: ["配置目录 ~/AppData/Roaming/Trae CN"], total_size_bytes: 900_000_000, last_active: "2026-12-17 22:10", recent_activity: true, note: "国际版配置 %APPDATA%\\Trae、国内版 %APPDATA%\\Trae CN；Skills 目录说法来自社区帖，未官方核实，仅探测展示。" }),
     aiTool({ key: "windsurf", label: "Windsurf", kind: "IDE", vendor: "Codeium / Cognition", status: "missing", official_url: "https://windsurf.com", install_hint: "官网下载安装包", skills_key: "windsurf" }),
     aiTool({ key: "gemini", label: "Gemini CLI", kind: "CLI", vendor: "Google", status: "missing", install_hint: "npm install -g @google/gemini-cli", skills_key: "gemini" }),
   ],

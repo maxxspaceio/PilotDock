@@ -658,7 +658,7 @@ fn move_to_backup(app_data: &Path, dir: &Path, name: &str, tag: &str) -> Result<
 }
 
 /// 删除链接本身（符号链接/junction），绝不触碰目标。
-fn remove_link(path: &Path) -> Result<(), String> {
+pub(crate) fn remove_link(path: &Path) -> Result<(), String> {
     // Windows junction/symlink-to-dir 用 remove_dir 删链接本身；
     // Unix 符号链接用 remove_file。两边都试，先 remove_dir 后 remove_file。
     #[cfg(windows)]

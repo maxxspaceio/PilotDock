@@ -3,7 +3,10 @@
 //! 临时文件清理（逐项确认由前端，回收站/黑名单/白名单路径在此把关）。
 
 use crate::ai_tools::*;
-use crate::core::{is_deletable, parse_tasklist_csv};
+use crate::core::{is_deletable, InstalledApp};
+#[cfg(windows)]
+use crate::core::parse_tasklist_csv;
+use crate::skills_fs::remove_link;
 use crate::platform::{
     app_data_dir, home_dir, list_installed_apps, log_history, now_str,
     run_capture_timeout_status, which,
@@ -53,6 +56,10 @@ fn dir_stats(root: &Path, budget: &mut u64) -> (u64, u64, bool) {
                 Ok(ft) if ft.is_file() => {
                     files += 1;
                     size += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+                Ok(ft) if ft.is_symlink() => {
+                    // 链接目标大小不计入（避免重复统计共享源），标注估算
+                    estimated = true;
                 }
                 _ => {}
             }
@@ -112,95 +119,284 @@ fn extension_installed(home: &Path, prefixes: &[&str]) -> Option<String> {
     None
 }
 
+/// 常见命令 shim 目录（相对主目录）：PATH 未含这些目录时 which 会漏检，
+/// 直接探文件存在性补齐（npm Roaming、winget Links、volta、scoop、pnpm、bun 等）。
+const COMMON_BIN_DIRS: &[&str] = &[
+    "AppData/Roaming/npm",
+    "AppData/Local/Microsoft/WinGet/Links",
+    ".volta/bin",
+    "scoop/shims",
+    "AppData/Local/pnpm",
+    ".bun/bin",
+    ".local/bin",
+    "AppData/Local/Yarn/bin",
+];
+
+/// 在常见 bin 目录中探命令 shim/exe（不依赖 PATH）。返回命中的完整路径。
+fn probe_command_in_bin_dirs(home: &Path, cmd: &str) -> Option<PathBuf> {
+    for dir in COMMON_BIN_DIRS {
+        for ext in ["exe", "cmd", "ps1", "bat", ""] {
+            let name = if ext.is_empty() { cmd.to_string() } else { format!("{cmd}.{ext}") };
+            let candidate = rel_join(home, dir).join(&name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// npm 全局包根目录候选：默认 Roaming + bun 全局 +（可选）`npm root -g` 实查
+/// （自定义 prefix / nvm-windows 等场景默认路径会漏检）。
+fn npm_global_roots(home: &Path, query_npm: bool) -> Vec<PathBuf> {
+    let mut roots = vec![
+        rel_join(home, "AppData/Roaming/npm/node_modules"),
+        rel_join(home, ".bun/install/global/node_modules"),
+    ];
+    if query_npm {
+        if let Ok((true, text)) =
+            run_capture_timeout_status("npm", &["root", "-g"], 8)
+        {
+            if let Some(line) = text.lines().map(|l| l.trim()).find(|l| !l.is_empty()) {
+                let root = PathBuf::from(line);
+                if root.is_dir() && !roots.iter().any(|r| norm_key(r) == norm_key(&root)) {
+                    roots.push(root);
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// 安装目录前缀探针：父目录下存在以 prefix 开头的子目录（如 winget 便携包）。
+fn dir_prefix_probe(home: &Path, parent_rel: &str, prefix: &str) -> Option<PathBuf> {
+    let parent = rel_join(home, parent_rel);
+    let entries = std::fs::read_dir(&parent).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if name.starts_with(prefix) && entry.path().is_dir() {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+pub struct StrongEvidence {
+    pub strong: bool,
+    pub version: String,
+    pub install_path: String,
+    pub detail: Vec<String>,
+}
+
+/// 强证据检测（任一命中 = 已安装）：PATH 命令、常见 bin 目录 shim（PATH 未含时）、
+/// 精确 bin 探针、注册表/Store 已安装程序、npm 全局包（多根）、VS Code 扩展、
+/// 安装目录与前缀探针。扫描与残留清理前复检共用同一逻辑，避免判定不一致。
+fn detect_strong_evidence(
+    def: &AiToolDef,
+    home: &Path,
+    registry_apps: &[InstalledApp],
+    npm_roots: &[PathBuf],
+    probe_version: bool,
+) -> StrongEvidence {
+    let mut detail: Vec<String> = Vec::new();
+    let mut version = String::new();
+    let mut install_path = String::new();
+    let mut strong = false;
+    // PATH 命令 + 版本；PATH 未命中时探常见 shim 目录
+    for cmd in def.commands {
+        let found = which(cmd);
+        if !found.is_empty() {
+            strong = true;
+            detail.push(format!("命令 {cmd}（{found}）"));
+            if install_path.is_empty() {
+                install_path = found.clone();
+            }
+            if probe_version && version.is_empty() {
+                if let Ok((_, text)) = run_capture_timeout_status(cmd, &["--version"], 6) {
+                    version = parse_tool_version(&text);
+                }
+            }
+            break;
+        }
+        if let Some(shim) = probe_command_in_bin_dirs(home, cmd) {
+            strong = true;
+            detail.push(format!(
+                "命令 {cmd}（{}，未在 PATH 中）",
+                path_str(&shim)
+            ));
+            if install_path.is_empty() {
+                install_path = path_str(&shim);
+            }
+            break;
+        }
+    }
+    // 精确 bin 探针（官方独立安装器等固定位置）
+    for rel in def.bin_probes {
+        let path = rel_join(home, rel);
+        if path.is_file() {
+            strong = true;
+            detail.push(format!("可执行文件 ~/{rel}"));
+            if install_path.is_empty() {
+                install_path = path_str(&path);
+            }
+            if probe_version && version.is_empty()
+                && rel.to_lowercase().ends_with(".exe")
+            {
+                if let Ok((_, text)) =
+                    run_capture_timeout_status(&path_str(&path), &["--version"], 6)
+                {
+                    version = parse_tool_version(&text);
+                }
+            }
+            break;
+        }
+    }
+    // 注册表/Store 已安装程序
+    if let Some(app) = registry_apps
+        .iter()
+        .find(|a| registry_name_matches(&a.name, def.registry_keywords))
+    {
+        strong = true;
+        detail.push(format!("已安装程序「{}」", app.name));
+        if version.is_empty() {
+            version = app.version.clone();
+        }
+        if install_path.is_empty() && !app.install_location.is_empty() {
+            install_path = app.install_location.clone();
+        }
+    }
+    // npm 全局包（多根：默认 Roaming / bun / npm root -g 实查）
+    'npm: for pkg in def.npm_packages {
+        for root in npm_roots {
+            let dir = root.join(pkg);
+            if dir.exists() {
+                strong = true;
+                detail.push(format!("npm 全局包 {pkg}"));
+                if install_path.is_empty() {
+                    install_path = path_str(&dir);
+                }
+                if version.is_empty() {
+                    if let Ok(text) = std::fs::read_to_string(dir.join("package.json")) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                            version = v
+                                .get("version")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                        }
+                    }
+                }
+                break 'npm;
+            }
+        }
+    }
+    // VS Code 扩展
+    if let Some(ext_path) = extension_installed(home, def.extension_prefixes) {
+        strong = true;
+        detail.push("VS Code 扩展已安装".into());
+        if install_path.is_empty() {
+            install_path = ext_path;
+        }
+    }
+    // 安装目录候选与前缀探针
+    for rel in def.install_dirs {
+        let dir = rel_join(home, rel);
+        if dir.exists() {
+            strong = true;
+            detail.push(format!("安装目录 ~/{rel}"));
+            if install_path.is_empty() {
+                install_path = path_str(&dir);
+            }
+            break;
+        }
+    }
+    for (parent_rel, prefix) in def.install_dir_prefixes {
+        if let Some(dir) = dir_prefix_probe(home, parent_rel, prefix) {
+            strong = true;
+            detail.push(format!("安装目录 {}", path_str(&dir)));
+            if install_path.is_empty() {
+                install_path = path_str(&dir);
+            }
+            break;
+        }
+    }
+    StrongEvidence { strong, version, install_path, detail }
+}
+
+/// 配置目录最近活动时间（epoch 秒）：浅层遍历（深度 2、条目预算）取最大 mtime，
+/// 用于残留判定下提示「近期仍有活动，可能仍在使用」。
+fn last_active_epoch(home: &Path, def: &AiToolDef) -> i64 {
+    fn mtime_epoch(path: &Path) -> i64 {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+    let mut latest = 0i64;
+    let mut budget = 2_000u64;
+    for rel in def.config_dirs {
+        let root = rel_join(home, rel);
+        if !root.exists() {
+            continue;
+        }
+        latest = latest.max(mtime_epoch(&root));
+        let mut stack = vec![(root, 0u32)];
+        while let Some((dir, depth)) = stack.pop() {
+            if depth >= 2 {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                if budget == 0 {
+                    return latest;
+                }
+                budget -= 1;
+                let path = entry.path();
+                latest = latest.max(mtime_epoch(&path));
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    stack.push((path, depth + 1));
+                }
+            }
+        }
+    }
+    latest
+}
+
+fn format_epoch(epoch: i64) -> String {
+    if epoch <= 0 {
+        return String::new();
+    }
+    chrono::DateTime::from_timestamp(epoch, 0)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 pub fn scan_ai_tools_in(home: &Path, app_data: &Path) -> AiToolsScan {
+    scan_ai_tools_in_with_roots(home, app_data, &npm_global_roots(home, false))
+}
+
+fn scan_ai_tools_in_with_roots(
+    home: &Path,
+    app_data: &Path,
+    npm_roots: &[PathBuf],
+) -> AiToolsScan {
     let registry_apps = list_installed_apps().unwrap_or_default();
     let processes = running_processes();
     let skills_scan = scan_skills_in(home, app_data);
     let tools: Vec<AiToolInfo> = AI_TOOLS
         .iter()
         .map(|def| {
-            let mut detail: Vec<String> = Vec::new();
-            let mut version = String::new();
-            let mut install_path = String::new();
-            let mut strong = false;
-            // PATH 命令 + 版本
-            for cmd in def.commands {
-                let found = which(cmd);
-                if !found.is_empty() {
-                    strong = true;
-                    detail.push(format!("命令 {cmd}（{found}）"));
-                    if install_path.is_empty() {
-                        install_path = found.clone();
-                    }
-                    if version.is_empty() {
-                        if let Ok((_, text)) =
-                            run_capture_timeout_status(cmd, &["--version"], 6)
-                        {
-                            version = parse_tool_version(&text);
-                        }
-                    }
-                    break;
-                }
-            }
-            // 注册表已安装程序
-            if let Some(app) = registry_apps
-                .iter()
-                .find(|a| registry_name_matches(&a.name, def.registry_keywords))
-            {
-                strong = true;
-                detail.push(format!("已安装程序「{}」", app.name));
-                if version.is_empty() {
-                    version = app.version.clone();
-                }
-                if install_path.is_empty() && !app.install_location.is_empty() {
-                    install_path = app.install_location.clone();
-                }
-            }
-            // npm 全局包
-            for pkg in def.npm_packages {
-                let dir = rel_join(home, "AppData/Roaming/npm/node_modules").join(pkg);
-                if dir.exists() {
-                    strong = true;
-                    detail.push(format!("npm 全局包 {pkg}"));
-                    if install_path.is_empty() {
-                        install_path = path_str(&dir);
-                    }
-                    if version.is_empty() {
-                        if let Ok(text) =
-                            std::fs::read_to_string(dir.join("package.json"))
-                        {
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                                version = v
-                                    .get("version")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-            // VS Code 扩展
-            if let Some(ext_path) = extension_installed(home, def.extension_prefixes) {
-                strong = true;
-                detail.push("VS Code 扩展已安装".into());
-                if install_path.is_empty() {
-                    install_path = ext_path;
-                }
-            }
-            // 安装目录候选
-            for rel in def.install_dirs {
-                let dir = rel_join(home, rel);
-                if dir.exists() {
-                    strong = true;
-                    detail.push(format!("安装目录 ~/{rel}"));
-                    if install_path.is_empty() {
-                        install_path = path_str(&dir);
-                    }
-                    break;
-                }
-            }
+            let evidence =
+                detect_strong_evidence(def, home, &registry_apps, npm_roots, true);
+            let mut detail = evidence.detail;
+            let version = evidence.version;
+            let install_path = evidence.install_path;
             // 配置目录（弱信号）
             let mut config_found = false;
             for rel in def.config_dirs {
@@ -210,13 +406,16 @@ pub fn scan_ai_tools_in(home: &Path, app_data: &Path) -> AiToolsScan {
                     break;
                 }
             }
-            let status = if strong {
-                "installed"
-            } else if config_found {
-                "config_only"
+            let status = ai_tool_status(evidence.strong, config_found);
+            let last_epoch = if config_found {
+                last_active_epoch(home, def)
             } else {
-                "missing"
+                0
             };
+            let now_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
             // 总占用：配置+记忆+沙箱+临时（md/skills 已含在目录内时去重）
             let mut budget = 60_000u64;
             let mut sized: Vec<(String, u64)> = Vec::new();
@@ -258,6 +457,9 @@ pub fn scan_ai_tools_in(home: &Path, app_data: &Path) -> AiToolsScan {
                 install_hint: def.install_hint.to_string(),
                 note: def.note.to_string(),
                 running: tool_running(def, &processes),
+                last_active: format_epoch(last_epoch),
+                recent_activity: status == "config_only"
+                    && is_recent_activity(last_epoch, now_epoch),
             }
         })
         .collect();
@@ -268,7 +470,9 @@ pub fn scan_ai_tools_in(home: &Path, app_data: &Path) -> AiToolsScan {
 }
 
 pub fn scan_ai_tools() -> AiToolsScan {
-    scan_ai_tools_in(&home_dir(), &app_data_dir())
+    let home = home_dir();
+    let roots = npm_global_roots(&home, true);
+    scan_ai_tools_in_with_roots(&home, &app_data_dir(), &roots)
 }
 
 pub fn ai_tool_detail(key: &str) -> Result<AiToolDetail, String> {
@@ -423,6 +627,441 @@ pub fn clean_ai_tool_temp(key: &str, paths: &[String], use_trash: bool) -> Resul
     Ok(format!("{} 临时文件清理完成：\n{summary}", def.label))
 }
 
+
+// ---------- 残留清理（v0.2.1） ----------
+
+/// skills 目录内技能数（直接子目录含 SKILL.md；.system 内置不计）。
+fn count_skills_in_dir(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .filter(|e| {
+            e.path().is_dir()
+                && e.file_name().to_string_lossy() != ".system"
+                && e.path().join("SKILL.md").is_file()
+        })
+        .count()
+}
+
+/// 组装残留清理预览：该工具注册表路径中真实存在的全部项（配置/记忆/沙箱/
+/// 临时/skills/md），父子嵌套标注 covered_by，共享目录默认不勾选，
+/// skills/记忆等含用户数据项带显著警告。
+fn residual_preview_in(
+    def: &AiToolDef,
+    home: &Path,
+    status: &str,
+    running: bool,
+) -> ResidualPreview {
+    let mut items: Vec<ResidualItem> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut push_item = |items: &mut Vec<ResidualItem>,
+                         seen: &mut Vec<String>,
+                         kind: AiPathKind,
+                         label: String,
+                         rel: &str,
+                         path: PathBuf| {
+        let key = norm_key(&path);
+        if seen.contains(&key) || !path.exists() {
+            return;
+        }
+        seen.push(key);
+        let meta = std::fs::symlink_metadata(&path).ok();
+        let is_link = meta
+            .as_ref()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let link_target = if is_link {
+            std::fs::read_link(&path)
+                .map(|t| path_str(&t))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let is_dir = path.is_dir();
+        let (size, count, estimated) = if is_link {
+            (0, 0, false)
+        } else {
+            let mut budget = 80_000u64;
+            dir_stats(&path, &mut budget)
+        };
+        let shared = is_shared_residual_rel(rel);
+        let skills_count = if kind == AiPathKind::Skills && is_dir && !is_link {
+            count_skills_in_dir(&path)
+        } else {
+            0
+        };
+        let mut warning = residual_warning(kind.as_str(), skills_count, shared, is_link);
+        // ~/.gemini 内含 Antigravity 数据时额外提醒，避免连带误删
+        if rel == ".gemini" && path.join("antigravity").exists() {
+            warning = format!(
+                "{warning}；注意其中含 Antigravity 数据（antigravity 子目录），如仍在使用 Antigravity 请取消勾选本项"
+            );
+        }
+        items.push(ResidualItem {
+            kind: kind.as_str().to_string(),
+            label,
+            path: path_str(&path),
+            is_dir,
+            size_bytes: size,
+            file_count: count,
+            size_estimated: estimated,
+            modified: modified_str(&path),
+            is_link,
+            link_target,
+            shared,
+            contains_user_data: residual_contains_user_data(kind.as_str()),
+            warning,
+            default_checked: !shared,
+            covered_by: String::new(),
+            skills_count,
+        });
+    };
+    for path_def in def.paths {
+        if let Some(dir_rel) = path_def.rel.strip_suffix("/*.md") {
+            let dir = rel_join(home, dir_rel);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut files: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|f| {
+                        f.extension()
+                            .map(|e| e.eq_ignore_ascii_case("md"))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                files.sort();
+                for file in files {
+                    let name = file
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    push_item(
+                        &mut items,
+                        &mut seen,
+                        path_def.kind,
+                        format!("{} · {}", path_def.label, name),
+                        &format!("{dir_rel}/{name}"),
+                        file,
+                    );
+                }
+            }
+            continue;
+        }
+        let path = rel_join(home, path_def.rel);
+        push_item(
+            &mut items,
+            &mut seen,
+            path_def.kind,
+            path_def.label.to_string(),
+            path_def.rel,
+            path,
+        );
+    }
+    // 父子覆盖标注：最短祖先项为 covered_by
+    let paths: Vec<String> = items.iter().map(|i| norm_key(Path::new(&i.path))).collect();
+    for i in 0..items.len() {
+        let mut best: Option<(usize, String)> = None;
+        for j in 0..items.len() {
+            if i == j {
+                continue;
+            }
+            if paths[i].starts_with(&format!("{}/", paths[j])) {
+                let len = paths[j].len();
+                if best.as_ref().map(|(l, _)| len < *l).unwrap_or(true) {
+                    best = Some((len, items[j].path.clone()));
+                }
+            }
+        }
+        if let Some((_, parent)) = best {
+            items[i].covered_by = parent;
+        }
+    }
+    let sized: Vec<(String, u64)> =
+        items.iter().map(|i| (i.path.clone(), i.size_bytes)).collect();
+    let total_files = items
+        .iter()
+        .filter(|i| i.covered_by.is_empty())
+        .map(|i| i.file_count)
+        .sum();
+    let last_epoch = last_active_epoch(home, def);
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    ResidualPreview {
+        key: def.key.to_string(),
+        label: def.label.to_string(),
+        status: status.to_string(),
+        running,
+        recent_activity: is_recent_activity(last_epoch, now_epoch),
+        last_active: format_epoch(last_epoch),
+        total_size_bytes: dedupe_total_size(&sized),
+        total_files,
+        items,
+    }
+}
+
+/// 单工具当前状态复检（强证据 + 配置目录），与扫描判定同源。
+fn tool_status_now(
+    def: &AiToolDef,
+    home: &Path,
+    registry_apps: &[InstalledApp],
+    npm_roots: &[PathBuf],
+) -> &'static str {
+    let evidence = detect_strong_evidence(def, home, registry_apps, npm_roots, false);
+    let config_found = def.config_dirs.iter().any(|rel| rel_join(home, rel).exists());
+    ai_tool_status(evidence.strong, config_found)
+}
+
+pub fn ai_residual_preview(key: &str) -> Result<ResidualPreview, String> {
+    let def = ai_tool_def(key).ok_or_else(|| format!("未知 AI 工具：{key}"))?;
+    let home = home_dir();
+    let registry_apps = list_installed_apps().unwrap_or_default();
+    let roots = npm_global_roots(&home, true);
+    let status = tool_status_now(def, &home, &registry_apps, &roots);
+    let running = tool_running(def, &running_processes());
+    Ok(residual_preview_in(def, &home, status, running))
+}
+
+/// 残留清理路径白名单校验：必须精确命中该工具注册表路径（或 md 枚举文件），
+/// 位于主目录内、过黑名单、非主目录/AppData 根。
+fn validate_residual_path(def: &AiToolDef, home: &Path, path: &Path) -> Result<(), String> {
+    let path_s = path_str(path);
+    let key = norm_key(path);
+    let home_key = norm_key(home);
+    if home_key.is_empty() || !key.starts_with(&format!("{home_key}/")) {
+        return Err(format!("拒绝清理：不在用户主目录内（{path_s}）"));
+    }
+    if !is_deletable(&path_s, &path_str(home)) {
+        return Err(format!("安全黑名单拒绝清理：{path_s}"));
+    }
+    let whitelisted = def.paths.iter().any(|path_def| {
+        if let Some(dir_rel) = path_def.rel.strip_suffix("/*.md") {
+            let dir = rel_join(home, dir_rel);
+            path.parent().map(|p| norm_key(p) == norm_key(&dir)).unwrap_or(false)
+                && path
+                    .extension()
+                    .map(|e| e.eq_ignore_ascii_case("md"))
+                    .unwrap_or(false)
+        } else {
+            norm_key(&rel_join(home, path_def.rel)) == key
+        }
+    });
+    if !whitelisted {
+        return Err(format!(
+            "拒绝清理：不在 {} 的已知残留路径清单内（{path_s}）",
+            def.label
+        ));
+    }
+    Ok(())
+}
+
+/// 选中路径去重为最小集：父目录已选时子项不再单独处理。
+fn minimal_path_set(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut sorted = paths;
+    sorted.sort_by_key(|p| norm_key(p).len());
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for path in sorted {
+        let key = norm_key(&path);
+        if kept
+            .iter()
+            .any(|k| key == norm_key(k) || key.starts_with(&format!("{}/", norm_key(k))))
+        {
+            continue;
+        }
+        kept.push(path);
+    }
+    kept
+}
+
+/// 清理前导出备份 zip：~/Documents/PilotDock残留备份/<时间>-<工具>.zip，
+/// 含 manifest.json 清单；链接只记录不打包目标内容。备份失败即中止清理。
+fn backup_residuals(
+    home: &Path,
+    selections: &[(String, String, Vec<PathBuf>)], // (key, label, targets)
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let docs = home.join("Documents");
+    let base = if docs.is_dir() { docs } else { home.to_path_buf() };
+    let dir = base.join("PilotDock残留备份");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let keys: Vec<&str> = selections.iter().map(|(k, _, _)| k.as_str()).collect();
+    let zip_path = dir.join(format!("{stamp}-{}.zip", keys.join("-")));
+    let file = std::fs::File::create(&zip_path)
+        .map_err(|e| format!("创建备份文件失败 {}：{e}", path_str(&zip_path)))?;
+    let mut writer = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut manifest_items: Vec<serde_json::Value> = Vec::new();
+    let mut budget = 200_000u64;
+    for (key, label, targets) in selections {
+        for target in targets {
+            let is_link = std::fs::symlink_metadata(target)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            manifest_items.push(serde_json::json!({
+                "tool": key, "label": label, "path": path_str(target),
+                "is_link": is_link,
+                "link_target": if is_link {
+                    std::fs::read_link(target).map(|t| path_str(&t)).unwrap_or_default()
+                } else { String::new() },
+            }));
+            if is_link || !target.exists() {
+                continue;
+            }
+            let mut stack = vec![target.clone()];
+            while let Some(current) = stack.pop() {
+                if current.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(&current) {
+                        for entry in entries.flatten() {
+                            if budget == 0 {
+                                return Err("备份文件过多（>20 万），已中止清理，请手动备份后再清".into());
+                            }
+                            budget -= 1;
+                            let path = entry.path();
+                            let ft = entry.file_type().ok();
+                            if ft.map(|f| f.is_symlink()).unwrap_or(false) {
+                                continue; // 链接不打包目标，避免重复与越界
+                            }
+                            stack.push(path);
+                        }
+                    }
+                } else if current.is_file() {
+                    let rel = current
+                        .strip_prefix(home)
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| {
+                            current
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        });
+                    writer
+                        .start_file(format!("{key}/{rel}"), opts)
+                        .map_err(|e| format!("备份写入失败：{e}"))?;
+                    let mut src = std::fs::File::open(&current)
+                        .map_err(|e| format!("备份读取失败 {}：{e}", path_str(&current)))?;
+                    std::io::copy(&mut src, &mut writer)
+                        .map_err(|e| format!("备份写入失败 {}：{e}", path_str(&current)))?;
+                }
+            }
+        }
+    }
+    let manifest = serde_json::json!({
+        "created_at": now_str(),
+        "note": "PilotDock 残留清理前备份；还原时按 path 把 zip 内 <tool>/<相对主目录路径> 解压回原位",
+        "items": manifest_items,
+    });
+    writer
+        .start_file("manifest.json", opts)
+        .map_err(|e| format!("备份写入失败：{e}"))?;
+    writer
+        .write_all(serde_json::to_string_pretty(&manifest).unwrap_or_default().as_bytes())
+        .map_err(|e| format!("备份写入失败：{e}"))?;
+    writer.finish().map_err(|e| format!("备份收尾失败：{e}"))?;
+    Ok(zip_path)
+}
+
+/// 清理残留（可批量多工具）：先全部校验（状态复检/运行中/白名单）再动手；
+/// 可选先导出备份 zip；链接只删链接，其余全部移入回收站（不做永久删除）；
+/// 逐项结果报告，单项失败不中断其余项。
+pub fn clean_ai_residuals(
+    selections: &[ResidualSelection],
+    backup: bool,
+) -> Result<String, String> {
+    if selections.is_empty() {
+        return Err("没有要清理的工具".into());
+    }
+    let home = home_dir();
+    let registry_apps = list_installed_apps().unwrap_or_default();
+    let roots = npm_global_roots(&home, true);
+    let processes = running_processes();
+    // 先全部校验再动手，避免清一半才发现某工具其实还装着
+    let mut plan: Vec<(String, String, Vec<PathBuf>)> = Vec::new();
+    for selection in selections {
+        let def = ai_tool_def(&selection.key)
+            .ok_or_else(|| format!("未知 AI 工具：{}", selection.key))?;
+        if selection.paths.is_empty() {
+            continue;
+        }
+        if tool_running(def, &processes) {
+            return Err(format!(
+                "{} 正在运行，请先关闭后再清理残留",
+                def.label
+            ));
+        }
+        let status = tool_status_now(def, &home, &registry_apps, &roots);
+        if status == "installed" {
+            return Err(format!(
+                "复检发现 {} 仍已安装（有命令/包/注册表/扩展等证据），拒绝按残留清理；如需卸载请走「已安装程序」页",
+                def.label
+            ));
+        }
+        let mut targets: Vec<PathBuf> = Vec::new();
+        for raw in &selection.paths {
+            let path = PathBuf::from(raw);
+            validate_residual_path(def, &home, &path)?;
+            if path.exists() || std::fs::symlink_metadata(&path).is_ok() {
+                targets.push(path);
+            }
+        }
+        let targets = minimal_path_set(targets);
+        if !targets.is_empty() {
+            plan.push((def.key.to_string(), def.label.to_string(), targets));
+        }
+    }
+    if plan.is_empty() {
+        return Err("所选残留路径均已不存在，无需清理".into());
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if backup {
+        let zip_path = backup_residuals(&home, &plan)?;
+        lines.push(format!("已导出备份：{}", path_str(&zip_path)));
+    }
+    let mut failures = 0usize;
+    for (_, label, targets) in &plan {
+        for path in targets {
+            let is_link = std::fs::symlink_metadata(path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            let mut budget = 80_000u64;
+            let (size, count, _) = if is_link {
+                (0, 0, false)
+            } else {
+                dir_stats(path, &mut budget)
+            };
+            let result = if is_link {
+                remove_link(path)
+                    .map(|_| format!("已删除链接（目标保留）：{}", path_str(path)))
+            } else {
+                trash::delete(path).map(|_| {
+                    format!(
+                        "已移入回收站：{}（{count} 个文件，约 {size} 字节）",
+                        path_str(path)
+                    )
+                }).map_err(|e| format!("移入回收站失败 {}：{e}", path_str(path)))
+            };
+            match result {
+                Ok(line) => lines.push(format!("[{label}] {line}")),
+                Err(line) => {
+                    failures += 1;
+                    lines.push(format!("[{label}] ⚠ {line}"));
+                }
+            }
+        }
+    }
+    let summary = lines.join("\n");
+    log_history("清理 AI 工具残留", &summary);
+    if failures > 0 {
+        Ok(format!(
+            "残留清理完成（{failures} 项失败，见下）：\n{summary}"
+        ))
+    } else {
+        Ok(format!("残留清理完成，全部移入回收站可还原：\n{summary}"))
+    }
+}
+
 /// 只读预览 md/配置文件：限主目录内、限扩展名、拒绝凭据类文件、脱敏+截断。
 pub fn read_ai_file_preview(path: &str) -> Result<String, String> {
     let home = home_dir();
@@ -512,6 +1151,105 @@ mod tests {
         assert!(cursor.detect_detail.iter().any(|d| d.contains(".cursor")));
         let missing = scan.tools.iter().find(|t| t.key == "marscode").unwrap();
         assert_eq!(missing.status, "missing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strong_evidence_probes_cover_missed_installs() {
+        let root = temp_root("probes");
+        let home = root.join("home");
+        // Codex：只有 VS Code 扩展 openai.chatgpt + 配置目录（v0.2.0 误判残留场景）
+        std::fs::create_dir_all(home.join(".vscode/extensions/openai.chatgpt-26.1.0")).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        // Gemini：npm shim 在 Roaming/npm 但 PATH 未含该目录
+        std::fs::create_dir_all(home.join("AppData/Roaming/npm")).unwrap();
+        std::fs::write(home.join("AppData/Roaming/npm/gemini.cmd"), "@echo off").unwrap();
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+        // Copilot CLI：winget 便携包目录
+        std::fs::create_dir_all(
+            home.join("AppData/Local/Microsoft/WinGet/Packages/GitHub.Copilot_Microsoft.Winget.Source_8wekyb3d8bbwe"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".copilot")).unwrap();
+        let scan = scan_ai_tools_in(&home, &root.join("appdata"));
+        for key in ["codex", "gemini", "copilot"] {
+            let tool = scan.tools.iter().find(|t| t.key == key).unwrap();
+            assert_eq!(tool.status, "installed", "{key} 应判已安装: {:?}", tool.detect_detail);
+            assert!(!tool.recent_activity);
+        }
+        let codex = scan.tools.iter().find(|t| t.key == "codex").unwrap();
+        assert!(codex.detect_detail.iter().any(|d| d.contains("扩展")));
+        // Codex 官方独立安装器 bin 探针
+        let home2 = root.join("home2");
+        std::fs::create_dir_all(home2.join("AppData/Local/Programs/OpenAI/Codex/bin")).unwrap();
+        std::fs::write(
+            home2.join("AppData/Local/Programs/OpenAI/Codex/bin/codex.exe"),
+            "MZ",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home2.join(".codex")).unwrap();
+        let scan2 = scan_ai_tools_in(&home2, &root.join("appdata"));
+        let codex2 = scan2.tools.iter().find(|t| t.key == "codex").unwrap();
+        assert_eq!(codex2.status, "installed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn residual_preview_validate_and_backup() {
+        let root = temp_root("residual");
+        let home = root.join("home");
+        // Codex 残留：配置+skills+记忆+通用共享 skills
+        std::fs::create_dir_all(home.join(".codex/skills/pdf")).unwrap();
+        std::fs::write(home.join(".codex/skills/pdf/SKILL.md"), "---\nname: pdf\n---\n").unwrap();
+        std::fs::create_dir_all(home.join(".codex/skills/.system/builtin")).unwrap();
+        std::fs::write(home.join(".codex/skills/.system/builtin/SKILL.md"), "x").unwrap();
+        std::fs::create_dir_all(home.join(".codex/sessions")).unwrap();
+        std::fs::write(home.join(".codex/config.toml"), "model=\"x\"").unwrap();
+        std::fs::create_dir_all(home.join(".agents/skills/web")).unwrap();
+        std::fs::write(home.join(".agents/skills/web/SKILL.md"), "---\nname: web\n---\n").unwrap();
+        let def = ai_tool_def("codex").unwrap();
+        let preview = residual_preview_in(def, &home, "config_only", false);
+        let shared = preview.items.iter().find(|i| i.path.contains(".agents")).unwrap();
+        assert!(shared.shared && !shared.default_checked);
+        assert!(shared.warning.contains("共享目录"));
+        let skills = preview
+            .items
+            .iter()
+            .find(|i| i.kind == "skills" && i.path.contains(".codex"))
+            .unwrap();
+        assert_eq!(skills.skills_count, 1, ".system 不计入技能数");
+        assert!(skills.warning.contains("1 个 skills"));
+        assert!(!skills.covered_by.is_empty(), "skills 应被 .codex 父目录覆盖标注");
+        assert!(preview.total_size_bytes > 0);
+        // 白名单校验
+        assert!(validate_residual_path(def, &home, &home.join(".codex")).is_ok());
+        assert!(validate_residual_path(def, &home, &home.join(".agents/skills")).is_ok());
+        assert!(validate_residual_path(def, &home, &home.join("Documents")).is_err());
+        assert!(validate_residual_path(def, &home, &home).is_err());
+        assert!(validate_residual_path(def, &home, &home.join(".claude")).is_err());
+        assert!(validate_residual_path(def, &home, Path::new("C:/Windows")).is_err());
+        // 最小集去重
+        let minimal = minimal_path_set(vec![
+            home.join(".codex/skills"),
+            home.join(".codex"),
+            home.join(".agents/skills"),
+        ]);
+        assert_eq!(minimal.len(), 2);
+        // 备份 zip 含 manifest 与文件
+        std::fs::create_dir_all(home.join("Documents")).unwrap();
+        let zip_path = backup_residuals(
+            &home,
+            &[("codex".into(), "Codex".into(), vec![home.join(".codex")])],
+        )
+        .unwrap();
+        assert!(zip_path.is_file());
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n == "manifest.json"));
+        assert!(names.iter().any(|n| n.ends_with(".codex/config.toml")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

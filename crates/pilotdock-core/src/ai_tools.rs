@@ -61,6 +61,10 @@ pub struct AiToolDef {
     pub extension_prefixes: &'static [&'static str],
     /// 安装目录候选（相对主目录，存在即视为已安装）
     pub install_dirs: &'static [&'static str],
+    /// 可执行文件/shim 精确探针（相对主目录；不依赖 PATH，命中即已安装）
+    pub bin_probes: &'static [&'static str],
+    /// 安装目录前缀探针：(父目录, 子目录名前缀小写)，如 winget 便携包目录
+    pub install_dir_prefixes: &'static [(&'static str, &'static str)],
     /// 配置目录候选（仅配置存在 = 可能卸载残留）
     pub config_dirs: &'static [&'static str],
     /// 进程名（清理临时文件前提示先关闭）
@@ -82,6 +86,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["cursor"], registry_keywords: &["cursor"],
         npm_packages: &[], extension_prefixes: &[],
         install_dirs: &["AppData/Local/Programs/cursor"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".cursor", "AppData/Roaming/Cursor"],
         process_names: &["Cursor.exe"], skills_key: "cursor",
         official_url: "https://cursor.com", install_hint: "官网下载安装包",
@@ -104,6 +109,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["windsurf"], registry_keywords: &["windsurf"],
         npm_packages: &[], extension_prefixes: &[],
         install_dirs: &["AppData/Local/Programs/Windsurf"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".codeium/windsurf", "AppData/Roaming/Windsurf"],
         process_names: &["Windsurf.exe"], skills_key: "windsurf",
         official_url: "https://windsurf.com", install_hint: "官网下载安装包",
@@ -126,6 +132,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["trae"], registry_keywords: &["trae"],
         npm_packages: &[], extension_prefixes: &[],
         install_dirs: &["AppData/Local/Programs/Trae", "AppData/Local/Programs/Trae CN"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".trae", "AppData/Roaming/Trae", "AppData/Roaming/Trae CN"],
         process_names: &["Trae.exe"], skills_key: "",
         official_url: "https://www.trae.cn", install_hint: "官网下载安装包",
@@ -149,6 +156,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["code"], registry_keywords: &["visual studio code", "vscode"],
         npm_packages: &[], extension_prefixes: &["github.copilot"],
         install_dirs: &["AppData/Local/Programs/Microsoft VS Code"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".vscode", "AppData/Roaming/Code"],
         process_names: &["Code.exe"], skills_key: "copilot",
         official_url: "https://code.visualstudio.com",
@@ -172,6 +180,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["zed"], registry_keywords: &["zed"],
         npm_packages: &[], extension_prefixes: &[],
         install_dirs: &["AppData/Local/Programs/Zed"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &["AppData/Roaming/Zed", "AppData/Local/Zed"],
         process_names: &["Zed.exe"], skills_key: "",
         official_url: "https://zed.dev", install_hint: "官网下载安装包",
@@ -192,6 +201,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         registry_keywords: &["intellij", "pycharm", "webstorm", "goland", "clion", "rider", "jetbrains"],
         npm_packages: &[], extension_prefixes: &[],
         install_dirs: &["AppData/Local/Programs/JetBrains"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &["AppData/Roaming/JetBrains"],
         process_names: &["idea64.exe", "pycharm64.exe", "webstorm64.exe", "goland64.exe"],
         skills_key: "",
@@ -208,6 +218,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["codebuddy"], registry_keywords: &["codebuddy"],
         npm_packages: &["@tencent-ai/codebuddy-code"], extension_prefixes: &[],
         install_dirs: &["AppData/Local/Programs/CodeBuddy", "AppData/Local/codebuddy/bin"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".codebuddy"],
         process_names: &["CodeBuddy.exe"], skills_key: "codebuddy",
         official_url: "https://www.codebuddy.cn",
@@ -231,6 +242,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &[], registry_keywords: &["workbuddy"],
         npm_packages: &[], extension_prefixes: &[],
         install_dirs: &["AppData/Local/Programs/WorkBuddy"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".workbuddy", "AppData/Roaming/WorkBuddy"],
         process_names: &["WorkBuddy.exe"], skills_key: "",
         official_url: "https://www.codebuddy.cn", install_hint: "官网下载安装包",
@@ -247,6 +259,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &[], registry_keywords: &["marscode"],
         npm_packages: &[], extension_prefixes: &["marscode"],
         install_dirs: &["AppData/Local/Programs/MarsCode"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &["AppData/Roaming/MarsCode", ".marscode"],
         process_names: &["MarsCode.exe"], skills_key: "",
         official_url: "https://www.marscode.cn", install_hint: "官网下载 IDE 或在 VS Code 扩展市场安装插件",
@@ -264,6 +277,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &[], registry_keywords: &["lingma", "qoder"],
         npm_packages: &[], extension_prefixes: &["alibaba-cloud.tongyi-lingma", "qoder"],
         install_dirs: &[],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".lingma", ".qodercn"],
         process_names: &["Lingma.exe", "QoderCN.exe"], skills_key: "",
         official_url: "https://lingma.aliyun.com",
@@ -283,6 +297,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["antigravity"], registry_keywords: &["antigravity"],
         npm_packages: &[], extension_prefixes: &[],
         install_dirs: &["AppData/Local/Programs/Antigravity"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".gemini/antigravity", "AppData/Roaming/Antigravity"],
         process_names: &["Antigravity.exe"], skills_key: "antigravity",
         official_url: "https://antigravity.google", install_hint: "官网下载安装包",
@@ -300,7 +315,9 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         key: "claude", label: "Claude Code", kind: "CLI", vendor: "Anthropic",
         commands: &["claude"], registry_keywords: &["claude"],
         npm_packages: &["@anthropic-ai/claude-code"], extension_prefixes: &[],
-        install_dirs: &[".local/bin"],
+        install_dirs: &[],
+        bin_probes: &[".local/bin/claude.exe", ".local/bin/claude"],
+        install_dir_prefixes: &[],
         config_dirs: &[".claude"],
         process_names: &["claude.exe"], skills_key: "claude",
         official_url: "https://claude.com/product/claude-code",
@@ -320,15 +337,17 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         ],
     },
     AiToolDef {
-        key: "codex", label: "Codex", kind: "CLI", vendor: "OpenAI",
-        commands: &["codex"], registry_keywords: &["codex"],
-        npm_packages: &["@openai/codex"], extension_prefixes: &[],
-        install_dirs: &[],
+        key: "codex", label: "Codex", kind: "CLI+IDE插件", vendor: "OpenAI",
+        commands: &["codex"], registry_keywords: &["codex", "chatgpt"],
+        npm_packages: &["@openai/codex"], extension_prefixes: &["openai.chatgpt"],
+        install_dirs: &["AppData/Local/Programs/OpenAI/Codex"],
+        bin_probes: &["AppData/Local/Programs/OpenAI/Codex/bin/codex.exe"],
+        install_dir_prefixes: &[],
         config_dirs: &[".codex"],
         process_names: &["codex.exe"], skills_key: "codex",
         official_url: "https://developers.openai.com/codex",
-        install_hint: "npm install -g @openai/codex",
-        note: "沙箱为系统级隔离（workspace-write 等模式，无独立沙箱目录）；Skills 现行目录 ~/.agents/skills，旧 ~/.codex/skills 含 .system 内置。",
+        install_hint: "npm install -g @openai/codex，或官方独立安装器 / ChatGPT 桌面应用（Store）内 Codex",
+        note: "沙箱为系统级隔离（workspace-write 等模式，无独立沙箱目录）；Skills 现行目录 ~/.agents/skills（通用共享目录），旧 ~/.codex/skills 含 .system 内置。CLI、IDE 扩展（openai.chatgpt）、ChatGPT 桌面应用共享 ~/.codex，任一在装都算已安装。",
         paths: &[
             p(Config, "全局配置目录 ~/.codex", ".codex"),
             p(Config, "配置 config.toml", ".codex/config.toml"),
@@ -346,11 +365,12 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["gemini"], registry_keywords: &["gemini"],
         npm_packages: &["@google/gemini-cli"], extension_prefixes: &[],
         install_dirs: &[],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".gemini"],
         process_names: &["gemini.exe"], skills_key: "gemini",
         official_url: "https://github.com/google-gemini/gemini-cli",
         install_hint: "npm install -g @google/gemini-cli",
-        note: "沙箱可选 Docker/Podman 容器，无固定本地沙箱目录；会话在 ~/.muse/tmp。",
+        note: "沙箱可选 Docker/Podman 容器，无固定本地沙箱目录；会话在 ~/.muse/tmp。注意 ~/.gemini 下还有 Antigravity 的数据（antigravity 子目录），清理残留时勿误删。",
         paths: &[
             p(Config, "全局配置目录 ~/.gemini", ".gemini"),
             p(Config, "用户设置 settings.json", ".muse/settings.json"),
@@ -365,6 +385,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["qwen"], registry_keywords: &["qwen"],
         npm_packages: &["@qwen-code/qwen-code"], extension_prefixes: &[],
         install_dirs: &[],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".qwen"],
         process_names: &["qwen.exe"], skills_key: "qwen",
         official_url: "https://github.com/QwenLM/qwen-code",
@@ -386,6 +407,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["kimi"], registry_keywords: &["kimi"],
         npm_packages: &["@moonshot-ai/kimi-code"], extension_prefixes: &[],
         install_dirs: &[".kimi-code/bin"],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".kimi-code", ".kimi"],
         process_names: &["kimi.exe"], skills_key: "",
         official_url: "https://www.kimi.com/code",
@@ -405,6 +427,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["opencode"], registry_keywords: &["opencode"],
         npm_packages: &["opencode-ai"], extension_prefixes: &[],
         install_dirs: &[],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".config/opencode", ".opencode"],
         process_names: &["opencode.exe"], skills_key: "opencode",
         official_url: "https://opencode.ai",
@@ -422,13 +445,15 @@ pub const AI_TOOLS: &[AiToolDef] = &[
     AiToolDef {
         key: "copilot", label: "GitHub Copilot CLI", kind: "CLI", vendor: "GitHub",
         commands: &["copilot"], registry_keywords: &["copilot"],
-        npm_packages: &["@github/copilot"], extension_prefixes: &["github.copilot"],
+        npm_packages: &["@github/copilot"], extension_prefixes: &[],
         install_dirs: &[],
+        bin_probes: &[".local/bin/copilot.exe"],
+        install_dir_prefixes: &[("AppData/Local/Microsoft/WinGet/Packages", "github.copilot")],
         config_dirs: &[".copilot"],
         process_names: &["copilot.exe"], skills_key: "copilot",
         official_url: "https://github.com/features/copilot",
-        install_hint: "npm install -g @github/copilot",
-        note: "另读取通用 ~/.agents/skills。",
+        install_hint: "winget install GitHub.Copilot，或 npm install -g @github/copilot",
+        note: "另读取通用 ~/.agents/skills（共享目录）。VS Code 的 Copilot 扩展（github.copilot）不是 CLI 本身，不作为 CLI 已安装证据。",
         paths: &[
             p(Config, "配置目录 ~/.copilot", ".copilot"),
             p(Memory, "会话状态（候选）", ".copilot/session-state"),
@@ -441,6 +466,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["aider"], registry_keywords: &["aider"],
         npm_packages: &[], extension_prefixes: &[],
         install_dirs: &[],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".aider"],
         process_names: &["aider.exe"], skills_key: "",
         official_url: "https://aider.chat",
@@ -459,6 +485,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["cn"], registry_keywords: &["continue"],
         npm_packages: &[], extension_prefixes: &["continue.continue"],
         install_dirs: &[],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &[".continue"],
         process_names: &[], skills_key: "",
         official_url: "https://www.continue.dev",
@@ -479,6 +506,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &["cline"], registry_keywords: &["cline"],
         npm_packages: &[], extension_prefixes: &["saoudrizwan.claude-dev"],
         install_dirs: &[],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &["AppData/Roaming/Code/User/globalStorage/saoudrizwan.claude-dev", ".cline"],
         process_names: &[], skills_key: "",
         official_url: "https://cline.bot",
@@ -497,6 +525,7 @@ pub const AI_TOOLS: &[AiToolDef] = &[
         commands: &[], registry_keywords: &["roo code", "roo-cline"],
         npm_packages: &[], extension_prefixes: &["rooveterinaryinc.roo-cline"],
         install_dirs: &[],
+        bin_probes: &[], install_dir_prefixes: &[],
         config_dirs: &["AppData/Roaming/Code/User/globalStorage/rooveterinaryinc.roo-cline"],
         process_names: &[], skills_key: "",
         official_url: "https://roocode.com",
@@ -538,6 +567,12 @@ pub struct AiToolInfo {
     pub install_hint: String,
     pub note: String,
     pub running: bool,
+    /// 配置目录最近修改时间（yyyy-MM-dd HH:mm，无则空）
+    #[serde(default)]
+    pub last_active: String,
+    /// 近期仍有活动（14 天内改动）：残留判定下提示可能仍在使用
+    #[serde(default)]
+    pub recent_activity: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -572,7 +607,110 @@ pub struct AiToolDetail {
     pub note: String,
 }
 
+/// 残留清理预览中的一项路径（v0.2.1）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResidualItem {
+    pub kind: String,
+    pub label: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub size_estimated: bool,
+    pub modified: String,
+    /// 符号链接/junction：清理只删链接本身，目标保留
+    pub is_link: bool,
+    pub link_target: String,
+    /// 共享目录（其它工具也在用，如 ~/.agents/skills）：默认不勾选
+    pub shared: bool,
+    /// 含用户数据（skills/记忆/md/配置凭据）：显著警告
+    pub contains_user_data: bool,
+    pub warning: String,
+    pub default_checked: bool,
+    /// 被上级目录项覆盖的路径（上级勾选时本项自动包含，不可单独取消）
+    pub covered_by: String,
+    /// skills 目录内的技能数（非 skills 项为 0）
+    pub skills_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResidualPreview {
+    pub key: String,
+    pub label: String,
+    /// installed / config_only / missing（清理前复检，installed 拒绝清理）
+    pub status: String,
+    pub running: bool,
+    pub recent_activity: bool,
+    pub last_active: String,
+    pub items: Vec<ResidualItem>,
+    /// 去重后总占用（父子嵌套只算父级）
+    pub total_size_bytes: u64,
+    pub total_files: u64,
+}
+
+/// 前端提交的单工具残留清理选择。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResidualSelection {
+    pub key: String,
+    pub paths: Vec<String>,
+}
+
 // ---------- 纯逻辑 ----------
+
+/// 残留判定：任一强证据（命令/包/注册表/扩展/安装目录）= 已安装；
+/// 只有配置目录 = 仅配置残留；都没有 = 未安装。
+pub fn ai_tool_status(strong_evidence: bool, config_found: bool) -> &'static str {
+    if strong_evidence {
+        "installed"
+    } else if config_found {
+        "config_only"
+    } else {
+        "missing"
+    }
+}
+
+/// 配置目录近期活动窗口：14 天。
+pub const RECENT_ACTIVITY_DAYS: i64 = 14;
+
+pub fn is_recent_activity(last_active_epoch: i64, now_epoch: i64) -> bool {
+    last_active_epoch > 0
+        && now_epoch >= last_active_epoch
+        && now_epoch - last_active_epoch <= RECENT_ACTIVITY_DAYS * 86_400
+}
+
+/// 跨工具共享的残留路径（相对主目录，小写）：清理会波及其它工具，
+/// 默认不勾选并显著警告。~/.agents/skills 是通用 skills 目录；
+/// ~/.copilot/skills 被 VS Code Copilot 与 Copilot CLI 共用。
+pub fn is_shared_residual_rel(rel: &str) -> bool {
+    matches!(
+        rel.trim_end_matches('/').to_lowercase().as_str(),
+        ".agents/skills" | ".copilot/skills" | ".agents"
+    )
+}
+
+/// 残留项警告文案（空 = 无警告）。
+pub fn residual_warning(kind: &str, skills_count: usize, shared: bool, is_link: bool) -> String {
+    if shared {
+        return "共享目录：其它 AI 工具也在使用，清理会一并删除它们的技能，默认不勾选".into();
+    }
+    if is_link {
+        return "链接：只删除链接本身，指向的目标目录保留不动".into();
+    }
+    match kind {
+        "skills" if skills_count > 0 => {
+            format!("含 {skills_count} 个 skills，删除后工具重装也无法恢复（回收站清空前可还原）")
+        }
+        "memory" => "含会话/记忆数据，删除后工具重装也无法恢复（回收站清空前可还原）".into(),
+        "md" => "含全局指令/规则文件，删除后需重新编写（回收站清空前可还原）".into(),
+        "config" => "含配置与可能的登录凭据，删除后重装需重新登录配置".into(),
+        "sandbox" => "含沙箱/检查点快照，删除后无法恢复对应工作区状态".into(),
+        _ => String::new(),
+    }
+}
+
+pub fn residual_contains_user_data(kind: &str) -> bool {
+    matches!(kind, "skills" | "memory" | "md" | "config" | "sandbox")
+}
 
 /// 敏感内容脱敏：密钥类键值、sk- 形态 token、Bearer、URL 凭据。
 pub fn redact_secrets(text: &str) -> String {
@@ -759,6 +897,51 @@ mod tests {
         assert!(registry_name_matches("Visual Studio Code", &["visual studio code"]));
         assert!(registry_name_matches("CodeBuddy CN", &["codebuddy"]));
         assert!(!registry_name_matches("Notepad++", &["cursor", "trae"]));
+    }
+
+    #[test]
+    fn residual_status_and_recent_activity() {
+        assert_eq!(ai_tool_status(true, true), "installed");
+        assert_eq!(ai_tool_status(true, false), "installed");
+        assert_eq!(ai_tool_status(false, true), "config_only");
+        assert_eq!(ai_tool_status(false, false), "missing");
+        let now = 1_800_000_000i64;
+        assert!(is_recent_activity(now - 3600, now));
+        assert!(is_recent_activity(now - 14 * 86_400, now));
+        assert!(!is_recent_activity(now - 15 * 86_400, now));
+        assert!(!is_recent_activity(0, now));
+        assert!(!is_recent_activity(now + 3600, now));
+    }
+
+    #[test]
+    fn residual_shared_and_warnings() {
+        assert!(is_shared_residual_rel(".agents/skills"));
+        assert!(is_shared_residual_rel(".copilot/skills"));
+        assert!(!is_shared_residual_rel(".codex/skills"));
+        assert!(residual_warning("skills", 171, false, false).contains("171 个 skills"));
+        assert!(residual_warning("memory", 0, false, false).contains("记忆"));
+        assert!(residual_warning("skills", 5, true, false).contains("共享目录"));
+        assert!(residual_warning("config", 0, false, true).contains("只删除链接"));
+        assert_eq!(residual_warning("temp", 0, false, false), "");
+        assert!(residual_contains_user_data("skills"));
+        assert!(!residual_contains_user_data("temp"));
+    }
+
+    #[test]
+    fn codex_and_copilot_detection_registry() {
+        // v0.2.1 误判审计：Codex 独立安装器/IDE 扩展/ChatGPT 应用任一在装都算已安装
+        let codex = ai_tool_def("codex").unwrap();
+        assert!(codex.extension_prefixes.contains(&"openai.chatgpt"));
+        assert!(codex.registry_keywords.contains(&"chatgpt"));
+        assert!(codex.bin_probes.iter().any(|b| b.contains("Programs/OpenAI/Codex")));
+        // Copilot CLI：VS Code 扩展不是 CLI 证据；winget 便携包目录是
+        let copilot = ai_tool_def("copilot").unwrap();
+        assert!(copilot.extension_prefixes.is_empty());
+        assert!(copilot.install_dir_prefixes.iter().any(|(_, pre)| *pre == "github.copilot"));
+        // Claude 的 .local/bin 不能作为安装目录（太泛）
+        let claude = ai_tool_def("claude").unwrap();
+        assert!(!claude.install_dirs.contains(&".local/bin"));
+        assert!(claude.bin_probes.iter().any(|b| b.contains("claude")));
     }
 
     #[test]

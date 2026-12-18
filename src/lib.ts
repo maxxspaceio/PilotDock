@@ -713,6 +713,7 @@ export interface AiToolInfo {
   total_size_bytes: number; size_estimated: boolean;
   skills_key: string; skills_count: number;
   official_url: string; install_hint: string; note: string; running: boolean;
+  last_active: string; recent_activity: boolean;
 }
 export interface AiToolsScan { checked_at: string; tools: AiToolInfo[] }
 export interface AiPathItem {
@@ -750,3 +751,57 @@ export const AI_PATH_KIND_LABELS: Record<string, string> = {
   config: "配置", memory: "记忆", sandbox: "沙箱", temp: "临时与缓存",
   md: "md 配置文件", skills: "Skills",
 };
+
+// ---------- 残留清理（v0.2.1） ----------
+export interface ResidualItem {
+  kind: string; label: string; path: string; is_dir: boolean;
+  size_bytes: number; file_count: number; size_estimated: boolean;
+  modified: string; is_link: boolean; link_target: string;
+  shared: boolean; contains_user_data: boolean; warning: string;
+  default_checked: boolean; covered_by: string; skills_count: number;
+}
+export interface ResidualPreview {
+  key: string; label: string; status: string; running: boolean;
+  recent_activity: boolean; last_active: string;
+  items: ResidualItem[]; total_size_bytes: number; total_files: number;
+}
+export interface ResidualSelection { key: string; paths: string[] }
+
+const normPathKey = (p: string) => p.replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
+const isDescendantOf = (path: string, ancestor: string) =>
+  normPathKey(path).startsWith(`${normPathKey(ancestor)}/`);
+
+/** 残留勾选切换：勾父目录自动勾全部子项；父目录已勾时子项锁定不可单独取消。 */
+export function toggleResidualItem(
+  items: ResidualItem[], checked: ReadonlySet<string>, path: string,
+): Set<string> {
+  const next = new Set(checked);
+  const lockedByParent = items.some(
+    (i) => i.path !== path && checked.has(i.path) && isDescendantOf(path, i.path),
+  );
+  if (lockedByParent) return next;
+  const descendants = items.filter((i) => isDescendantOf(i.path, path)).map((i) => i.path);
+  if (next.has(path)) {
+    next.delete(path);
+    descendants.forEach((d) => next.delete(d));
+  } else {
+    next.add(path);
+    descendants.forEach((d) => next.add(d));
+  }
+  return next;
+}
+
+/** 已勾选残留的去重合计（父子嵌套只算父级）与最小路径集。 */
+export function residualSelectedTotals(
+  items: ResidualItem[], checked: ReadonlySet<string>,
+): { size: number; files: number; paths: string[] } {
+  const roots = items.filter(
+    (i) => checked.has(i.path)
+      && !items.some((o) => o.path !== i.path && checked.has(o.path) && isDescendantOf(i.path, o.path)),
+  );
+  return {
+    size: roots.reduce((sum, i) => sum + i.size_bytes, 0),
+    files: roots.reduce((sum, i) => sum + i.file_count, 0),
+    paths: roots.map((i) => i.path),
+  };
+}

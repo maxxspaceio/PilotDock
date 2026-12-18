@@ -15,7 +15,10 @@
 // 启动自动重扫一次，之后恢复缓存秒开。
 // v4（0.1.6）：官网来源链（注册表→规则库）+ url_source 字段，旧缓存
 // 官网覆盖不全，bump 后重扫一次补齐。
-export const CACHE_VERSION = 4;
+// v5（0.2.1）：AI 工具强证据探针补齐（Codex 扩展/独立安装器、shim 目录、
+// npm 多根、winget 便携包），旧缓存可能把已安装误判「仅配置残留」，
+// bump 后升级首次启动自动重检一次。
+export const CACHE_VERSION = 5;
 export const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 小时
 
 export interface CacheEnvelope<T> {

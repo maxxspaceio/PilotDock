@@ -3,7 +3,7 @@
 你的系统驾驶舱：已安装程序、开发环境、AI 工具、Skills、环境变量，一切尽在掌握。
 Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 
-## 功能（v0.2.0）
+## 功能（v0.2.1）
 
 ### 已安装程序
 - 注册表枚举 HKLM / HKCU 的 Uninstall 键 + WOW6432Node，并经 Get-AppxPackage 枚举 Store/UWP 应用（框架包过滤、系统签名包默认隐藏）：名称、版本、发布者、安装日期、预估大小、安装位置、卸载命令、图标路径、官网 URL；去重；系统组件/更新包默认隐藏，可在设置中显示。
@@ -22,8 +22,9 @@ Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 - 部署环境/中间件（v0.1.9，开发环境页内分区）：MySQL、PostgreSQL、Redis、MongoDB、Nginx、Tomcat、Docker Desktop、RabbitMQ、Elasticsearch 九个中间件的安装/服务/端口检测（注册表+常见目录+命令版本+Windows 服务+默认端口监听多路交叉，端口标注占用进程），卡片徽标区分运行中/已安装未运行/未安装；检测结果落盘缓存、手动刷新服务状态。一键安装走核实过的 winget 包（`Oracle.MySQL`、`PostgreSQL.PostgreSQL`、`Redis.Redis` 为微软旧版 3.0.504 并标注、`MongoDB.Server`、`freenginx.nginx` 社区包并标注、`Docker.DockerDesktop`、`RabbitMQ.RabbitMQ` 需先装 Erlang、`Elastic.Elasticsearch`；Tomcat 无可靠 winget 包只给官网下载），确认后后台队列执行、装完复检，注意事项（Docker 需 WSL2/重启、MySQL 初始化等）安装前明示。服务启动/停止/重启（白名单校验+参数数组，权限不足提示管理员重启）；Docker 显示引擎状态。详情抽屉三页签（概览/配置/目录与日志）：定位 my.ini、postgresql.conf、redis.conf、mongod.cfg、nginx.conf、server.xml、daemon.json 等配置文件并只读展示关键项（端口/数据目录/绑定地址等，密码类脱敏），可打开配置文件/目录、复制路径；配置编辑本轮不开放。
 - 一键安装：经 winget 官方包 ID（`EclipseAdoptium.Temurin.21.JDK`、`Python.Python.3.13`、`OpenJS.NodeJS.LTS`、`GoLang.Go`、`Rustlang.Rustup`、`Microsoft.DotNet.SDK.9`、`Git.Git`），仅内置清单可装，用户点击才执行，展示输出，装完自动复检。winget 不可用时明确提示。
 
-### AI 工具（v0.2.0）
-- 22 个主流 AI 编程工具清单：IDE 类 Cursor、Windsurf、Trae、VS Code（含 Copilot）、Zed、JetBrains 系、CodeBuddy/WorkBuddy、豆包 MarsCode、通义灵码/Qoder CN、Antigravity；CLI 类 Claude Code、Codex、Gemini CLI、Qwen Code、Kimi Code CLI、OpenCode、Copilot CLI、Aider；插件类 Continue、Cline、Roo Code。多路检测：注册表已安装程序、PATH 命令+版本、npm 全局包、VS Code 扩展、配置目录；只有配置目录存在标注「仅配置残留」，未安装给核实过的官网/npm/winget 安装引导。卡片显示类型、版本、安装路径、配置+记忆+缓存总占用（估算、嵌套去重）、Skills 数、运行中状态；结果落盘缓存、手动刷新。
+### AI 工具（v0.2.0，残留清理 v0.2.1）
+- 22 个主流 AI 编程工具清单：IDE 类 Cursor、Windsurf、Trae、VS Code（含 Copilot）、Zed、JetBrains 系、CodeBuddy/WorkBuddy、豆包 MarsCode、通义灵码/Qoder CN、Antigravity；CLI 类 Claude Code、Codex、Gemini CLI、Qwen Code、Kimi Code CLI、OpenCode、Copilot CLI、Aider；插件类 Continue、Cline、Roo Code。多路检测：注册表/Store 已安装程序、PATH 命令+版本、常见 shim 目录探针（Roaming/npm、WinGet Links、volta、scoop、pnpm、bun、.local/bin，PATH 未含也不漏）、精确 bin 探针（如 Codex 官方独立安装器 %LOCALAPPDATA%\Programs\OpenAI\Codex\bin）、npm 全局包多根（默认 Roaming/bun/`npm root -g` 实查）、VS Code 扩展（如 Codex 的 openai.chatgpt）、安装目录/winget 便携包目录、配置目录；任一强证据命中即「已安装」，只有配置目录存在标注「仅配置残留」，残留若 14 天内仍有改动标注「近期仍有活动，可能仍在使用」，未安装给核实过的官网/npm/winget 安装引导。卡片显示类型、版本、安装路径、配置+记忆+缓存总占用（估算、嵌套去重）、Skills 数、运行中状态；结果落盘缓存、手动刷新。
+- 残留清理（v0.2.1）：「仅配置残留」卡片/详情抽屉有「清理残留」入口，状态筛选切到残留或勾选后出现批量清理工具栏（多选批量）。清理预览逐项列明配置/记忆/沙箱/临时/skills/md 路径、每项大小与文件数、总占用，逐项可勾选（父目录勾选锁定子项；共享目录如 ~/.agents/skills、~/.copilot/skills 默认不勾并显著警告；skills/记忆/md 含用户数据警告「删除后重装也无法恢复」；链接只删链接不删源并区分标注）；可选清理前导出备份 zip 到「文档/PilotDock残留备份」（含 manifest 清单，备份失败中止清理）。执行前复检：仍已安装（强证据）或运行中一律拒绝；只允许清理白名单内该工具已知路径（主目录内+黑名单双重校验）；全部移入回收站不做永久删除，后台队列执行、逐项结果报告、写历史日志，完成后自动重检。已安装工具不提供此入口，卸载走已安装程序页。
 - 详情抽屉四页签：概览（状态/版本/检测依据/总占用）；配置与记忆（全局配置目录与关键配置文件、memory 目录、沙箱/检查点路径、md 配置文件 CLAUDE.md/AGENTS.md/GEMINI.md/QWEN.md/CODEBUDDY.md/rules 清单，路径+大小+文件数+修改时间，可打开/复制/只读预览，API key/token 脱敏、凭据类文件拒绝预览）；临时与缓存（temp/cache/logs 路径与占用，「清理临时文件」逐项确认列明路径大小，默认移入回收站，工具运行中提示先关闭，配置/记忆永不清理）；Skills（该工具已装技能，与 Skills 页互相跳转）。路径核实不到的（WorkBuddy 桌面版、Trae Skills 目录等）在界面明说，只展示真实存在的路径。
 
 ### Skills 管理（v0.2.0）
