@@ -389,3 +389,71 @@ describe("包管理校验（pip/npm）", () => {
   });
 
 });
+
+describe("Skills 管理（v0.2.0）", () => {
+  const skill = (name: string, toolKeys: string[], desc = "") => ({
+    name, description: desc, version: "", valid: true, error: "",
+    source: { kind: "local", label: "本地 / 未知来源", source: "", git_ref: "", subdir: "", commit: "", installed_at: "", updated_at: "" },
+    locations: [], tool_keys: toolKeys,
+    linked_same_source: false, copies_inconsistent: false, system_only: false,
+  });
+  it("按工具筛选与搜索", async () => {
+    const { filterSkills } = await import("./lib");
+    const skills = [skill("pdf", ["claude", "agents"], "PDF 工具"), skill("web", ["cursor"], "搜索")];
+    expect(filterSkills(skills, "", "cursor")).toHaveLength(1);
+    expect(filterSkills(skills, "pdf", "all")).toHaveLength(1);
+    expect(filterSkills(skills, "通用", "all")).toHaveLength(1);
+    expect(filterSkills(skills, "", "all")).toHaveLength(2);
+  });
+  it("更新状态徽标单义文案", async () => {
+    const { skillUpdateBadge } = await import("./lib");
+    const base = { name: "x", current: "", latest: "", source_label: "", detail: "", checked_at: "" };
+    expect(skillUpdateBadge(undefined).label).toBe("未检测");
+    expect(skillUpdateBadge({ ...base, status: "update" }).label).toBe("有更新");
+    expect(skillUpdateBadge({ ...base, status: "latest" }).label).toBe("已最新");
+    expect(skillUpdateBadge({ ...base, status: "unknown" }).label).toBe("无法检测");
+    expect(skillUpdateBadge({ ...base, status: "error" }).label).toBe("检测失败");
+  });
+  it("GitHub 来源校验", async () => {
+    const { validateGithubSource } = await import("./lib");
+    expect(validateGithubSource("anthropics/skills")).toBeNull();
+    expect(validateGithubSource("https://github.com/anthropics/skills")).toBeNull();
+    expect(validateGithubSource("git@github.com:a/b")).toContain("https");
+    expect(validateGithubSource("onlyowner")).not.toBeNull();
+    expect(validateGithubSource("a b/c")).not.toBeNull();
+  });
+  it("删除摘要区分链接/副本/内置", async () => {
+    const { skillDeleteSummary } = await import("./lib");
+    const s = {
+      ...skill("pdf", ["claude"]),
+      locations: [
+        { path: "C:\\a\\pdf", owner_key: "claude", owner_label: "Claude Code", tool_keys: ["claude"], kind: "link", link_target: "C:\\store\\pdf", hash: "", deletable: true, note: "" },
+        { path: "C:\\b\\pdf", owner_key: "cursor", owner_label: "Cursor", tool_keys: ["cursor"], kind: "copy", link_target: "", hash: "", deletable: true, note: "" },
+        { path: "C:\\c\\pdf", owner_key: "codex", owner_label: "Codex", tool_keys: ["codex"], kind: "system", link_target: "", hash: "", deletable: false, note: "" },
+      ],
+    };
+    const lines = skillDeleteSummary(s, ["C:\\a\\pdf", "C:\\b\\pdf", "C:\\c\\pdf"]);
+    expect(lines[0]).toContain("删除链接");
+    expect(lines[1]).toContain("回收站");
+    expect(lines[2]).toContain("不可删");
+  });
+});
+
+describe("AI 工具（v0.2.0）", () => {
+  const tool = (key: string, kind: string, status: string) => ({
+    key, label: key, kind, vendor: "厂商", status, version: "", install_path: "",
+    detect_detail: [], total_size_bytes: 0, size_estimated: false,
+    skills_key: "", skills_count: 0, official_url: "", install_hint: "", note: "",
+    running: false,
+  });
+  it("状态徽标与筛选", async () => {
+    const { aiToolBadge, filterAiTools } = await import("./lib");
+    expect(aiToolBadge(tool("cursor", "IDE", "installed")).label).toBe("已安装");
+    expect(aiToolBadge(tool("trae", "IDE", "config_only")).label).toBe("仅配置残留");
+    expect(aiToolBadge(tool("zed", "IDE", "missing")).label).toBe("未安装");
+    const tools = [tool("cursor", "IDE", "installed"), tool("qwen", "CLI", "installed"), tool("zed", "IDE", "missing")];
+    expect(filterAiTools(tools, "", "IDE", false)).toHaveLength(2);
+    expect(filterAiTools(tools, "", "全部", true)).toHaveLength(2);
+    expect(filterAiTools(tools, "qwen", "全部", false)).toHaveLength(1);
+  });
+});

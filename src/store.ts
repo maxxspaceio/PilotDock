@@ -3,8 +3,8 @@
  * 切页不卸载数据；写操作只失效相关切片。
  */
 import { CachedSlice, type PersistAdapter } from "./cache";
-import type { AppMetaMap, AssocPath, EnvVar, InstalledApp, MiddlewareInfo, PathEntry, RuntimeDetail, RuntimeInfo, SystemComponents, WingetUpgrade } from "./lib";
-import { DEMO_APPS, DEMO_ENV, DEMO_HISTORY, DEMO_MIDDLEWARE, DEMO_RUNTIMES, DEMO_UPGRADES, demoAssoc, demoComponents } from "./demo";
+import type { AiToolsScan, AppMetaMap, AssocPath, EnvVar, InstalledApp, MiddlewareInfo, PathEntry, RuntimeDetail, RuntimeInfo, SkillUpdateInfo, SkillsScan, SystemComponents, WingetUpgrade } from "./lib";
+import { DEMO_AI_TOOLS, DEMO_APPS, DEMO_ENV, DEMO_HISTORY, DEMO_MIDDLEWARE, DEMO_RUNTIMES, DEMO_SKILLS, DEMO_SKILL_UPDATES, DEMO_UPGRADES, demoAssoc, demoComponents } from "./demo";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -217,5 +217,47 @@ export function invalidateAfterInstall() {
 export function invalidateAfterEnvChange() {
   envVarsSlice.invalidate();
   pathHealthSlice.invalidate();
+  historySlice.invalidate();
+}
+
+/** Skills 扫描：落盘缓存切页秒开，手动「重新扫描」刷新；写操作后失效局部刷新 */
+export const skillsSlice = new CachedSlice<SkillsScan>({
+  key: "skills",
+  stage: "正在扫描各工具 Skills 目录…",
+  persist,
+  loader: async () => {
+    if (!isTauri) { await demoDelay(); return DEMO_SKILLS; }
+    return invoke<SkillsScan>("scan_skills");
+  },
+});
+
+/** Skills 更新检查：手动触发（联网 ls-remote/浅克隆），结果落盘 */
+export const skillUpdatesSlice = new CachedSlice<SkillUpdateInfo[]>({
+  key: "skills-updates",
+  stage: "正在检查技能更新（远程 commit / 内容指纹比对）…",
+  persist,
+  autoLoad: false,
+  loader: async () => {
+    if (!isTauri) { await demoDelay(); return DEMO_SKILL_UPDATES; }
+    return invoke<SkillUpdateInfo[]>("check_skill_updates");
+  },
+});
+
+/** AI 工具检测：落盘缓存，手动刷新；占用统计估算 */
+export const aiToolsSlice = new CachedSlice<AiToolsScan>({
+  key: "ai-tools",
+  stage: "正在检测 AI 工具（注册表/命令/npm/扩展/配置目录）…",
+  persist,
+  loader: async () => {
+    if (!isTauri) { await demoDelay(); return DEMO_AI_TOOLS; }
+    return invoke<AiToolsScan>("scan_ai_tools");
+  },
+});
+
+/** Skills 写操作后：失效技能列表与更新状态、AI 工具计数与历史 */
+export function invalidateAfterSkillChange() {
+  skillsSlice.invalidate();
+  skillUpdatesSlice.invalidate();
+  aiToolsSlice.invalidate();
   historySlice.invalidate();
 }

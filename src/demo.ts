@@ -287,3 +287,105 @@ export const DEMO_MIDDLEWARE_DETAILS: Record<string, MiddlewareDetail> = {
     notes: ["配置为只读可视化：敏感项已脱敏；修改配置请打开配置文件编辑，改后通常需重启服务。"],
   },
 };
+
+// ---------- Skills / AI 工具演示数据（v0.2.0） ----------
+import type { AiToolDetail, AiToolsScan, SkillUpdateInfo, SkillsScan } from "./lib";
+
+const H = "C:\\Users\\Maxx";
+export const DEMO_SKILLS: SkillsScan = {
+  checked_at: "演示扫描",
+  notes: [
+    "通用目录 ~/.agents/skills 被 Codex / Cursor / Copilot / Qwen Code 共同读取：徽标为推导，计数只归「通用」，不重复计数。",
+    "链接分发的技能真实文件存放在 PilotDock 数据目录 skills-store，更新一处多工具生效；副本为各工具目录下的真实拷贝。",
+  ],
+  tools: [
+    { key: "claude", label: "Claude Code", detected: true, detect_detail: "配置目录 ~/.claude；命令 claude", install_dir: `${H}\\.claude\\skills`, install_dir_exists: true, own_count: 1, shared_count: 0, note: "" },
+    { key: "codex", label: "Codex", detected: true, detect_detail: "配置目录 ~/.codex；命令 codex", install_dir: `${H}\\.agents\\skills`, install_dir_exists: true, own_count: 1, shared_count: 1, note: "现行目录为通用 ~/.agents/skills；~/.codex/skills 为旧路径，其中 .system 为内置技能，只读不可删。" },
+    { key: "cursor", label: "Cursor", detected: true, detect_detail: "配置目录 ~/.cursor", install_dir: `${H}\\.cursor\\skills`, install_dir_exists: true, own_count: 1, shared_count: 1, note: "另读取通用 ~/.agents/skills。" },
+    { key: "gemini", label: "Gemini CLI", detected: false, detect_detail: "未检测到", install_dir: `${H}\\.gemini\\skills`, install_dir_exists: false, own_count: 0, shared_count: 0, note: "" },
+    { key: "copilot", label: "Copilot", detected: false, detect_detail: "未检测到", install_dir: `${H}\\.copilot\\skills`, install_dir_exists: false, own_count: 0, shared_count: 1, note: "另读取通用 ~/.agents/skills。" },
+    { key: "windsurf", label: "Windsurf", detected: false, detect_detail: "未检测到", install_dir: `${H}\\.codeium\\windsurf\\skills`, install_dir_exists: false, own_count: 0, shared_count: 0, note: "" },
+    { key: "opencode", label: "OpenCode", detected: true, detect_detail: "命令 opencode", install_dir: `${H}\\.config\\opencode\\skills`, install_dir_exists: false, own_count: 0, shared_count: 0, note: "文档目录为 ~/.config/opencode/skills，另有 ~/.opencode/skills 说法，双扫；安装写入前者。" },
+    { key: "antigravity", label: "Antigravity", detected: false, detect_detail: "未检测到", install_dir: `${H}\\.gemini\\antigravity\\skills`, install_dir_exists: false, own_count: 0, shared_count: 0, note: "" },
+    { key: "qwen", label: "Qwen Code", detected: true, detect_detail: "配置目录 ~/.qwen；命令 qwen", install_dir: `${H}\\.qwen\\skills`, install_dir_exists: true, own_count: 1, shared_count: 1, note: "另读取通用 ~/.agents/skills。" },
+    { key: "codebuddy", label: "CodeBuddy / WorkBuddy", detected: true, detect_detail: "配置目录 ~/.codebuddy", install_dir: `${H}\\.codebuddy\\skills`, install_dir_exists: true, own_count: 0, shared_count: 0, note: "腾讯 CodeBuddy CLI 配置目录 ~/.codebuddy（含 skills/）。" },
+    { key: "agents", label: "通用 (.agents)", detected: true, detect_detail: "配置目录 ~/.agents", install_dir: `${H}\\.agents\\skills`, install_dir_exists: true, own_count: 1, shared_count: 0, note: "多工具共同读取的通用目录；装到这里 Codex / Cursor / Copilot / Qwen Code 均可见。徽标为推导，不重复计数。" },
+  ],
+  skills: [
+    {
+      name: "pdf-tools", description: "处理 PDF：提取文本、合并拆分、填写表单", version: "1.2.0",
+      valid: true, error: "",
+      source: { kind: "manifest", label: "PilotDock 安装 · anthropics/skills", source: "anthropics/skills", git_ref: "", subdir: "skills/pdf", commit: "a1b2c3d4e5f6", installed_at: "2026-12-10 10:00:00", updated_at: "2026-12-10 10:00:00" },
+      locations: [
+        { path: `${H}\\.claude\\skills\\pdf-tools`, owner_key: "claude", owner_label: "Claude Code", tool_keys: ["claude"], kind: "link", link_target: `${H}\\AppData\\Roaming\\PilotDock\\skills-store\\pdf-tools`, hash: "aa11bb22cc33dd44", deletable: true, note: "链接：删除只删链接，不动目标目录" },
+        { path: `${H}\\.agents\\skills\\pdf-tools`, owner_key: "agents", owner_label: "通用 (.agents)", tool_keys: ["agents", "codex", "cursor", "copilot", "qwen"], kind: "link", link_target: `${H}\\AppData\\Roaming\\PilotDock\\skills-store\\pdf-tools`, hash: "aa11bb22cc33dd44", deletable: true, note: "链接：删除只删链接，不动目标目录" },
+      ],
+      tool_keys: ["claude", "codex", "cursor", "copilot", "qwen", "agents"],
+      linked_same_source: true, copies_inconsistent: false, system_only: false,
+    },
+    {
+      name: "web-search", description: "联网搜索并总结来源", version: "",
+      valid: true, error: "",
+      source: { kind: "lock", label: "skills CLI · vercel-labs/agent-skills", source: "vercel-labs/agent-skills", git_ref: "main", subdir: "skills/web-search", commit: "", installed_at: "2026-12-01 09:00:00", updated_at: "" },
+      locations: [
+        { path: `${H}\\.cursor\\skills\\web-search`, owner_key: "cursor", owner_label: "Cursor", tool_keys: ["cursor"], kind: "copy", link_target: "", hash: "1111222233334444", deletable: true, note: "" },
+        { path: `${H}\\.qwen\\skills\\web-search`, owner_key: "qwen", owner_label: "Qwen Code", tool_keys: ["qwen"], kind: "copy", link_target: "", hash: "9999888877776666", deletable: true, note: "" },
+      ],
+      tool_keys: ["cursor", "qwen"],
+      linked_same_source: false, copies_inconsistent: true, system_only: false,
+    },
+    {
+      name: "builtin-helper", description: "Codex 内置技能示例", version: "",
+      valid: true, error: "",
+      source: { kind: "local", label: "本地 / 未知来源", source: "", git_ref: "", subdir: "", commit: "", installed_at: "", updated_at: "" },
+      locations: [
+        { path: `${H}\\.codex\\skills\\.system\\builtin-helper`, owner_key: "codex", owner_label: "Codex", tool_keys: ["codex"], kind: "system", link_target: "", hash: "5555666677778888", deletable: false, note: "Codex 内置技能（.system），只读不可删" },
+      ],
+      tool_keys: ["codex"],
+      linked_same_source: false, copies_inconsistent: false, system_only: true,
+    },
+  ],
+};
+
+export const DEMO_SKILL_UPDATES: SkillUpdateInfo[] = [
+  { name: "pdf-tools", status: "update", current: "a1b2c3d", latest: "f6e5d4c", source_label: "PilotDock 安装 · anthropics/skills", detail: "远程有新 commit，可一键更新", checked_at: "演示检测" },
+  { name: "web-search", status: "latest", current: "指纹 11112222", latest: "c0ffee1 · 指纹 11112222", source_label: "skills CLI · vercel-labs/agent-skills", detail: "与远程内容一致", checked_at: "演示检测" },
+];
+
+const aiTool = (p: Partial<AiToolsScan["tools"][number]> & { key: string; label: string }) => ({
+  kind: "CLI", vendor: "", status: "missing", version: "", install_path: "",
+  detect_detail: [] as string[], total_size_bytes: 0, size_estimated: false,
+  skills_key: "", skills_count: 0, official_url: "", install_hint: "", note: "",
+  running: false, ...p,
+});
+export const DEMO_AI_TOOLS: AiToolsScan = {
+  checked_at: "演示扫描",
+  tools: [
+    aiTool({ key: "cursor", label: "Cursor", kind: "IDE", vendor: "Anysphere", status: "installed", version: "2.1.0", install_path: `${H}\\AppData\\Local\\Programs\\cursor`, detect_detail: ["已安装程序「Cursor」", "配置目录 ~/.cursor"], total_size_bytes: 2_400_000_000, skills_key: "cursor", skills_count: 2, official_url: "https://cursor.com", running: true }),
+    aiTool({ key: "qwen", label: "Qwen Code", kind: "CLI", vendor: "阿里巴巴 Qwen", status: "installed", version: "0.9.1", install_path: `${H}\\AppData\\Roaming\\npm\\node_modules\\@qwen-code\\qwen-code`, detect_detail: ["命令 qwen", "npm 全局包 @qwen-code/qwen-code", "配置目录 ~/.qwen"], total_size_bytes: 180_000_000, skills_key: "qwen", skills_count: 2, official_url: "https://github.com/QwenLM/qwen-code", install_hint: "npm install -g @qwen-code/qwen-code" }),
+    aiTool({ key: "codebuddy", label: "CodeBuddy / WorkBuddy Code", kind: "IDE+CLI", vendor: "腾讯云", status: "installed", version: "1.5.0", install_path: `${H}\\AppData\\Local\\Programs\\CodeBuddy`, detect_detail: ["已安装程序「CodeBuddy CN」", "配置目录 ~/.codebuddy"], total_size_bytes: 640_000_000, skills_key: "codebuddy", skills_count: 0, official_url: "https://www.codebuddy.cn" }),
+    aiTool({ key: "workbuddy", label: "WorkBuddy（桌面智能体）", kind: "IDE", vendor: "腾讯云", status: "installed", version: "3.2.0", install_path: `${H}\\AppData\\Local\\Programs\\WorkBuddy`, detect_detail: ["已安装程序「WorkBuddy」"], total_size_bytes: 320_000_000, official_url: "https://www.codebuddy.cn", note: "配置/数据路径未找到官方文档核实，以下为候选探测路径，存在才展示；请以真机实际目录为准。" }),
+    aiTool({ key: "claude", label: "Claude Code", kind: "CLI", vendor: "Anthropic", status: "installed", version: "2.1.5", detect_detail: ["命令 claude", "配置目录 ~/.claude"], total_size_bytes: 460_000_000, skills_key: "claude", skills_count: 1 }),
+    aiTool({ key: "codex", label: "Codex", kind: "CLI", vendor: "OpenAI", status: "installed", version: "0.5.1", detect_detail: ["命令 codex", "配置目录 ~/.codex"], total_size_bytes: 210_000_000, skills_key: "codex", skills_count: 2 }),
+    aiTool({ key: "trae", label: "Trae", kind: "IDE", vendor: "字节跳动", status: "config_only", detect_detail: ["配置目录 ~/AppData/Roaming/Trae CN"], total_size_bytes: 900_000_000, note: "国际版配置 %APPDATA%\\Trae、国内版 %APPDATA%\\Trae CN；Skills 目录说法来自社区帖，未官方核实，仅探测展示。" }),
+    aiTool({ key: "windsurf", label: "Windsurf", kind: "IDE", vendor: "Codeium / Cognition", status: "missing", official_url: "https://windsurf.com", install_hint: "官网下载安装包", skills_key: "windsurf" }),
+    aiTool({ key: "gemini", label: "Gemini CLI", kind: "CLI", vendor: "Google", status: "missing", install_hint: "npm install -g @google/gemini-cli", skills_key: "gemini" }),
+  ],
+};
+
+export const DEMO_AI_TOOL_DETAILS: Record<string, AiToolDetail> = {
+  qwen: {
+    key: "qwen", label: "Qwen Code", checked_at: "演示检测", running: false,
+    process_names: ["qwen.exe"], total_size_bytes: 180_000_000,
+    note: "配置 ~/.qwen（官方文档核实）；自动记忆 ~/.qwen/projects/<项目>/memory；沙箱可选 Docker/Podman。",
+    items: [
+      { kind: "config", label: "全局配置目录 ~/.qwen", path: `${H}\\.qwen`, exists: true, is_dir: true, size_bytes: 180_000_000, file_count: 1240, size_estimated: false, modified: "2026-12-18 09:30", cleanable: false },
+      { kind: "config", label: "用户设置 settings.json", path: `${H}\\.qwen\\settings.json`, exists: true, is_dir: false, size_bytes: 2048, file_count: 1, size_estimated: false, modified: "2026-12-17 21:04", cleanable: false },
+      { kind: "memory", label: "项目自动记忆 projects", path: `${H}\\.qwen\\projects`, exists: true, is_dir: true, size_bytes: 96_000_000, file_count: 860, size_estimated: false, modified: "2026-12-18 09:28", cleanable: false },
+      { kind: "temp", label: "临时 tmp", path: `${H}\\.qwen\\tmp`, exists: true, is_dir: true, size_bytes: 54_000_000, file_count: 320, size_estimated: false, modified: "2026-12-18 09:20", cleanable: true },
+      { kind: "temp", label: "日志 logs", path: `${H}\\.qwen\\logs`, exists: true, is_dir: true, size_bytes: 12_000_000, file_count: 45, size_estimated: false, modified: "2026-12-18 09:31", cleanable: true },
+      { kind: "md", label: "全局 QWEN.md", path: `${H}\\.qwen\\QWEN.md`, exists: true, is_dir: false, size_bytes: 1536, file_count: 1, size_estimated: false, modified: "2026-12-15 20:11", cleanable: false },
+      { kind: "skills", label: "Skills 目录", path: `${H}\\.qwen\\skills`, exists: true, is_dir: true, size_bytes: 2_000_000, file_count: 30, size_estimated: false, modified: "2026-12-16 18:02", cleanable: false },
+    ],
+  },
+};

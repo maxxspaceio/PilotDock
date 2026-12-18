@@ -602,3 +602,151 @@ export function middlewarePortLabel(m: MiddlewareInfo): string {
     ? `${m.port} 监听中${m.port_process ? `（${m.port_process}）` : ""}`
     : `${m.port} 未监听`;
 }
+
+// ---------- Skills 管理（v0.2.0） ----------
+export interface SkillToolInfo {
+  key: string; label: string; detected: boolean; detect_detail: string;
+  install_dir: string; install_dir_exists: boolean;
+  own_count: number; shared_count: number; note: string;
+}
+export interface SkillLocation {
+  path: string; owner_key: string; owner_label: string; tool_keys: string[];
+  kind: "link" | "copy" | "system" | string; link_target: string;
+  hash: string; deletable: boolean; note: string;
+}
+export interface SkillSource {
+  kind: "manifest" | "lock" | "git" | "local" | string; label: string;
+  source: string; git_ref: string; subdir: string; commit: string;
+  installed_at: string; updated_at: string;
+}
+export interface SkillAggregate {
+  name: string; description: string; version: string;
+  valid: boolean; error: string; source: SkillSource;
+  locations: SkillLocation[]; tool_keys: string[];
+  linked_same_source: boolean; copies_inconsistent: boolean; system_only: boolean;
+}
+export interface SkillsScan {
+  checked_at: string; tools: SkillToolInfo[]; skills: SkillAggregate[]; notes: string[];
+}
+export interface SkillUpdateInfo {
+  name: string; status: "update" | "latest" | "unknown" | "error" | string;
+  current: string; latest: string; source_label: string; detail: string; checked_at: string;
+}
+export interface SkillCandidate {
+  name: string; description: string; version: string; subdir: string;
+  valid: boolean; error: string;
+}
+export interface SkillInstallPreview {
+  preview_id: string; source_kind: string; source_label: string; commit: string;
+  candidates: SkillCandidate[]; conflicts: Record<string, string[]>;
+}
+
+/** 工具键 → 展示名（与后端注册表一致；未知键原样显示） */
+export const SKILL_TOOL_LABELS: Record<string, string> = {
+  claude: "Claude Code", codex: "Codex", cursor: "Cursor", gemini: "Gemini CLI",
+  copilot: "Copilot", windsurf: "Windsurf", opencode: "OpenCode",
+  antigravity: "Antigravity", qwen: "Qwen Code",
+  codebuddy: "CodeBuddy / WorkBuddy", agents: "通用 (.agents)",
+};
+export function skillToolLabel(key: string): string {
+  return SKILL_TOOL_LABELS[key] || key;
+}
+
+/** 更新状态徽标：单义短文案，固定宽度对齐（有更新/已最新/无法检测/检测失败/未检测） */
+export function skillUpdateBadge(
+  info: SkillUpdateInfo | undefined,
+): { label: string; tone: "amber" | "green" | "gray" | "red" } {
+  if (!info) return { label: "未检测", tone: "gray" };
+  switch (info.status) {
+    case "update": return { label: "有更新", tone: "amber" };
+    case "latest": return { label: "已最新", tone: "green" };
+    case "error": return { label: "检测失败", tone: "red" };
+    default: return { label: "无法检测", tone: "gray" };
+  }
+}
+
+export function filterSkills(
+  skills: SkillAggregate[], query: string, toolKey: string,
+): SkillAggregate[] {
+  const q = query.trim().toLowerCase();
+  return skills.filter((s) => {
+    if (toolKey !== "all" && !s.tool_keys.includes(toolKey)) return false;
+    if (!q) return true;
+    const hay = `${s.name} ${s.description} ${s.source.label} ${s.tool_keys.map(skillToolLabel).join(" ")}`.toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+/** GitHub 来源输入即时校验（与后端一致，后端再校验）：owner/repo 或 https 链接 */
+export function validateGithubSource(raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return "请输入 GitHub 仓库（owner/repo）或 https 链接";
+  if (/\s/.test(s)) return "不能含空格";
+  if (s.startsWith("https://")) {
+    if (s.includes("@")) return "链接不能带账号密码凭据";
+    return null;
+  }
+  if (s.includes("://") || s.startsWith("git@")) return "仅支持 owner/repo 或 https:// 链接";
+  const parts = s.replace(/\.git$/, "").split("/");
+  if (parts.length !== 2 || parts.some((p) => !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(p))) {
+    return "格式应为 owner/repo（如 vercel-labs/agent-skills）";
+  }
+  return null;
+}
+
+/** 删除确认文案要点：链接只删链接、副本进回收站、.system 不可删 */
+export function skillDeleteSummary(skill: SkillAggregate, paths: string[]): string[] {
+  const lines: string[] = [];
+  for (const loc of skill.locations.filter((l) => paths.includes(l.path))) {
+    if (loc.kind === "system") lines.push(`内置不可删：${loc.path}`);
+    else if (loc.kind === "link") lines.push(`删除链接（目标不动）：${loc.path} → ${loc.link_target}`);
+    else lines.push(`移入回收站：${loc.path}`);
+  }
+  return lines;
+}
+
+// ---------- AI 工具（v0.2.0） ----------
+export interface AiToolInfo {
+  key: string; label: string; kind: string; vendor: string;
+  status: "installed" | "config_only" | "missing" | string;
+  version: string; install_path: string; detect_detail: string[];
+  total_size_bytes: number; size_estimated: boolean;
+  skills_key: string; skills_count: number;
+  official_url: string; install_hint: string; note: string; running: boolean;
+}
+export interface AiToolsScan { checked_at: string; tools: AiToolInfo[] }
+export interface AiPathItem {
+  kind: "config" | "memory" | "sandbox" | "temp" | "md" | "skills" | string;
+  label: string; path: string; exists: boolean; is_dir: boolean;
+  size_bytes: number; file_count: number; size_estimated: boolean;
+  modified: string; cleanable: boolean;
+}
+export interface AiToolDetail {
+  key: string; label: string; checked_at: string; running: boolean;
+  process_names: string[]; items: AiPathItem[]; total_size_bytes: number; note: string;
+}
+
+export function aiToolBadge(
+  tool: AiToolInfo,
+): { label: string; tone: "green" | "amber" | "gray"; dot: "green" | "gray" } {
+  if (tool.status === "installed") return { label: "已安装", tone: "green", dot: "green" };
+  if (tool.status === "config_only") return { label: "仅配置残留", tone: "amber", dot: "gray" };
+  return { label: "未安装", tone: "gray", dot: "gray" };
+}
+
+export function filterAiTools(
+  tools: AiToolInfo[], query: string, kind: string, onlyInstalled: boolean,
+): AiToolInfo[] {
+  const q = query.trim().toLowerCase();
+  return tools.filter((t) => {
+    if (onlyInstalled && t.status === "missing") return false;
+    if (kind !== "全部" && !t.kind.includes(kind)) return false;
+    if (q && !`${t.label} ${t.vendor} ${t.kind}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+export const AI_PATH_KIND_LABELS: Record<string, string> = {
+  config: "配置", memory: "记忆", sandbox: "沙箱", temp: "临时与缓存",
+  md: "md 配置文件", skills: "Skills",
+};

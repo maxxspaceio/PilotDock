@@ -25,70 +25,13 @@ import {
   invalidateAfterInstall, invalidateAfterUninstall, invoke, isTauri, latestSlice,
   middlewareSlice, pathHealthSlice, runtimeDetailsSlice, runtimesSlice, upgradesSlice,
 } from "./store";
+import { AiToolsPage } from "./AiToolsPage";
+import { SkillsPage, type SkillsNav } from "./SkillsPage";
+import {
+  Badge, ConfirmDialog, Spinner, btnGhost, btnPrimary, inputCls,
+  useDebounced, useEscape, useSearchShortcut, useSlice, useTasks,
+} from "./ui";
 
-/** 订阅缓存切片：切页回来直接拿到上次数据，不重扫 */
-function useSlice<T>(slice: CachedSlice<T>) {
-  const state = useSyncExternalStore(slice.subscribe, slice.getSnapshot);
-  useEffect(() => { void slice.ensure().catch(() => {}); }, [slice]);
-  return state;
-}
-
-/** 后台任务队列快照：升级/安装等长操作后台串行执行，界面不锁死 */
-function useTasks() {
-  return useSyncExternalStore(taskQueue.subscribe, taskQueue.getSnapshot);
-}
-
-/** 搜索防抖：输入即时响应，过滤计算等 120ms，避免每次按键重算大列表 */
-function useDebounced(value: string, ms = 120): string {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    const t = window.setTimeout(() => setDebounced(value), ms);
-    return () => window.clearTimeout(t);
-  }, [value, ms]);
-  return debounced;
-}
-
-/**
- * Esc 只关闭最上层浮层：全局栈，后打开的在栈顶。
- * 旧实现每个浮层各注册监听，抽屉上开卸载对话框时按 Esc 会两个一起关。
- */
-const escapeStack: (() => void)[] = [];
-function useEscape(onClose: () => void, enabled = true) {
-  const ref = useRef(onClose);
-  ref.current = onClose;
-  useEffect(() => {
-    if (!enabled) return;
-    const entry = () => ref.current();
-    escapeStack.push(entry);
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && escapeStack[escapeStack.length - 1] === entry) {
-        e.preventDefault();
-        entry();
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => {
-      window.removeEventListener("keydown", handler);
-      const i = escapeStack.indexOf(entry);
-      if (i >= 0) escapeStack.splice(i, 1);
-    };
-  }, [enabled]);
-}
-
-/** Ctrl+K 聚焦搜索框 */
-function useSearchShortcut(ref: React.RefObject<HTMLInputElement>) {
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        ref.current?.focus();
-        ref.current?.select();
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [ref]);
-}
 
 /** 应用图标：懒加载（进入视口才请求后端提取，磁盘缓存命中秒回），失败回退字母头像 */
 const iconCache = new Map<string, string>();
@@ -127,72 +70,22 @@ function AppIcon({ app, size = 36 }: { app: InstalledApp; size?: number }) {
   );
 }
 
-/** 统一确认对话框（替代 window.confirm，与设计系统一致） */
-function ConfirmDialog({ title, body, confirmLabel, danger, busy: busyFlag, onCancel, onConfirm }: {
-  title: string; body: React.ReactNode; confirmLabel: string; danger?: boolean;
-  busy?: boolean; onCancel: () => void; onConfirm: () => void;
-}) {
-  useEscape(onCancel, !busyFlag);
-  return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/35 p-4"
-      onClick={() => { if (!busyFlag) onCancel(); }}>
-      <div className="modal w-[480px] max-w-full rounded-2xl bg-white p-5 shadow-2xl" role="alertdialog" aria-label={title}
-        onClick={(e) => e.stopPropagation()}>
-        <h2 className="text-[16px] font-bold">{title}</h2>
-        <div className="mt-2 text-[13px] leading-relaxed text-[#434655]">{body}</div>
-        <div className="mt-5 flex gap-2">
-          {/* 危险操作默认聚焦「取消」，防回车误触删除/回滚 */}
-          <button autoFocus={danger} className={btnGhost} onClick={onCancel} disabled={busyFlag}>取消</button>
-          <div className="flex-1" />
-          <button autoFocus={!danger} disabled={busyFlag} onClick={onConfirm}
-            className={danger
-              ? "rounded-lg bg-[#BA1A1A] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#93000A] disabled:opacity-50"
-              : btnPrimary}>
-            {busyFlag ? <><Spinner /> 执行中…</> : confirmLabel}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
 
-function Spinner() {
-  return <span className="spinner" aria-hidden="true" />;
-}
-
-type Page = "overview" | "apps" | "envs" | "vars" | "settings";
+type Page = "overview" | "apps" | "envs" | "aitools" | "skills" | "vars" | "settings";
 interface Settings { use_trash: boolean; confirm_uninstall: boolean; show_system: boolean }
 
 const NAV: { key: Page; label: string; icon: string }[] = [
   { key: "overview", label: "总览", icon: "M12 21a9 9 0 119-9M12 12l4.5-4.5M12 3v3M21 12h-3M5.6 5.6l2.1 2.1" },
   { key: "apps", label: "已安装程序", icon: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" },
   { key: "envs", label: "开发环境", icon: "M4 17l6-6-6-6M12 19h8" },
+  { key: "aitools", label: "AI 工具", icon: "M12 3l1.8 4.6L18 9l-4.2 1.4L12 15l-1.8-4.6L6 9l4.2-1.4L12 3zM19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z" },
+  { key: "skills", label: "Skills 管理", icon: "M12 2l2.4 4.9L20 8l-4 3.9.9 5.6L12 14.9 7.1 17.5 8 11.9 4 8l5.6-1.1L12 2z" },
   { key: "vars", label: "环境变量", icon: "M4 8h10M18 8h2M4 16h4M12 16h8M16 5v6M10 13v6" },
   { key: "settings", label: "系统设置", icon: "M12 15a3 3 0 100-6 3 3 0 000 6zM19 12a7 7 0 00-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 00-2-1.2L14 3h-4l-.5 2.6a7 7 0 00-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 005 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1a7 7 0 002 1.2L10 21h4l.5-2.6a7 7 0 002-1.2l2.4 1 2-3.4-2-1.6c.07-.4.1-.8.1-1.2z" },
 ];
 
 function Icon({ d, size = 18 }: { d: string; size?: number }) {
   return (<svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={d} /></svg>);
-}
-
-function Badge({ tone, dot, className = "", children }: {
-  tone: "green" | "amber" | "red" | "gray" | "blue";
-  dot?: "green" | "gray";
-  className?: string;
-  children: React.ReactNode;
-}) {
-  const cls = {
-    green: "bg-[#DCFCE7] text-[#064E2B]", amber: "bg-[#FEF3C7] text-[#78350F]",
-    red: "bg-[#FFDAD6] text-[#93000A]", gray: "bg-[#E5EEFF] text-[#434655]",
-    blue: "bg-[#185CE5] text-white",
-  }[tone];
-  // nowrap + shrink-0：徽标文字绝不竖排（真机教训：分类徽标被挤成竖排）
-  return (
-    <span className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ${cls} ${className}`}>
-      {dot && <span aria-hidden className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot === "green" ? "bg-[#0E7C47]" : "bg-[#9AA3B2]"}`} />}
-      {children}
-    </span>
-  );
 }
 
 /** 程序版本状态徽标：固定宽度居中，放版本号最前面时对齐成一列（新版本/无更新/未检测/检测失败） */
@@ -285,13 +178,14 @@ function WingetMissingBanner({ toast }: { toast: (m: string) => void }) {
 export default function App() {
   const [page, setPage] = useState<Page>(() => {
     const h = location.hash.replace("#", "").split("&")[0] as Page;
-    return ["overview", "apps", "envs", "vars", "settings"].includes(h) ? h : "overview";
+    return ["overview", "apps", "envs", "aitools", "skills", "vars", "settings"].includes(h) ? h : "overview";
   });
   const [toast, setToast] = useState("");
   const [settings, setSettings] = useState<Settings>({ use_trash: true, confirm_uninstall: true, show_system: false });
   const [maximized, setMaximized] = useState(false);
   // 总览深链：带分类筛选 / 指定应用跳到程序页
   const [appsNav, setAppsNav] = useState<{ category?: string; appId?: string; nonce: number }>({ nonce: 0 });
+  const [skillsNav, setSkillsNav] = useState<SkillsNav>({ nonce: 0 });
   const busyState = useSyncExternalStore(busy.subscribe, busy.getSnapshot);
   const tasks = useTasks();
   const [taskPanelOpen, setTaskPanelOpen] = useState(false);
@@ -416,7 +310,7 @@ export default function App() {
             <img src="/logo.png" alt="PilotDock" className="h-10 w-10 shrink-0 rounded-[10px]" />
             <div className="hidden lg:block">
               <div className="text-[15px] font-bold leading-tight">PilotDock</div>
-              <div className="text-[12px] text-[#434655]">领航台 · v0.1.7</div>
+              <div className="text-[12px] text-[#434655]">领航台 · v0.2.0</div>
             </div>
           </div>
           <nav className="mt-6 flex flex-col gap-1">
@@ -453,6 +347,21 @@ export default function App() {
           {visited.has("envs") && (
             <div className={page === "envs" ? "" : "hidden"}><EnvsPage toast={showToast} /></div>
           )}
+          {visited.has("aitools") && (
+            <div className={page === "aitools" ? "" : "hidden"}>
+              <AiToolsPage toast={showToast} useTrash={settings.use_trash}
+                goSkills={(toolKey) => {
+                  setSkillsNav({ toolKey, nonce: Date.now() });
+                  setPage("skills"); location.hash = "skills";
+                }} />
+            </div>
+          )}
+          {visited.has("skills") && (
+            <div className={page === "skills" ? "" : "hidden"}>
+              <SkillsPage toast={showToast} useTrash={settings.use_trash} nav={skillsNav}
+                goAiTools={() => { setPage("aitools"); location.hash = "aitools"; }} />
+            </div>
+          )}
           {visited.has("vars") && (
             <div className={page === "vars" ? "" : "hidden"}><VarsPage toast={showToast} /></div>
           )}
@@ -474,9 +383,6 @@ export default function App() {
   );
 }
 
-const btnPrimary = "whitespace-nowrap rounded-lg bg-[#185CE5] px-4 py-2 text-[13px] font-semibold text-white hover:bg-[#0045B9] disabled:opacity-50";
-const btnGhost = "whitespace-nowrap rounded-lg border border-[#C3C6D7] bg-white px-4 py-2 text-[13px] font-medium hover:bg-[#EFF4FF] disabled:opacity-50";
-const inputCls = "rounded-lg border border-[#C3C6D7] bg-white px-3 py-2 text-[13px] outline-none focus:border-[#185CE5] focus:ring-2 focus:ring-[#185CE5]/20";
 
 
 // ---------------- 总览（全部聚合已有缓存，零新增全量扫描） ----------------
