@@ -13,6 +13,314 @@ use std::path::{Path, PathBuf};
 
 /// 测试串行锁：全流程测试改 USERPROFILE/HOME/APPDATA 环境变量，
 /// 并行执行会互相污染（CI Windows 上已因此失败），必须串行。
+
+// ---------- 预设 / 标签 / 自定义工具（v0.2.4） ----------
+
+/// 新建或更新预设（id 为空新建；成员去重、校验技能名格式，允许引用未装技能）。
+pub fn save_skill_preset(id: &str, name: &str, members: &[String]) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        return Err("预设名需为 1-40 个字符".into());
+    }
+    let mut clean: Vec<String> = Vec::new();
+    for m in members {
+        validate_skill_name(m)?;
+        if !clean.contains(m) {
+            clean.push(m.clone());
+        }
+    }
+    let app_data = app_data_dir();
+    let mut meta = load_meta(&app_data);
+    if meta.presets.iter().any(|p| p.name == name && p.id != id) {
+        return Err(format!("已有同名预设：{name}"));
+    }
+    if id.is_empty() {
+        let new_id = format!(
+            "preset-{}",
+            chrono::Local::now().format("%Y%m%d%H%M%S%3f")
+        );
+        meta.presets.push(SkillPreset {
+            id: new_id,
+            name: name.to_string(),
+            members: clean.clone(),
+        });
+    } else if let Some(preset) = meta.presets.iter_mut().find(|p| p.id == id) {
+        preset.name = name.to_string();
+        preset.members = clean.clone();
+    } else {
+        return Err("预设不存在（可能已被删除）".into());
+    }
+    save_meta(&app_data, &meta)?;
+    log_history("保存技能预设", &format!("{name}（{} 个技能）", clean.len()));
+    Ok(format!("预设「{name}」已保存（{} 个技能）", clean.len()))
+}
+
+pub fn delete_skill_preset(id: &str) -> Result<String, String> {
+    let app_data = app_data_dir();
+    let mut meta = load_meta(&app_data);
+    let before = meta.presets.len();
+    meta.presets.retain(|p| p.id != id);
+    if meta.presets.len() == before {
+        return Err("预设不存在（可能已被删除）".into());
+    }
+    save_meta(&app_data, &meta)?;
+    log_history("删除技能预设", id);
+    Ok("预设已删除（技能本身不受影响）".into())
+}
+
+/// 对某工具整组启用/停用预设。
+/// 启用：已启用跳过、已禁用位置改名恢复、未装的链接/复制分发；
+/// 停用：该工具自有位置改名 .disabled（不删除）；通用共享目录位置
+/// 无法只对单个工具停用，跳过并说明（需到通用目录整体禁用/删除）。
+pub fn apply_skill_preset(
+    id: &str,
+    tool_key: &str,
+    enable: bool,
+    mode: &str,
+) -> Result<String, String> {
+    if !matches!(mode, "link" | "copy") {
+        return Err(format!("未知分发方式：{mode}"));
+    }
+    let home = home_dir();
+    let app_data = app_data_dir();
+    let meta = load_meta(&app_data);
+    let preset = meta
+        .presets
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+        .ok_or("预设不存在（可能已被删除）")?;
+    let resolved = resolved_tools(&home, &app_data);
+    let tool = resolved
+        .iter()
+        .find(|t| t.key == tool_key)
+        .ok_or_else(|| format!("未知工具：{tool_key}"))?;
+    let scan = scan_skills_in(&home, &app_data);
+    let mut lines: Vec<String> = Vec::new();
+    for member in &preset.members {
+        let Some(skill) = scan.skills.iter().find(|s| &s.name == member) else {
+            lines.push(format!("{member}：未安装，跳过"));
+            continue;
+        };
+        if skill.system_only {
+            lines.push(format!("{member}：内置技能，跳过"));
+            continue;
+        }
+        if enable {
+            let already = skill.locations.iter().any(|loc| {
+                !loc.disabled && loc.tool_keys.iter().any(|k| k == tool_key)
+            });
+            if already {
+                lines.push(format!("{member}：已在 {} 启用", tool.label));
+                continue;
+            }
+            let disabled_loc = skill.locations.iter().find(|loc| {
+                loc.disabled
+                    && loc.deletable
+                    && (loc.owner_key == tool_key
+                        || (loc.owner_key == "agents" && tool.reads_agents))
+            });
+            if let Some(loc) = disabled_loc {
+                match toggle_skill_location(member, &loc.path, true) {
+                    Ok(_) => lines.push(format!("{member}：已恢复启用（{}）", loc.path)),
+                    Err(e) => lines.push(format!("{member}：恢复启用失败：{e}")),
+                }
+                continue;
+            }
+            match distribute_skill(member, &[tool_key.to_string()], mode) {
+                Ok(_) => lines.push(format!(
+                    "{member}：已{}分发到 {}",
+                    if mode == "link" { "链接" } else { "复制" },
+                    tool.label
+                )),
+                Err(e) => lines.push(format!("{member}：分发失败：{e}")),
+            }
+        } else {
+            let mut acted = false;
+            for loc in &skill.locations {
+                if loc.disabled || !loc.deletable {
+                    continue;
+                }
+                if loc.owner_key == tool_key
+                    || (tool_key == "agents" && loc.owner_key == "agents")
+                {
+                    match toggle_skill_location(member, &loc.path, false) {
+                        Ok(_) => {
+                            lines.push(format!("{member}：已停用（改名 .disabled，不删除）"));
+                            acted = true;
+                        }
+                        Err(e) => lines.push(format!("{member}：停用失败：{e}")),
+                    }
+                } else if loc.owner_key == "agents"
+                    && loc.tool_keys.iter().any(|k| k == tool_key)
+                {
+                    lines.push(format!(
+                        "{member}：在通用共享目录，无法只对 {} 停用（禁用会影响其它工具），跳过",
+                        tool.label
+                    ));
+                    acted = true;
+                }
+            }
+            if !acted {
+                lines.push(format!("{member}：未在 {} 启用，无需停用", tool.label));
+            }
+        }
+    }
+    let summary = lines.join("\n");
+    log_history(
+        if enable { "启用技能预设" } else { "停用技能预设" },
+        &format!("{} → {}\n{summary}", preset.name, tool.label),
+    );
+    Ok(format!(
+        "预设「{}」已对 {} {}：\n{summary}",
+        preset.name,
+        tool.label,
+        if enable { "启用" } else { "停用" }
+    ))
+}
+
+/// 设置技能标签：mode=replace 覆盖 / add 追加 / remove 移除；支持批量多技能。
+pub fn set_skill_tags(
+    names: &[String],
+    tags: &[String],
+    mode: &str,
+) -> Result<String, String> {
+    if names.is_empty() {
+        return Err("请至少选择一个技能".into());
+    }
+    if !matches!(mode, "replace" | "add" | "remove") {
+        return Err(format!("未知标签操作：{mode}"));
+    }
+    let clean = normalize_tags(tags)?;
+    let app_data = app_data_dir();
+    let mut meta = load_meta(&app_data);
+    for name in names {
+        validate_skill_name(name)?;
+        let current = meta.tags.get(name).cloned().unwrap_or_default();
+        let next = match mode {
+            "replace" => clean.clone(),
+            "add" => {
+                let mut merged = current;
+                for t in &clean {
+                    if !merged.iter().any(|x| x.to_lowercase() == t.to_lowercase()) {
+                        merged.push(t.clone());
+                    }
+                }
+                normalize_tags(&merged)?
+            }
+            _ => current
+                .into_iter()
+                .filter(|x| !clean.iter().any(|t| t.to_lowercase() == x.to_lowercase()))
+                .collect(),
+        };
+        if next.is_empty() {
+            meta.tags.remove(name);
+        } else {
+            meta.tags.insert(name.clone(), next);
+        }
+    }
+    save_meta(&app_data, &meta)?;
+    log_history(
+        "设置技能标签",
+        &format!("{}：{} [{}]", names.join(", "), mode, clean.join(", ")),
+    );
+    Ok(format!(
+        "已为 {} 个技能{}标签：{}",
+        names.len(),
+        match mode {
+            "replace" => "设置",
+            "add" => "添加",
+            _ => "移除",
+        },
+        if clean.is_empty() { "（无）".into() } else { clean.join("、") }
+    ))
+}
+
+/// 新增/更新自定义工具（key 相同则更新）。只写配置，不创建/删除目录。
+pub fn save_custom_skill_tool(
+    key: &str,
+    label: &str,
+    install_dir: &str,
+    command: &str,
+) -> Result<String, String> {
+    validate_custom_tool_key(key)?;
+    let label = label.trim();
+    if label.is_empty() || label.chars().count() > 40 {
+        return Err("工具名称需为 1-40 个字符".into());
+    }
+    let home = home_dir();
+    validate_tool_dir(&path_str(&home), install_dir)?;
+    let command = command.trim();
+    if command.chars().any(|c| c.is_whitespace() || c == ';' || c == '|' || c == '&') {
+        return Err("命令只能填单个命令名（如 mytool），不能带参数".into());
+    }
+    let app_data = app_data_dir();
+    let mut meta = load_meta(&app_data);
+    let tool = CustomSkillTool {
+        key: key.to_string(),
+        label: label.to_string(),
+        install_dir: install_dir.trim().to_string(),
+        command: command.to_string(),
+    };
+    if let Some(existing) = meta.custom_tools.iter_mut().find(|t| t.key == key) {
+        *existing = tool;
+    } else {
+        meta.custom_tools.push(tool);
+    }
+    save_meta(&app_data, &meta)?;
+    log_history("保存自定义工具", &format!("{label}（{key}）→ {install_dir}"));
+    Ok(format!("自定义工具「{label}」已保存，重新扫描后生效"))
+}
+
+/// 删除自定义工具配置（不删目录内容）。
+pub fn delete_custom_skill_tool(key: &str) -> Result<String, String> {
+    let app_data = app_data_dir();
+    let mut meta = load_meta(&app_data);
+    let before = meta.custom_tools.len();
+    meta.custom_tools.retain(|t| t.key != key);
+    if meta.custom_tools.len() == before {
+        return Err("自定义工具不存在".into());
+    }
+    save_meta(&app_data, &meta)?;
+    log_history("删除自定义工具", key);
+    Ok("自定义工具配置已删除（目录内容未动）".into())
+}
+
+/// 覆盖/清除内置工具 skills 目录（install_dir 为空 = 清除覆盖恢复默认）。
+pub fn set_skill_tool_override(
+    key: &str,
+    install_dir: &str,
+    command: &str,
+) -> Result<String, String> {
+    if skill_tool_def(key).is_none() {
+        return Err(format!("未知内置工具：{key}"));
+    }
+    let app_data = app_data_dir();
+    let mut meta = load_meta(&app_data);
+    if install_dir.trim().is_empty() {
+        meta.overrides.remove(key);
+        save_meta(&app_data, &meta)?;
+        log_history("清除工具路径覆盖", key);
+        return Ok("已清除路径覆盖，恢复默认目录".into());
+    }
+    let home = home_dir();
+    validate_tool_dir(&path_str(&home), install_dir)?;
+    let command = command.trim();
+    if command.chars().any(|c| c.is_whitespace() || c == ';' || c == '|' || c == '&') {
+        return Err("命令只能填单个命令名，不能带参数".into());
+    }
+    meta.overrides.insert(
+        key.to_string(),
+        SkillToolOverride {
+            install_dir: install_dir.trim().to_string(),
+            command: command.to_string(),
+        },
+    );
+    save_meta(&app_data, &meta)?;
+    log_history("覆盖工具路径", &format!("{key} → {install_dir}"));
+    Ok("路径覆盖已保存，重新扫描后生效".into())
+}
+
 #[cfg(test)]
 pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -59,6 +367,32 @@ fn save_manifest(app_data: &Path, manifest: &SkillsManifest) -> Result<(), Strin
     let tmp = app_data.join("skills-manifest.json.tmp");
     std::fs::write(&tmp, serialize_manifest(manifest)).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &file).map_err(|e| e.to_string())
+}
+
+fn meta_path(app_data: &Path) -> PathBuf {
+    app_data.join("skills-meta.json")
+}
+
+pub fn load_meta(app_data: &Path) -> SkillsMeta {
+    std::fs::read_to_string(meta_path(app_data))
+        .map(|t| parse_skills_meta(&t))
+        .unwrap_or_default()
+}
+
+fn save_meta(app_data: &Path, meta: &SkillsMeta) -> Result<(), String> {
+    std::fs::create_dir_all(app_data).map_err(|e| e.to_string())?;
+    let tmp = app_data.join("skills-meta.json.tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(meta).unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, meta_path(app_data)).map_err(|e| e.to_string())
+}
+
+/// 当前合并注册表（内置 + 自定义 + 覆盖），Skills/AI 工具两页共用。
+pub fn resolved_tools(home: &Path, app_data: &Path) -> Vec<ResolvedSkillTool> {
+    resolve_skill_tools(&path_str(home), &load_meta(app_data))
 }
 
 fn load_lock(home: &Path) -> HashMap<String, LockEntry> {
@@ -128,7 +462,7 @@ fn scan_one_skill_dir(
     dir: &Path,
     owner_key: &str,
     owner_label: &str,
-    tool_keys: &[&str],
+    tool_keys: &[String],
     force_system: bool,
     fp_cache: &FingerprintCache,
 ) -> Option<ScannedSkill> {
@@ -199,7 +533,7 @@ fn scan_one_skill_dir(
             path: path_str(dir),
             owner_key: owner_key.to_string(),
             owner_label: owner_label.to_string(),
-            tool_keys: tool_keys.iter().map(|s| s.to_string()).collect(),
+            tool_keys: tool_keys.to_vec(),
             kind: kind.to_string(),
             link_target,
             hash,
@@ -212,10 +546,10 @@ fn scan_one_skill_dir(
     })
 }
 
-fn scan_root(home: &Path, root: &SkillRootDef, out: &mut Vec<ScannedSkill>, fp_cache: &FingerprintCache) {
-    let dir = rel_join(home, root.rel_dir);
+fn scan_root(home: &Path, root: &ResolvedSkillRoot, out: &mut Vec<ScannedSkill>, fp_cache: &FingerprintCache) {
+    let _ = home;
+    let dir = PathBuf::from(&root.dir);
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
-    let owner_label = skill_tool_def(root.owner_key).map(|t| t.label).unwrap_or(root.owner_key);
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -224,7 +558,7 @@ fn scan_root(home: &Path, root: &SkillRootDef, out: &mut Vec<ScannedSkill>, fp_c
         if name == ".system" && root.owner_key == "codex" {
             // .system 为内置技能容器：逐个子目录按 system 扫描
             if path.join("SKILL.md").is_file() {
-                if let Some(s) = scan_one_skill_dir(&path, root.owner_key, owner_label, root.tool_keys, true, fp_cache) {
+                if let Some(s) = scan_one_skill_dir(&path, &root.owner_key, &root.owner_label, &root.tool_keys, true, fp_cache) {
                     out.push(s);
                 }
                 continue;
@@ -234,7 +568,7 @@ fn scan_root(home: &Path, root: &SkillRootDef, out: &mut Vec<ScannedSkill>, fp_c
                 children.sort_by_key(|e| e.file_name());
                 for child in children {
                     if let Some(s) = scan_one_skill_dir(
-                        &child.path(), root.owner_key, owner_label, root.tool_keys, true, fp_cache,
+                        &child.path(), &root.owner_key, &root.owner_label, &root.tool_keys, true, fp_cache,
                     ) {
                         out.push(s);
                     }
@@ -245,17 +579,49 @@ fn scan_root(home: &Path, root: &SkillRootDef, out: &mut Vec<ScannedSkill>, fp_c
         if name.starts_with('.') {
             continue; // .skill-lock.json 等隐藏文件/目录不算技能
         }
-        if let Some(s) = scan_one_skill_dir(&path, root.owner_key, owner_label, root.tool_keys, false, fp_cache) {
+        // Hermes 分类嵌套：目录本身无 SKILL.md 时扫一层分类子目录
+        if root.recursive && path.is_dir() && !path.join("SKILL.md").is_file()
+            && !name.ends_with(".disabled")
+        {
+            if let Ok(children) = std::fs::read_dir(&path) {
+                let mut found = false;
+                let mut children: Vec<_> = children.flatten().collect();
+                children.sort_by_key(|e| e.file_name());
+                for child in children {
+                    let cname = child.file_name().to_string_lossy().to_string();
+                    if cname.starts_with('.') {
+                        continue;
+                    }
+                    if child.path().join("SKILL.md").is_file()
+                        || cname.ends_with(".disabled")
+                    {
+                        if let Some(s) = scan_one_skill_dir(
+                            &child.path(), &root.owner_key, &root.owner_label, &root.tool_keys, false, fp_cache,
+                        ) {
+                            out.push(s);
+                            found = true;
+                        }
+                    }
+                }
+                if found {
+                    continue;
+                }
+            }
+        }
+        if let Some(s) = scan_one_skill_dir(&path, &root.owner_key, &root.owner_label, &root.tool_keys, false, fp_cache) {
             out.push(s);
         }
     }
 }
 
 pub fn scan_skills_in(home: &Path, app_data: &Path) -> SkillsScan {
+    let meta = load_meta(app_data);
+    let resolved = resolve_skill_tools(&path_str(home), &meta);
+    let roots = build_skill_roots(&resolved);
     // 各根目录并行扫描（166+ 技能时指纹计算是主要耗时），结果顺序按根定义稳定
     let fp_cache = FingerprintCache::default();
     let per_root: Vec<Vec<ScannedSkill>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = SKILL_ROOTS
+        let handles: Vec<_> = roots
             .iter()
             .map(|root| {
                 let fp_cache = &fp_cache;
@@ -273,19 +639,19 @@ pub fn scan_skills_in(home: &Path, app_data: &Path) -> SkillsScan {
     });
     let scanned: Vec<ScannedSkill> = per_root.into_iter().flatten().collect();
     let shared_count = scanned.iter().filter(|s| s.location.owner_key == "agents").count();
-    let tools: Vec<SkillToolInfo> = SKILL_TOOLS
+    let tools: Vec<SkillToolInfo> = resolved
         .iter()
         .map(|def| {
-            let install_dir = rel_join(home, def.install_dir);
+            let install_dir = PathBuf::from(&def.install_dir);
             let mut reasons: Vec<String> = Vec::new();
-            for cfg in def.config_dirs {
-                if rel_join(home, cfg).exists() {
-                    reasons.push(format!("配置目录 ~/{cfg}"));
+            for cfg in &def.config_dirs {
+                if Path::new(cfg).exists() {
+                    reasons.push(format!("配置目录 {cfg}"));
                     break;
                 }
             }
             if !def.command.is_empty() {
-                let found = which(def.command);
+                let found = which(&def.command);
                 if !found.is_empty() {
                     reasons.push(format!("命令 {}（{found}）", def.command));
                 }
@@ -294,33 +660,54 @@ pub fn scan_skills_in(home: &Path, app_data: &Path) -> SkillsScan {
                 reasons.push("skills 目录存在".into());
             }
             SkillToolInfo {
-                key: def.key.to_string(),
-                label: def.label.to_string(),
+                key: def.key.clone(),
+                label: def.label.clone(),
                 detected: !reasons.is_empty(),
                 detect_detail: if reasons.is_empty() {
                     "未检测到".into()
                 } else {
                     reasons.join("；")
                 },
-                install_dir: path_str(&install_dir),
+                install_dir: def.install_dir.clone(),
                 install_dir_exists: install_dir.exists(),
                 own_count: scanned.iter().filter(|s| s.location.owner_key == def.key).count(),
                 shared_count: if def.reads_agents { shared_count } else { 0 },
-                note: def.note.to_string(),
+                note: def.note.clone(),
+                custom: def.custom,
+                overridden: def.overridden,
+                command: def.command.clone(),
             }
         })
         .collect();
     let manifest = load_manifest(app_data);
     let lock = load_lock(home);
-    let skills = aggregate_skills(scanned, &manifest, &lock);
+    let mut skills = aggregate_skills(scanned, &manifest, &lock);
+    for skill in &mut skills {
+        if let Some(tags) = meta.tags.get(&skill.name) {
+            skill.tags = tags.clone();
+        }
+    }
+    let mut tag_counts: Vec<(String, usize)> = Vec::new();
+    for skill in &skills {
+        for tag in &skill.tags {
+            if let Some((_, n)) = tag_counts.iter_mut().find(|(t, _)| t == tag) {
+                *n += 1;
+            } else {
+                tag_counts.push((tag.clone(), 1));
+            }
+        }
+    }
+    tag_counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     SkillsScan {
         checked_at: now_str(),
         tools,
         skills,
         notes: vec![
-            "通用目录 ~/.agents/skills 被 Codex / Cursor / Copilot / Qwen Code 共同读取：徽标为推导，计数只归「通用」，不重复计数。".into(),
+            "通用目录 ~/.agents/skills 被 Codex / Cursor / Copilot / Cline / Warp 等多工具共同读取：徽标为推导，计数只归「通用」，不重复计数。".into(),
             "链接分发的技能真实文件存放在 PilotDock 数据目录 skills-store，更新一处多工具生效；副本为各工具目录下的真实拷贝。".into(),
         ],
+        presets: meta.presets.clone(),
+        all_tags: tag_counts.into_iter().map(|(t, _)| t).collect(),
     }
 }
 
@@ -649,10 +1036,10 @@ pub fn preview_skill_install(
     let mut conflicts: HashMap<String, Vec<String>> = HashMap::new();
     for candidate in &candidates {
         let mut hit: Vec<String> = Vec::new();
-        for def in SKILL_TOOLS {
-            let target = rel_join(&home, def.install_dir).join(&candidate.name);
+        for def in &resolved_tools(&home, &app_data) {
+            let target = PathBuf::from(&def.install_dir).join(&candidate.name);
             if std::fs::symlink_metadata(&target).is_ok() {
-                hit.push(def.key.to_string());
+                hit.push(def.key.clone());
             }
         }
         if !hit.is_empty() {
@@ -837,10 +1224,15 @@ pub fn install_skills(
     let content = staging_dir.join("content");
     let candidates = discover_candidates(&content, &meta.subdir);
     // 目标去重：Codex 与「通用」同为 ~/.agents/skills，只写一次
-    let mut targets: Vec<(&SkillToolDef, PathBuf)> = Vec::new();
+    let resolved = resolved_tools(&home, &app_data);
+    let mut targets: Vec<(ResolvedSkillTool, PathBuf)> = Vec::new();
     for key in tool_keys {
-        let def = skill_tool_def(key).ok_or_else(|| format!("未知工具：{key}"))?;
-        let dir = rel_join(&home, def.install_dir);
+        let def = resolved
+            .iter()
+            .find(|t| &t.key == key)
+            .cloned()
+            .ok_or_else(|| format!("未知工具：{key}"))?;
+        let dir = PathBuf::from(&def.install_dir);
         if !targets.iter().any(|(_, d)| norm_key(d) == norm_key(&dir)) {
             targets.push((def, dir));
         }
@@ -865,7 +1257,7 @@ pub fn install_skills(
         for (def, dir) in &targets {
             let target = dir.join(name);
             let line = distribute_one(
-                &app_data, &candidate_dir, &store_dir, &target, name, def.key, mode, conflict,
+                &app_data, &candidate_dir, &store_dir, &target, name, &def.key, mode, conflict,
             )?;
             lines.push(format!("{name} → {}：{line}", def.label));
         }
@@ -909,6 +1301,10 @@ pub fn install_skills(
 
 /// 校验待删路径确为已知 skills 根下的直接子目录（或拒绝 .system/黑名单/越界）。
 fn validate_deletable_skill_path(home: &Path, path: &Path) -> Result<(), String> {
+    validate_deletable_skill_path_in(home, &app_data_dir(), path)
+}
+
+fn validate_deletable_skill_path_in(home: &Path, app_data: &Path, path: &Path) -> Result<(), String> {
     let path_s = path_str(path);
     if is_protected_skill_path(&path_s) {
         return Err(format!("内置技能（.system）不可删除：{path_s}"));
@@ -918,9 +1314,12 @@ fn validate_deletable_skill_path(home: &Path, path: &Path) -> Result<(), String>
     }
     let parent = path.parent().ok_or_else(|| format!("路径无效：{path_s}"))?;
     let parent_key = norm_key(parent);
-    let known = SKILL_ROOTS
-        .iter()
-        .any(|root| norm_key(&rel_join(home, root.rel_dir)) == parent_key);
+    let grand_key = parent.parent().map(norm_key).unwrap_or_default();
+    let roots = build_skill_roots(&resolved_tools(home, app_data));
+    let known = roots.iter().any(|root| {
+        norm_key(Path::new(&root.dir)) == parent_key
+            || (root.recursive && norm_key(Path::new(&root.dir)) == grand_key)
+    });
     if !known {
         return Err(format!(
             "拒绝删除：不在已知工具 skills 目录下（{path_s}）"
@@ -1092,18 +1491,22 @@ pub fn distribute_skill(
     } else {
         store_dir
     };
+    let resolved = resolved_tools(&home, &app_data);
     let mut seen_dirs: Vec<String> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
     for key in tool_keys {
-        let def = skill_tool_def(key).ok_or_else(|| format!("未知工具：{key}"))?;
-        let dir = rel_join(&home, def.install_dir);
+        let def = resolved
+            .iter()
+            .find(|t| &t.key == key)
+            .ok_or_else(|| format!("未知工具：{key}"))?;
+        let dir = PathBuf::from(&def.install_dir);
         if seen_dirs.contains(&norm_key(&dir)) {
             continue; // Codex 与通用同目录只写一次
         }
         seen_dirs.push(norm_key(&dir));
         let target = dir.join(name);
         let line = distribute_one(
-            &app_data, &canonical, &store_dir, &target, name, def.key, mode, "skip",
+            &app_data, &canonical, &store_dir, &target, name, &def.key, mode, "skip",
         )?;
         lines.push(format!("{name} → {}：{line}", def.label));
     }
@@ -1182,13 +1585,18 @@ pub fn export_skills_list() -> Result<String, String> {
                 "subdir": s.source.subdir,
                 "tools": s.tool_keys,
                 "disabled": s.all_disabled,
+                "tags": s.tags,
             })
         })
         .collect();
+    let meta = load_meta(&app_data);
     let payload = serde_json::json!({
         "app": "PilotDock",
         "exported_at": now_str(),
         "skills": items,
+        "presets": meta.presets,
+        "custom_tools": meta.custom_tools,
+        "overrides": meta.overrides,
     });
     let downloads = home.join("Downloads");
     let base = if downloads.is_dir() { downloads } else { home.clone() };
@@ -1217,7 +1625,96 @@ pub fn import_skills_list(path: &str) -> Result<String, String> {
     let items = value
         .get("skills")
         .and_then(|v| v.as_array())
-        .ok_or("清单缺少 skills 数组（应为 PilotDock 导出的清单）")?;
+        .ok_or("清单缺少 skills 数组（应为 PilotDock 导出的清单）")?
+        .clone();
+    // 先合并元数据（预设/标签/自定义工具/覆盖；旧清单无这些字段则跳过，向后兼容）
+    let home = home_dir();
+    let app_data = app_data_dir();
+    let mut meta_lines: Vec<String> = Vec::new();
+    {
+        let mut meta = load_meta(&app_data);
+        let mut changed = false;
+        if let Some(presets) = value.get("presets").and_then(|v| v.as_array()) {
+            for item in presets {
+                if let Ok(preset) = serde_json::from_value::<SkillPreset>(item.clone()) {
+                    if preset.name.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(existing) = meta.presets.iter_mut().find(|x| x.name == preset.name) {
+                        existing.members = preset.members;
+                    } else {
+                        meta.presets.push(preset);
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                meta_lines.push(format!("已合并 {} 个预设", presets.len()));
+            }
+        }
+        if let Some(customs) = value.get("custom_tools").and_then(|v| v.as_array()) {
+            let mut n = 0;
+            for item in customs {
+                if let Ok(tool) = serde_json::from_value::<CustomSkillTool>(item.clone()) {
+                    if validate_custom_tool_key(&tool.key).is_ok()
+                        && validate_tool_dir(&path_str(&home), &tool.install_dir).is_ok()
+                        && !meta.custom_tools.iter().any(|x| x.key == tool.key)
+                    {
+                        meta.custom_tools.push(tool);
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                changed = true;
+                meta_lines.push(format!("已合并 {n} 个自定义工具"));
+            }
+        }
+        if let Some(overrides) = value.get("overrides").and_then(|v| v.as_object()) {
+            let mut n = 0;
+            for (key, item) in overrides {
+                if skill_tool_def(key).is_none() || meta.overrides.contains_key(key) {
+                    continue;
+                }
+                if let Ok(ov) = serde_json::from_value::<SkillToolOverride>(item.clone()) {
+                    if validate_tool_dir(&path_str(&home), &ov.install_dir).is_ok() {
+                        meta.overrides.insert(key.clone(), ov);
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                changed = true;
+                meta_lines.push(format!("已合并 {n} 个工具路径覆盖"));
+            }
+        }
+        let mut tag_n = 0;
+        for item in &items {
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let tags: Vec<String> = item
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            if !name.is_empty() && !tags.is_empty() {
+                if let Ok(tags) = normalize_tags(&tags) {
+                    meta.tags.insert(name.to_string(), tags);
+                    tag_n += 1;
+                }
+            }
+        }
+        if tag_n > 0 {
+            changed = true;
+            meta_lines.push(format!("已合并 {tag_n} 个技能的标签"));
+        }
+        if changed {
+            save_meta(&app_data, &meta)?;
+        }
+    }
+    let resolved_keys: Vec<String> = resolved_tools(&home, &app_data)
+        .iter()
+        .map(|t| t.key.clone())
+        .collect();
     // 按 (source, git_ref) 分组
     let mut groups: Vec<(String, String, Vec<(String, Vec<String>)>)> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
@@ -1244,7 +1741,7 @@ pub fn import_skills_list(path: &str) -> Result<String, String> {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str())
-                    .filter(|k| skill_tool_def(k).is_some())
+                    .filter(|k| resolved_keys.iter().any(|x| x == k))
                     .map(|k| k.to_string())
                     .collect()
             })
@@ -1295,6 +1792,7 @@ pub fn import_skills_list(path: &str) -> Result<String, String> {
     if !skipped.is_empty() {
         lines.push(format!("跳过 {} 项：{}", skipped.len(), skipped.join("；")));
     }
+    lines.splice(0..0, meta_lines);
     if lines.is_empty() {
         return Err("清单中没有可导入的 GitHub 来源技能".into());
     }

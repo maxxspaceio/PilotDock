@@ -390,7 +390,7 @@ fn scan_ai_tools_in_with_roots(
     let processes = running_processes();
     let skills_scan = scan_skills_in(home, app_data);
     // 22 个工具并行检测（--version 探测与占用统计是主要耗时），顺序稳定
-    let tools: Vec<AiToolInfo> = std::thread::scope(|scope| {
+    let mut tools: Vec<AiToolInfo> = std::thread::scope(|scope| {
         let handles: Vec<_> = AI_TOOLS
             .iter()
             .map(|def| {
@@ -476,6 +476,30 @@ fn scan_ai_tools_in_with_roots(
             .map(|h| h.join().unwrap_or_default())
             .collect()
     });
+    // 自定义工具（Skills 页注册表）同步出现在 AI 工具页
+    for tool in skills_scan.tools.iter().filter(|t| t.custom) {
+        tools.push(AiToolInfo {
+            key: tool.key.clone(),
+            label: tool.label.clone(),
+            kind: "自定义".into(),
+            vendor: "用户自定义".into(),
+            status: if tool.detected { "installed".into() } else { "missing".into() },
+            version: String::new(),
+            install_path: tool.install_dir.clone(),
+            detect_detail: vec![tool.detect_detail.clone()],
+            total_size_bytes: 0,
+            size_estimated: false,
+            skills_key: tool.key.clone(),
+            skills_count: tool.own_count,
+            official_url: String::new(),
+            install_hint: String::new(),
+            note: tool.note.clone(),
+            running: false,
+            last_active: String::new(),
+            recent_activity: false,
+            can_install: false,
+        });
+    }
     AiToolsScan {
         checked_at: now_str(),
         tools,

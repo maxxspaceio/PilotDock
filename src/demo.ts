@@ -308,7 +308,10 @@ export const DEMO_SKILLS: SkillsScan = {
     { key: "opencode", label: "OpenCode", detected: true, detect_detail: "命令 opencode", install_dir: `${H}\\.config\\opencode\\skills`, install_dir_exists: false, own_count: 0, shared_count: 0, note: "文档目录为 ~/.config/opencode/skills，另有 ~/.opencode/skills 说法，双扫；安装写入前者。" },
     { key: "antigravity", label: "Antigravity", detected: false, detect_detail: "未检测到", install_dir: `${H}\\.gemini\\antigravity\\skills`, install_dir_exists: false, own_count: 0, shared_count: 0, note: "" },
     { key: "qwen", label: "Qwen Code", detected: true, detect_detail: "配置目录 ~/.qwen；命令 qwen", install_dir: `${H}\\.qwen\\skills`, install_dir_exists: true, own_count: 1, shared_count: 1, note: "另读取通用 ~/.agents/skills。" },
-    { key: "codebuddy", label: "CodeBuddy / WorkBuddy", detected: true, detect_detail: "配置目录 ~/.codebuddy", install_dir: `${H}\\.codebuddy\\skills`, install_dir_exists: true, own_count: 0, shared_count: 0, note: "腾讯 CodeBuddy CLI 配置目录 ~/.codebuddy（含 skills/）。" },
+    { key: "codebuddy", label: "CodeBuddy", detected: true, detect_detail: "配置目录 ~/.codebuddy", install_dir: `${H}\\.codebuddy\\skills`, install_dir_exists: true, own_count: 0, shared_count: 0, note: "腾讯 CodeBuddy CLI 配置目录 ~/.codebuddy（含 skills/）。" },
+    { key: "trae_cn", label: "TRAE CN", detected: false, detect_detail: "未检测到", install_dir: `${H}\\.trae-cn\\skills`, install_dir_exists: false, own_count: 0, shared_count: 0, note: "国内版全局目录 ~/.trae-cn/skills。" },
+    { key: "workbuddy", label: "WorkBuddy", detected: true, detect_detail: "配置目录 ~/.workbuddy", install_dir: `${H}\\.workbuddy\\skills`, install_dir_exists: true, own_count: 0, shared_count: 0, note: "WorkBuddy 国内版用户技能目录 ~/.workbuddy/skills。" },
+    { key: "my-tool", label: "我的工具", detected: true, detect_detail: "skills 目录存在", install_dir: `${H}\\my\\skills`, install_dir_exists: true, own_count: 0, shared_count: 0, note: "自定义工具（删除只删配置，不删目录内容）。", custom: true, command: "mytool" },
     { key: "agents", label: "通用 (.agents)", detected: true, detect_detail: "配置目录 ~/.agents", install_dir: `${H}\\.agents\\skills`, install_dir_exists: true, own_count: 1, shared_count: 0, note: "多工具共同读取的通用目录；装到这里 Codex / Cursor / Copilot / Qwen Code 均可见。徽标为推导，不重复计数。" },
   ],
   skills: [
@@ -321,7 +324,7 @@ export const DEMO_SKILLS: SkillsScan = {
         { path: `${H}\\.agents\\skills\\pdf-tools`, owner_key: "agents", owner_label: "通用 (.agents)", tool_keys: ["agents", "codex", "cursor", "copilot", "qwen"], kind: "link", link_target: `${H}\\AppData\\Roaming\\PilotDock\\skills-store\\pdf-tools`, hash: "aa11bb22cc33dd44", deletable: true, note: "链接：删除只删链接，不动目标目录", disabled: false },
       ],
       tool_keys: ["claude", "codex", "cursor", "copilot", "qwen", "agents"],
-      linked_same_source: true, copies_inconsistent: false, system_only: false, disabled_count: 0, all_disabled: false,
+      linked_same_source: true, copies_inconsistent: false, system_only: false, disabled_count: 0, all_disabled: false, tags: ["文档", "办公"],
     },
     {
       name: "web-search", description: "联网搜索并总结来源", version: "",
@@ -332,7 +335,7 @@ export const DEMO_SKILLS: SkillsScan = {
         { path: `${H}\\.qwen\\skills\\web-search`, owner_key: "qwen", owner_label: "Qwen Code", tool_keys: ["qwen"], kind: "copy", link_target: "", hash: "9999888877776666", deletable: true, note: "", disabled: true },
       ],
       tool_keys: ["cursor", "qwen"],
-      linked_same_source: false, copies_inconsistent: true, system_only: false, disabled_count: 1, all_disabled: false,
+      linked_same_source: false, copies_inconsistent: true, system_only: false, disabled_count: 1, all_disabled: false, tags: ["搜索"],
     },
     {
       name: "builtin-helper", description: "Codex 内置技能示例", version: "",
@@ -342,9 +345,13 @@ export const DEMO_SKILLS: SkillsScan = {
         { path: `${H}\\.codex\\skills\\.system\\builtin-helper`, owner_key: "codex", owner_label: "Codex", tool_keys: ["codex"], kind: "system", link_target: "", hash: "5555666677778888", deletable: false, note: "Codex 内置技能（.system），只读不可删", disabled: false },
       ],
       tool_keys: ["codex"],
-      linked_same_source: false, copies_inconsistent: false, system_only: true, disabled_count: 0, all_disabled: false,
+      linked_same_source: false, copies_inconsistent: false, system_only: true, disabled_count: 0, all_disabled: false, tags: [],
     },
   ],
+  presets: [
+    { id: "preset-demo-1", name: "办公", members: ["pdf-tools", "web-search"] },
+  ],
+  all_tags: ["文档", "办公", "搜索"],
 };
 
 export const DEMO_SKILL_UPDATES: SkillUpdateInfo[] = [

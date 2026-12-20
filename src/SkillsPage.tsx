@@ -6,9 +6,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  filterSkills, skillDeleteSummary, skillToolLabel, skillUpdateBadge,
-  sortFilterSkills, validateGithubSource,
-  type SkillAggregate, type SkillInstallPreview, type SkillSort,
+  filterSkills, presetApplyState, skillBadgeState, skillDeleteSummary,
+  skillToolLabel, skillUpdateBadge, sortFilterSkills, tagColorClass,
+  validateGithubSource,
+  type SkillAggregate, type SkillInstallPreview, type SkillPreset, type SkillSort,
   type SkillStatusFilter, type SkillToolInfo, type SkillUpdateInfo,
 } from "./lib";
 import { formatScanTime } from "./cache";
@@ -50,6 +51,18 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
   const [query, setQuery] = useState("");
   const debouncedQuery = useDebounced(query);
   const [toolFilter, setToolFilter] = useState("all");
+  const [tagFilter, setTagFilter] = useState("all");
+  const [sourceFilter, setSourceFilter] = useState("all");
+  const [presetTool, setPresetTool] = useState("");
+  const [presetEdit, setPresetEdit] = useState<SkillPreset | "new" | null>(null);
+  const [presetApply, setPresetApply] = useState<SkillPreset | null>(null);
+  const [tagEdit, setTagEdit] = useState<{ names: string[]; initial: string[] } | null>(null);
+  const [toolEdit, setToolEdit] = useState<SkillToolInfo | "new" | null>(null);
+  const [badgeConfirm, setBadgeConfirm] = useState<{
+    skill: SkillAggregate; tool: SkillToolInfo;
+    action: "install" | "remove" | "enable" | "remove-shared" | "enable-shared";
+    paths: string[];
+  } | null>(null);
   const [statusFilter, setStatusFilter] = useState<SkillStatusFilter>("all");
   const [sort, setSort] = useState<SkillSort>("name");
   const [visibleCount, setVisibleCount] = useState(60);
@@ -77,12 +90,19 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
   );
   const skills = useMemo(
     () => sortFilterSkills(
-      filterSkills(scan?.skills ?? [], debouncedQuery, toolFilter),
+      filterSkills(scan?.skills ?? [], debouncedQuery, toolFilter,
+        { tag: tagFilter, sourceKind: sourceFilter }),
       updates, statusFilter, sort,
     ),
-    [scan, debouncedQuery, toolFilter, updates, statusFilter, sort],
+    [scan, debouncedQuery, toolFilter, tagFilter, sourceFilter, updates, statusFilter, sort],
   );
-  useEffect(() => { setVisibleCount(60); }, [debouncedQuery, toolFilter, statusFilter, sort]);
+  useEffect(() => { setVisibleCount(60); },
+    [debouncedQuery, toolFilter, tagFilter, sourceFilter, statusFilter, sort]);
+  const presets = scan?.presets ?? [];
+  const detectedTools = (scan?.tools ?? []).filter((t) => t.detected);
+  const effectivePresetTool = presetTool
+    || detectedTools.find((t) => t.key !== "agents")?.key
+    || detectedTools[0]?.key || "";
   const visibleSkills = skills.slice(0, visibleCount);
   const batchSkills = (scan?.skills ?? []).filter(
     (sk) => batchSelected.has(sk.name) && !sk.system_only,
@@ -224,6 +244,55 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
     );
   };
 
+  const doMeta = (id: string, label: string, run: () => Promise<string>) => {
+    if (!isTauri) { toast(`演示模式：${label}（未真正执行）`); return; }
+    enqueueSkillTask(id, label, run);
+  };
+
+  const onBadgeClick = (skill: SkillAggregate, tool: SkillToolInfo) => {
+    if (skill.system_only) return;
+    const state = skillBadgeState(skill, tool.key);
+    const own = skill.locations.filter((l) => l.owner_key === tool.key && l.deletable);
+    const shared = skill.locations.filter(
+      (l) => l.owner_key !== tool.key && l.deletable && l.tool_keys.includes(tool.key),
+    );
+    if (state === "none") {
+      setBadgeConfirm({ skill, tool, action: "install", paths: [] });
+    } else if (state === "disabled" && own.length > 0) {
+      setBadgeConfirm({ skill, tool, action: "enable", paths: own.map((l) => l.path) });
+    } else if (state === "disabled") {
+      setBadgeConfirm({ skill, tool, action: "enable-shared", paths: shared.map((l) => l.path) });
+    } else if (state === "shared") {
+      setBadgeConfirm({ skill, tool, action: "remove-shared", paths: shared.map((l) => l.path) });
+    } else {
+      setBadgeConfirm({
+        skill, tool, action: "remove",
+        paths: own.filter((l) => !l.disabled).map((l) => l.path),
+      });
+    }
+  };
+
+  const doBadgeConfirm = () => {
+    if (!badgeConfirm) return;
+    const { skill, tool, action, paths } = badgeConfirm;
+    setBadgeConfirm(null);
+    if (action === "install") {
+      doDistribute(skill, [tool.key], "link");
+    } else if (action === "enable" || action === "enable-shared") {
+      for (const path of paths) doToggle(skill, path, true);
+    } else {
+      if (!isTauri) {
+        toast(`演示模式：将从 ${tool.label} 移除 ${skill.name}（未真正删除）`);
+        return;
+      }
+      enqueueSkillTask(
+        `skill-delete:${skill.name}:${paths.join("|")}`,
+        `从 ${tool.label} 移除技能 ${skill.name}`,
+        () => invoke<string>("delete_skill", { name: skill.name, paths, useTrash }),
+      );
+    }
+  };
+
   return (
     <div>
       <div className="flex flex-wrap items-center gap-3">
@@ -266,7 +335,7 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
       )}
       {scan && !toolsExpanded && (
         <div className="mt-4 flex flex-wrap items-center gap-1.5">
-          {scan.tools.map((tool) => (
+          {detectedTools.map((tool) => (
             <button key={tool.key} title={`${tool.detect_detail} · ${tool.install_dir}`}
               aria-pressed={toolFilter === tool.key}
               className={`rounded-full px-3 py-1.5 text-[12px] font-medium ring-1 ${
@@ -286,7 +355,11 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
           ))}
           <button className="rounded-full px-3 py-1.5 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
             onClick={() => setToolsExpanded(true)}>
-            展开工具卡
+            展开全部工具卡（共 {scan.tools.length} 个，含未检测）
+          </button>
+          <button className="rounded-full px-3 py-1.5 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
+            onClick={() => setToolEdit("new")}>
+            + 自定义工具
           </button>
         </div>
       )}
@@ -296,7 +369,8 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
             {scan.tools.map((tool) => (
               <ToolCard key={tool.key} tool={tool} toast={toast}
                 active={toolFilter === tool.key}
-                onFilter={() => setToolFilter(toolFilter === tool.key ? "all" : tool.key)} />
+                onFilter={() => setToolFilter(toolFilter === tool.key ? "all" : tool.key)}
+                onEdit={() => setToolEdit(tool)} />
             ))}
           </div>
           <button className="mt-2 rounded-full px-3 py-1.5 text-[12px] font-medium text-[#185CE5] hover:bg-[#EFF4FF]"
@@ -308,6 +382,49 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
       {scan?.notes.map((note) => (
         <p key={note} className="mt-2 text-[12px] leading-relaxed text-[#434655]">{note}</p>
       ))}
+
+      {/* 预设：整组启用/停用 */}
+      {scan && (
+        <div className="mt-5 flex flex-wrap items-center gap-2">
+          <span className="text-[13px] font-bold">预设</span>
+          <select className={inputCls + " py-1.5 text-[12px]"} aria-label="预设目标工具"
+            value={effectivePresetTool}
+            onChange={(e) => setPresetTool(e.target.value)}>
+            {detectedTools.map((t) => (
+              <option key={t.key} value={t.key}>目标：{t.label}</option>
+            ))}
+          </select>
+          {presets.map((preset) => {
+            const state = presetApplyState(preset, scan.skills, effectivePresetTool);
+            return (
+              <span key={preset.id}
+                className="flex items-center gap-1 rounded-full bg-white py-1 pl-3 pr-1 ring-1 ring-[#C3C6D7]">
+                <button className="text-[12px] font-medium hover:text-[#185CE5]"
+                  title={`${preset.members.join("、") || "空预设"}；点击整组启用/停用`}
+                  onClick={() => setPresetApply(preset)}>
+                  {preset.name}
+                  <span className={`ml-1.5 ${state.enabled === state.total && state.total > 0
+                    ? "font-semibold text-[#0E7C47]" : "text-[#434655]"}`}>
+                    {state.label}
+                  </span>
+                </button>
+                <button className="rounded-full px-1.5 py-0.5 text-[11px] text-[#434655] hover:bg-[#EFF4FF]"
+                  aria-label={`编辑预设 ${preset.name}`}
+                  onClick={() => setPresetEdit(preset)}>编辑</button>
+              </span>
+            );
+          })}
+          <button className="rounded-full px-3 py-1.5 text-[12px] font-medium text-[#185CE5] ring-1 ring-[#C3C6D7] hover:bg-[#EFF4FF]"
+            onClick={() => setPresetEdit("new")}>
+            + 新建预设
+          </button>
+          {presets.length === 0 && (
+            <span className="text-[12px] text-[#434655]">
+              把常用技能分组（如「前端开发」），一键对某工具整组启用/停用
+            </span>
+          )}
+        </div>
+      )}
 
       {/* 搜索 + 筛选 */}
       <div className="mt-5 flex flex-wrap items-center gap-2">
@@ -331,6 +448,22 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
           <option value="system">内置</option>
           <option value="local">无来源</option>
         </select>
+        <select className={inputCls} value={tagFilter} aria-label="按标签筛选"
+          onChange={(e) => setTagFilter(e.target.value)}>
+          <option value="all">全部标签</option>
+          <option value="untagged">未打标签</option>
+          {(scan?.all_tags ?? []).map((t) => (
+            <option key={t} value={t}>{t}</option>
+          ))}
+        </select>
+        <select className={inputCls} value={sourceFilter} aria-label="按来源筛选"
+          onChange={(e) => setSourceFilter(e.target.value)}>
+          <option value="all">全部来源</option>
+          <option value="manifest">PilotDock 安装</option>
+          <option value="lock">skills CLI</option>
+          <option value="git">Git 仓库</option>
+          <option value="local">本地/未知</option>
+        </select>
         <select className={inputCls} value={sort} aria-label="排序"
           onChange={(e) => setSort(e.target.value as SkillSort)}>
           <option value="name">按名称</option>
@@ -351,6 +484,10 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
       {batchSkills.length > 0 && (
         <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-[#EFF4FF] px-3 py-2 text-[12px]">
           <span className="font-medium">已勾选 {batchSkills.length} 个技能</span>
+          <button className={btnGhost + " px-3 py-1 text-[12px]"}
+            onClick={() => setTagEdit({ names: batchSkills.map((sk) => sk.name), initial: [] })}>
+            批量打标签
+          </button>
           <button className={btnGhost + " px-3 py-1 text-[12px]"} onClick={doBatchUpdate}>
             批量更新（有来源的）
           </button>
@@ -424,6 +561,17 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
                     <p className="mt-0.5 truncate text-[12px] text-[#434655]" title={skill.description || skill.error}>
                       {skill.description || skill.error || "（无描述）"}
                     </p>
+                    {(skill.tags?.length ?? 0) > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {skill.tags!.map((tag) => (
+                          <button key={tag} title={`按标签「${tag}」筛选`}
+                            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${tagColorClass(tag)}`}
+                            onClick={() => setTagFilter(tag)}>
+                            {tag}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </td>
                   <td className="max-w-[220px] px-4 py-3">
                     <span className="block truncate text-[12px]" title={skill.source.label}>
@@ -436,10 +584,40 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
                     )}
                   </td>
                   <td className="px-4 py-3">
-                    <div className="flex max-w-[260px] flex-wrap gap-1">
-                      {skill.tool_keys.map((key) => (
-                        <Badge key={key} tone="gray">{skillToolLabel(key)}</Badge>
-                      ))}
+                    <div className="flex max-w-[320px] flex-wrap gap-1">
+                      {(scan?.tools ?? [])
+                        .filter((t) => t.detected || skill.tool_keys.includes(t.key))
+                        .map((tool) => {
+                          const state = skillBadgeState(skill, tool.key);
+                          const label = skillToolLabel(tool.key) === tool.key
+                            ? tool.label : skillToolLabel(tool.key);
+                          const cls = state === "link"
+                            ? "bg-[#E6F4EA] text-[#0E7C47] ring-[#0E7C47]/40"
+                            : state === "copy"
+                              ? "bg-[#FEF3E2] text-[#9A4D00] ring-[#9A4D00]/40"
+                              : state === "shared"
+                                ? "bg-[#EFF4FF] text-[#185CE5] ring-[#185CE5]/40"
+                                : state === "disabled"
+                                  ? "bg-[#F1F1F4] text-[#434655] line-through ring-[#C3C6D7]"
+                                  : "bg-white text-[#434655] opacity-55 ring-[#C3C6D7]/70 hover:opacity-100";
+                          const hint = skill.system_only
+                            ? `${label}：内置技能`
+                            : state === "link" ? `${label}：已链接安装，点击移除`
+                            : state === "copy" ? `${label}：已复制安装，点击移除`
+                            : state === "shared" ? `${label}：经通用共享目录可见，点击移除共享位置`
+                            : state === "disabled" ? `${label}：已禁用，点击重新启用`
+                            : `${label}：未安装，点击链接安装到该工具`;
+                          return (
+                            <button key={tool.key} title={hint}
+                              aria-label={hint}
+                              disabled={skill.system_only || !tool.detected && state === "none"}
+                              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${cls} disabled:cursor-default`}
+                              onClick={() => onBadgeClick(skill, tool)}>
+                              {label}
+                              {state === "link" ? " ·链" : state === "copy" ? " ·副本" : state === "shared" ? " ·共享" : state === "disabled" ? " ·禁用" : ""}
+                            </button>
+                          );
+                        })}
                     </div>
                   </td>
                   <td className="whitespace-nowrap px-4 py-3">
@@ -499,7 +677,8 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
           onUpdate={() => setUpdateTarget(selected)}
           onToggle={(path, enable) => doToggle(selected, path, enable)}
           onDistribute={(toolKeys, mode) => doDistribute(selected, toolKeys, mode)}
-          onConverge={() => setConvergeTarget(selected)} />
+          onConverge={() => setConvergeTarget(selected)}
+          onEditTags={() => setTagEdit({ names: [selected.name], initial: selected.tags ?? [] })} />
       )}
       {batchDeleteOpen && (
         <ConfirmDialog danger title={`批量删除 ${batchSkills.length} 个技能`}
@@ -551,6 +730,105 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
             </ul>
           </>}
           onCancel={() => setConvergeTarget(null)} onConfirm={doConverge} />
+      )}
+      {presetEdit && (
+        <PresetEditDialog preset={presetEdit === "new" ? null : presetEdit}
+          skills={scan?.skills ?? []}
+          onClose={() => setPresetEdit(null)}
+          onSave={(id, name, members) => {
+            setPresetEdit(null);
+            doMeta(`skill-preset-save:${name}`, `保存预设 ${name}`,
+              () => invoke<string>("save_skill_preset", { id, name, members }));
+          }}
+          onDelete={(preset) => {
+            setPresetEdit(null);
+            doMeta(`skill-preset-delete:${preset.id}`, `删除预设 ${preset.name}`,
+              () => invoke<string>("delete_skill_preset", { id: preset.id }));
+          }} />
+      )}
+      {presetApply && scan && (
+        <PresetApplyDialog preset={presetApply} skills={scan.skills}
+          tools={detectedTools} initialTool={effectivePresetTool}
+          onClose={() => setPresetApply(null)}
+          onApply={(toolKey, enable, mode) => {
+            setPresetApply(null);
+            doMeta(`skill-preset-apply:${presetApply.id}:${toolKey}:${enable}`,
+              `${enable ? "启用" : "停用"}预设 ${presetApply.name}`,
+              () => invoke<string>("apply_skill_preset",
+                { id: presetApply.id, toolKey, enable, mode }));
+          }} />
+      )}
+      {tagEdit && (
+        <TagEditDialog names={tagEdit.names} initial={tagEdit.initial}
+          allTags={scan?.all_tags ?? []}
+          onClose={() => setTagEdit(null)}
+          onSave={(tags, mode) => {
+            const names = tagEdit.names;
+            setTagEdit(null);
+            doMeta(`skill-tags:${names.join(",")}`, `设置标签 ${names.join(", ")}`,
+              () => invoke<string>("set_skill_tags", { names, tags, mode }));
+          }} />
+      )}
+      {toolEdit && (
+        <ToolEditDialog tool={toolEdit === "new" ? null : toolEdit}
+          onClose={() => setToolEdit(null)}
+          onSaveCustom={(key, label, installDir, command) => {
+            setToolEdit(null);
+            doMeta(`skill-custom-tool:${key}`, `保存自定义工具 ${label}`,
+              () => invoke<string>("save_custom_skill_tool",
+                { key, label, installDir, command }));
+          }}
+          onDeleteCustom={(tool) => {
+            setToolEdit(null);
+            doMeta(`skill-custom-tool-delete:${tool.key}`, `删除自定义工具 ${tool.label}`,
+              () => invoke<string>("delete_custom_skill_tool", { key: tool.key }));
+          }}
+          onSaveOverride={(tool, installDir, command) => {
+            setToolEdit(null);
+            doMeta(`skill-tool-override:${tool.key}`, `覆盖 ${tool.label} 路径`,
+              () => invoke<string>("set_skill_tool_override",
+                { key: tool.key, installDir, command }));
+          }} />
+      )}
+      {badgeConfirm && (
+        <ConfirmDialog
+          danger={badgeConfirm.action === "remove" || badgeConfirm.action === "remove-shared"}
+          title={`${badgeConfirm.skill.name} · ${badgeConfirm.tool.label}`}
+          confirmLabel={
+            badgeConfirm.action === "install" ? `链接安装到 ${badgeConfirm.tool.label}`
+            : badgeConfirm.action.startsWith("enable") ? "重新启用"
+            : useTrash ? "确认移除（进回收站）" : "确认移除"}
+          body={<>
+            {badgeConfirm.action === "install" && (
+              <p>把 {badgeConfirm.skill.name} 以链接方式分发到 {badgeConfirm.tool.label}
+                （{badgeConfirm.tool.install_dir}），真实文件在 PilotDock 仓库，
+                更新一处多工具生效；同名已存在时跳过不覆盖。</p>
+            )}
+            {badgeConfirm.action === "enable" && (
+              <p>重新启用 {badgeConfirm.skill.name} 在 {badgeConfirm.tool.label} 的位置
+                （去掉 .disabled 后缀，文件不删）。</p>
+            )}
+            {badgeConfirm.action === "enable-shared" && (
+              <p>该技能在通用共享目录中已禁用，重新启用后所有读取通用目录的工具都会加载。</p>
+            )}
+            {badgeConfirm.action === "remove" && (
+              <p>从 {badgeConfirm.tool.label} 移除 {badgeConfirm.skill.name}：
+                链接只删链接、副本{useTrash ? "进回收站" : "直接删除"}，其它工具位置不受影响。</p>
+            )}
+            {badgeConfirm.action === "remove-shared" && (
+              <p>该技能经通用共享目录对 {badgeConfirm.tool.label} 可见。
+                移除共享位置后，所有读取通用目录的工具（Codex/Cursor/Copilot/Cline/Warp 等）
+                都将看不到它。链接只删链接、副本{useTrash ? "进回收站" : "直接删除"}。</p>
+            )}
+            {badgeConfirm.paths.length > 0 && (
+              <ul className="mono mt-2 space-y-1 text-[12px]">
+                {badgeConfirm.paths.map((path) => (
+                  <li key={path} className="break-all">{path}</li>
+                ))}
+              </ul>
+            )}
+          </>}
+          onCancel={() => setBadgeConfirm(null)} onConfirm={doBadgeConfirm} />
       )}
       {installOpen && (
         <InstallDialog tools={scan?.tools ?? []} toast={toast}
@@ -610,8 +888,9 @@ export function SkillsPage({ toast, useTrash, nav, goAiTools }: {
   );
 }
 
-function ToolCard({ tool, toast, active, onFilter }: {
-  tool: SkillToolInfo; toast: (m: string) => void; active: boolean; onFilter: () => void;
+function ToolCard({ tool, toast, active, onFilter, onEdit }: {
+  tool: SkillToolInfo; toast: (m: string) => void; active: boolean;
+  onFilter: () => void; onEdit: () => void;
 }) {
   return (
     <div className={`rounded-2xl bg-white p-4 shadow-sm ring-1 ${active ? "ring-2 ring-[#185CE5]" : "ring-[#C3C6D7]/60"}`}>
@@ -620,6 +899,8 @@ function ToolCard({ tool, toast, active, onFilter }: {
         {tool.detected
           ? <Badge tone="green" dot="green">已检测到</Badge>
           : <Badge tone="gray" dot="gray">未检测到</Badge>}
+        {tool.custom && <Badge tone="gray">自定义</Badge>}
+        {tool.overridden && <Badge tone="amber">路径已覆盖</Badge>}
         <span className="ml-auto text-[12px] text-[#434655]">
           自有 {tool.own_count} 个
           {tool.shared_count > 0 && tool.key !== "agents" && ` · 通用可见 ${tool.shared_count} 个`}
@@ -638,12 +919,15 @@ function ToolCard({ tool, toast, active, onFilter }: {
         <button className={btnGhost + " px-3 py-1.5 text-[12px]"} onClick={onFilter}>
           {active ? "取消筛选" : "只看该工具"}
         </button>
+        <button className={btnGhost + " px-3 py-1.5 text-[12px]"} onClick={onEdit}>
+          {tool.custom ? "编辑工具" : "覆盖路径"}
+        </button>
       </div>
     </div>
   );
 }
 
-function SkillDrawer({ skill, updateInfo, toast, tools, onClose, onDelete, onUpdate, onToggle, onDistribute, onConverge }: {
+function SkillDrawer({ skill, updateInfo, toast, tools, onClose, onDelete, onUpdate, onToggle, onDistribute, onConverge, onEditTags }: {
   skill: SkillAggregate;
   updateInfo: SkillUpdateInfo | undefined;
   toast: (m: string) => void;
@@ -654,6 +938,7 @@ function SkillDrawer({ skill, updateInfo, toast, tools, onClose, onDelete, onUpd
   onToggle: (path: string, enable: boolean) => void;
   onDistribute: (toolKeys: string[], mode: string) => void;
   onConverge: () => void;
+  onEditTags: () => void;
 }) {
   useEscape(onClose);
   const badge = skillUpdateBadge(updateInfo);
@@ -734,6 +1019,22 @@ function SkillDrawer({ skill, updateInfo, toast, tools, onClose, onDelete, onUpd
                   : "尚未检查，点页面顶部「检查全部更新」"}
             </dd>
           </dl>
+
+          <div className="mt-4 flex flex-wrap items-center gap-1.5">
+            <span className="text-[12px] font-semibold">标签</span>
+            {(skill.tags ?? []).map((tag) => (
+              <span key={tag}
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${tagColorClass(tag)}`}>
+                {tag}
+              </span>
+            ))}
+            {(skill.tags?.length ?? 0) === 0 && (
+              <span className="text-[12px] text-[#434655]">未打标签</span>
+            )}
+            <button className={btnGhost + " px-3 py-1 text-[12px]"} onClick={onEditTags}>
+              编辑标签
+            </button>
+          </div>
 
           <div className="mt-4 flex flex-wrap gap-2">
             {!skill.system_only && skill.source.kind !== "local" && (
@@ -1115,5 +1416,362 @@ function InstallDialog({ tools, toast, onClose, onInstall }: {
       </div>
     </div>,
     document.body,
+  );
+}
+
+
+// ---------- 预设 / 标签 / 自定义工具对话框（v0.2.4） ----------
+
+function DialogShell({ title, onClose, children }: {
+  title: string; onClose: () => void; children: React.ReactNode;
+}) {
+  useEscape(onClose);
+  return createPortal(
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/35 p-4" onClick={onClose}>
+      <div className="modal max-h-[92vh] w-[600px] max-w-full overflow-y-auto rounded-2xl bg-white p-5 shadow-2xl"
+        role="dialog" aria-label={title} onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center">
+          <h2 className="text-[16px] font-bold">{title}</h2>
+          <button className="ml-auto rounded-lg px-2 py-1 hover:bg-[#EFF4FF]" onClick={onClose}
+            aria-label="关闭（Esc）">✕</button>
+        </div>
+        {children}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function PresetEditDialog({ preset, skills, onClose, onSave, onDelete }: {
+  preset: SkillPreset | null;
+  skills: SkillAggregate[];
+  onClose: () => void;
+  onSave: (id: string, name: string, members: string[]) => void;
+  onDelete: (preset: SkillPreset) => void;
+}) {
+  const [name, setName] = useState(preset?.name ?? "");
+  const [members, setMembers] = useState<Set<string>>(new Set(preset?.members ?? []));
+  const [query, setQuery] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const candidates = skills
+    .filter((s) => !s.system_only)
+    .filter((s) => !query.trim()
+      || `${s.name} ${s.description} ${(s.tags ?? []).join(" ")}`.toLowerCase()
+        .includes(query.trim().toLowerCase()));
+  const toggle = (n: string) => {
+    const next = new Set(members);
+    if (next.has(n)) next.delete(n); else next.add(n);
+    setMembers(next);
+  };
+  return (
+    <DialogShell title={preset ? `编辑预设「${preset.name}」` : "新建预设"} onClose={onClose}>
+      <label className="mt-4 block text-[12px] font-medium">
+        预设名
+        <input className={`${inputCls} mt-1 w-full`} value={name} autoFocus
+          onChange={(e) => setName(e.target.value)} placeholder="如 前端开发" />
+      </label>
+      <input className={`${inputCls} mt-3 w-full`} value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        placeholder="搜索技能加入预设（名称/描述/标签）" aria-label="搜索技能" />
+      <p className="mt-2 text-[12px] text-[#434655]">
+        已选 {members.size} 个
+        {[...members].filter((m) => !skills.some((s) => s.name === m)).length > 0
+          && `（含 ${[...members].filter((m) => !skills.some((s) => s.name === m)).length} 个未安装，保留引用）`}
+      </p>
+      <div className="mt-2 max-h-[320px] space-y-1 overflow-y-auto">
+        {candidates.slice(0, 120).map((skill) => (
+          <label key={skill.name}
+            className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] hover:bg-[#F8F9FF]">
+            <input type="checkbox" checked={members.has(skill.name)}
+              onChange={() => toggle(skill.name)} />
+            <span className="mono font-medium">{skill.name}</span>
+            <span className="min-w-0 flex-1 truncate text-[12px] text-[#434655]">
+              {skill.description}
+            </span>
+            {(skill.tags ?? []).map((tag) => (
+              <span key={tag}
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${tagColorClass(tag)}`}>
+                {tag}
+              </span>
+            ))}
+          </label>
+        ))}
+        {candidates.length === 0 && (
+          <p className="py-6 text-center text-[12px] text-[#434655]">没有符合条件的技能</p>
+        )}
+        {candidates.length > 120 && (
+          <p className="py-2 text-center text-[12px] text-[#434655]">
+            仅显示前 120 个，请搜索缩小范围
+          </p>
+        )}
+      </div>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <button className={btnPrimary} disabled={!name.trim()}
+          onClick={() => onSave(preset?.id ?? "", name.trim(), [...members])}>
+          保存预设
+        </button>
+        <button className={btnGhost} onClick={onClose}>取消</button>
+        {preset && !confirmDelete && (
+          <button className="ml-auto rounded-lg px-3 py-2 text-[13px] font-medium text-[#BA1A1A] hover:bg-[#FFDAD6]/50"
+            onClick={() => setConfirmDelete(true)}>
+            删除预设
+          </button>
+        )}
+        {preset && confirmDelete && (
+          <button className="ml-auto rounded-lg bg-[#BA1A1A] px-3 py-2 text-[13px] font-semibold text-white"
+            onClick={() => onDelete(preset)}>
+            确认删除（技能不受影响）
+          </button>
+        )}
+      </div>
+    </DialogShell>
+  );
+}
+
+function PresetApplyDialog({ preset, skills, tools, initialTool, onClose, onApply }: {
+  preset: SkillPreset;
+  skills: SkillAggregate[];
+  tools: SkillToolInfo[];
+  initialTool: string;
+  onClose: () => void;
+  onApply: (toolKey: string, enable: boolean, mode: string) => void;
+}) {
+  const [toolKey, setToolKey] = useState(initialTool);
+  const [mode, setMode] = useState("link");
+  const state = presetApplyState(preset, skills, toolKey);
+  const tool = tools.find((t) => t.key === toolKey);
+  return (
+    <DialogShell title={`预设「${preset.name}」整组启用/停用`} onClose={onClose}>
+      <label className="mt-4 block text-[12px] font-medium">
+        目标工具
+        <select className={`${inputCls} mt-1 w-full`} value={toolKey}
+          onChange={(e) => setToolKey(e.target.value)}>
+          {tools.map((t) => (
+            <option key={t.key} value={t.key}>{t.label}</option>
+          ))}
+        </select>
+      </label>
+      <p className="mt-3 text-[13px]">
+        当前状态：<span className="font-semibold">{state.label}</span>
+        <span className="text-[#434655]">（成员 {preset.members.length} 个：
+          {preset.members.join("、") || "空"}）</span>
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-3 text-[12px]">
+        <span className="font-medium">启用时分发方式</span>
+        <label className="flex items-center gap-1.5">
+          <input type="radio" name="preset-mode" checked={mode === "link"}
+            onChange={() => setMode("link")} /> 链接（推荐）
+        </label>
+        <label className="flex items-center gap-1.5">
+          <input type="radio" name="preset-mode" checked={mode === "copy"}
+            onChange={() => setMode("copy")} /> 复制
+        </label>
+      </div>
+      <p className="mt-3 text-[12px] leading-relaxed text-[#434655]">
+        启用：已启用的跳过、已禁用的恢复、未装到 {tool?.label} 的按所选方式分发。
+        停用：{tool?.label} 自有位置改名 .disabled（不删除，可恢复）；
+        在通用共享目录的成员无法只对单个工具停用，会跳过并在结果中说明。
+        确认后后台串行执行，不锁界面。
+      </p>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <button className={btnPrimary} disabled={!toolKey || preset.members.length === 0}
+          onClick={() => onApply(toolKey, true, mode)}>
+          整组启用
+        </button>
+        <button className={btnGhost} disabled={!toolKey || preset.members.length === 0}
+          onClick={() => onApply(toolKey, false, mode)}>
+          整组停用
+        </button>
+        <button className={btnGhost} onClick={onClose}>取消</button>
+      </div>
+    </DialogShell>
+  );
+}
+
+function TagEditDialog({ names, initial, allTags, onClose, onSave }: {
+  names: string[];
+  initial: string[];
+  allTags: string[];
+  onClose: () => void;
+  onSave: (tags: string[], mode: string) => void;
+}) {
+  const [selected, setSelected] = useState<Set<string>>(new Set(initial));
+  const [input, setInput] = useState("");
+  const [mode, setMode] = useState(names.length > 1 ? "add" : "replace");
+  const toggle = (tag: string) => {
+    const next = new Set(selected);
+    if (next.has(tag)) next.delete(tag); else next.add(tag);
+    setSelected(next);
+  };
+  const addFromInput = () => {
+    const parts = input.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    const next = new Set(selected);
+    for (const part of parts) next.add(part);
+    setSelected(next);
+    setInput("");
+  };
+  return (
+    <DialogShell title={names.length === 1 ? `编辑标签 · ${names[0]}` : `批量打标签（${names.length} 个技能）`}
+      onClose={onClose}>
+      <div className="mt-4 flex flex-wrap gap-1.5">
+        {[...selected].map((tag) => (
+          <button key={tag} title="点击移除"
+            className={`rounded-full px-2.5 py-1 text-[12px] font-medium ${tagColorClass(tag)}`}
+            onClick={() => toggle(tag)}>
+            {tag} ✕
+          </button>
+        ))}
+        {selected.size === 0 && (
+          <span className="text-[12px] text-[#434655]">暂无标签，在下方添加</span>
+        )}
+      </div>
+      <div className="mt-3 flex gap-2">
+        <input className={`${inputCls} flex-1`} value={input} autoFocus
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter") addFromInput(); }}
+          placeholder="输入标签，逗号/空格分隔多个，回车添加" aria-label="新标签" />
+        <button className={btnGhost} onClick={addFromInput}>添加</button>
+      </div>
+      {allTags.length > 0 && (
+        <>
+          <p className="mt-4 text-[12px] font-medium">已有标签（点击选用）</p>
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {allTags.map((tag) => (
+              <button key={tag}
+                className={`rounded-full px-2.5 py-1 text-[12px] font-medium ring-1 ${
+                  selected.has(tag)
+                    ? tagColorClass(tag) + " ring-current"
+                    : "bg-white text-[#434655] ring-[#C3C6D7] hover:bg-[#EFF4FF]"}`}
+                onClick={() => toggle(tag)}>
+                {tag}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+      {names.length > 1 && (
+        <div className="mt-4 flex flex-wrap gap-3 text-[12px]">
+          <label className="flex items-center gap-1.5">
+            <input type="radio" name="tag-mode" checked={mode === "add"}
+              onChange={() => setMode("add")} /> 追加到现有标签
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="radio" name="tag-mode" checked={mode === "replace"}
+              onChange={() => setMode("replace")} /> 覆盖为所选标签
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="radio" name="tag-mode" checked={mode === "remove"}
+              onChange={() => setMode("remove")} /> 移除所选标签
+          </label>
+        </div>
+      )}
+      <div className="mt-4 flex gap-2">
+        <button className={btnPrimary}
+          onClick={() => { addFromInput(); onSave([...selected, ...input.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean)], mode); }}>
+          保存标签
+        </button>
+        <button className={btnGhost} onClick={onClose}>取消</button>
+      </div>
+    </DialogShell>
+  );
+}
+
+function ToolEditDialog({ tool, onClose, onSaveCustom, onDeleteCustom, onSaveOverride }: {
+  tool: SkillToolInfo | null;
+  onClose: () => void;
+  onSaveCustom: (key: string, label: string, installDir: string, command: string) => void;
+  onDeleteCustom: (tool: SkillToolInfo) => void;
+  onSaveOverride: (tool: SkillToolInfo, installDir: string, command: string) => void;
+}) {
+  const isCustom = !tool || tool.custom;
+  const [key, setKey] = useState(tool?.key ?? "");
+  const [label, setLabel] = useState(tool?.label ?? "");
+  const [dir, setDir] = useState(tool?.install_dir ?? "");
+  const [command, setCommand] = useState(tool?.command ?? "");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  return (
+    <DialogShell
+      title={!tool ? "新增自定义工具" : tool.custom ? `编辑自定义工具「${tool.label}」` : `覆盖 ${tool.label} 的 Skills 路径`}
+      onClose={onClose}>
+      {isCustom ? (
+        <div className="mt-4 space-y-3">
+          <label className="block text-[12px] font-medium">
+            工具名称
+            <input className={`${inputCls} mt-1 w-full`} value={label} autoFocus
+              onChange={(e) => setLabel(e.target.value)} placeholder="如 我的智能体" />
+          </label>
+          <label className="block text-[12px] font-medium">
+            工具键（小写字母/数字/连字符，创建后不可改）
+            <input className={`${inputCls} mono mt-1 w-full`} value={key}
+              disabled={!!tool}
+              onChange={(e) => setKey(e.target.value.trim().toLowerCase())}
+              placeholder="如 my-agent" />
+          </label>
+          <label className="block text-[12px] font-medium">
+            Skills 目录（绝对路径或 ~/相对）
+            <input className={`${inputCls} mono mt-1 w-full`} value={dir}
+              onChange={(e) => setDir(e.target.value)}
+              placeholder="如 ~/.my-agent/skills" />
+          </label>
+          <label className="block text-[12px] font-medium">
+            检测命令（可选，单个命令名）
+            <input className={`${inputCls} mono mt-1 w-full`} value={command}
+              onChange={(e) => setCommand(e.target.value)} placeholder="如 my-agent" />
+          </label>
+          <p className="text-[12px] leading-relaxed text-[#434655]">
+            保存后 Skills 页与 AI 工具页同步出现；删除自定义工具只删配置，不删目录内容。
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button className={btnPrimary} disabled={!key.trim() || !label.trim() || !dir.trim()}
+              onClick={() => onSaveCustom(key.trim(), label.trim(), dir.trim(), command.trim())}>
+              保存工具
+            </button>
+            <button className={btnGhost} onClick={onClose}>取消</button>
+            {tool && !confirmDelete && (
+              <button className="ml-auto rounded-lg px-3 py-2 text-[13px] font-medium text-[#BA1A1A] hover:bg-[#FFDAD6]/50"
+                onClick={() => setConfirmDelete(true)}>
+                删除工具配置
+              </button>
+            )}
+            {tool && confirmDelete && (
+              <button className="ml-auto rounded-lg bg-[#BA1A1A] px-3 py-2 text-[13px] font-semibold text-white"
+                onClick={() => onDeleteCustom(tool)}>
+                确认删除（目录内容不动）
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="mt-4 space-y-3">
+          <p className="text-[12px] leading-relaxed text-[#434655]">
+            默认目录与你机器实际不符时（如 WorkBuddy 版本差异），填实际 Skills 目录覆盖；
+            原自有旧路径仍会扫描。清空并保存即恢复默认。
+          </p>
+          <label className="block text-[12px] font-medium">
+            Skills 目录（绝对路径或 ~/相对）
+            <input className={`${inputCls} mono mt-1 w-full`} value={dir} autoFocus
+              onChange={(e) => setDir(e.target.value)} />
+          </label>
+          <label className="block text-[12px] font-medium">
+            检测命令（可选，留空用默认）
+            <input className={`${inputCls} mono mt-1 w-full`} value={command}
+              onChange={(e) => setCommand(e.target.value)} />
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <button className={btnPrimary}
+              onClick={() => onSaveOverride(tool!, dir.trim(), command.trim())}>
+              保存覆盖
+            </button>
+            {tool!.overridden && (
+              <button className={btnGhost}
+                onClick={() => onSaveOverride(tool!, "", "")}>
+                清除覆盖恢复默认
+              </button>
+            )}
+            <button className={btnGhost} onClick={onClose}>取消</button>
+          </div>
+        </div>
+      )}
+    </DialogShell>
   );
 }

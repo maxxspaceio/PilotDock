@@ -83,9 +83,11 @@ pub const SKILL_TOOLS: &[SkillToolDef] = &[
     },
     SkillToolDef {
         key: "antigravity", label: "Antigravity",
-        install_dir: ".gemini/antigravity/skills", own_dirs: &[".gemini/antigravity/skills"],
-        config_dirs: &[".gemini/antigravity"], command: "",
-        reads_agents: false, note: "",
+        install_dir: ".gemini/config/skills",
+        own_dirs: &[".gemini/config/skills", ".gemini/antigravity/skills"],
+        config_dirs: &[".gemini/antigravity", ".gemini/config"], command: "",
+        reads_agents: false,
+        note: "现行全局目录 ~/.gemini/config/skills；~/.gemini/antigravity/skills 为旧路径，双扫、安装写入前者（参考 skills-manager 适配表核实）。",
     },
     SkillToolDef {
         key: "qwen", label: "Qwen Code",
@@ -94,17 +96,153 @@ pub const SKILL_TOOLS: &[SkillToolDef] = &[
         reads_agents: true, note: "另读取通用 ~/.agents/skills。",
     },
     SkillToolDef {
-        key: "codebuddy", label: "CodeBuddy / WorkBuddy",
+        key: "codebuddy", label: "CodeBuddy",
         install_dir: ".codebuddy/skills", own_dirs: &[".codebuddy/skills"],
         config_dirs: &[".codebuddy"], command: "codebuddy",
         reads_agents: false, note: "腾讯 CodeBuddy CLI 配置目录 ~/.codebuddy（含 skills/）。",
+    },
+    // v0.2.4 扩展（路径参考 xingkongliang/skills-manager 适配表逐项核对，
+    // 与各工具公开文档一致；命令名不确切的留空，只靠配置目录检测）
+    SkillToolDef {
+        key: "workbuddy", label: "WorkBuddy",
+        install_dir: ".workbuddy/skills", own_dirs: &[".workbuddy/skills"],
+        config_dirs: &[".workbuddy"], command: "",
+        reads_agents: false, note: "WorkBuddy 国内版用户技能目录 ~/.workbuddy/skills。",
+    },
+    SkillToolDef {
+        key: "workbuddy_overseas", label: "WorkBuddy AI",
+        install_dir: ".workbuddy-ai/skills", own_dirs: &[".workbuddy-ai/skills"],
+        config_dirs: &[".workbuddy-ai"], command: "",
+        reads_agents: false, note: "WorkBuddy 海外版数据目录 ~/.workbuddy-ai，技能在其 skills/ 下。",
+    },
+    SkillToolDef {
+        key: "trae", label: "TRAE IDE",
+        install_dir: ".trae/skills", own_dirs: &[".trae/skills"],
+        config_dirs: &[".trae"], command: "",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "trae_cn", label: "TRAE CN",
+        install_dir: ".trae-cn/skills", own_dirs: &[".trae-cn/skills"],
+        config_dirs: &[".trae-cn"], command: "",
+        reads_agents: false, note: "国内版全局目录 ~/.trae-cn/skills。",
+    },
+    SkillToolDef {
+        key: "kiro", label: "Kiro CLI",
+        install_dir: ".kiro/skills", own_dirs: &[".kiro/skills"],
+        config_dirs: &[".kiro"], command: "",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "amp", label: "Amp",
+        install_dir: ".config/agents/skills", own_dirs: &[".config/agents/skills"],
+        config_dirs: &[".config/agents"], command: "amp",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "goose", label: "Goose",
+        install_dir: ".config/goose/skills", own_dirs: &[".config/goose/skills"],
+        config_dirs: &[".config/goose"], command: "goose",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "cline", label: "Cline",
+        install_dir: ".agents/skills", own_dirs: &[],
+        config_dirs: &[".cline"], command: "",
+        reads_agents: true, note: "全局技能读通用 ~/.agents/skills，安装即写入通用目录。",
+    },
+    SkillToolDef {
+        key: "roo", label: "Roo Code",
+        install_dir: ".roo/skills", own_dirs: &[".roo/skills"],
+        config_dirs: &[".roo"], command: "",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "continue", label: "Continue",
+        install_dir: ".continue/skills", own_dirs: &[".continue/skills"],
+        config_dirs: &[".continue"], command: "",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "openclaw", label: "OpenClaw",
+        install_dir: ".openclaw/skills", own_dirs: &[".openclaw/skills"],
+        config_dirs: &[".openclaw"], command: "openclaw",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "warp", label: "Warp",
+        install_dir: ".agents/skills", own_dirs: &[],
+        config_dirs: &[".warp"], command: "",
+        reads_agents: true, note: "全局技能读通用 ~/.agents/skills，安装即写入通用目录。",
+    },
+    SkillToolDef {
+        key: "zcode", label: "ZCode",
+        install_dir: ".zcode/skills", own_dirs: &[".zcode/skills"],
+        config_dirs: &[".zcode"], command: "",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "crush", label: "Crush",
+        install_dir: ".config/crush/skills", own_dirs: &[".config/crush/skills"],
+        config_dirs: &[".config/crush"], command: "crush",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "kilo", label: "Kilo Code",
+        install_dir: ".kilocode/skills", own_dirs: &[".kilocode/skills"],
+        config_dirs: &[".kilocode"], command: "",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "droid", label: "Droid",
+        install_dir: ".factory/skills", own_dirs: &[".factory/skills"],
+        config_dirs: &[".factory"], command: "droid",
+        reads_agents: false, note: "Factory Droid 配置目录 ~/.factory。",
+    },
+    SkillToolDef {
+        key: "qoder", label: "Qoder",
+        install_dir: ".qoder/skills", own_dirs: &[".qoder/skills"],
+        config_dirs: &[".qoder"], command: "",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "minimax", label: "MiniMax Code",
+        install_dir: ".minimax/skills", own_dirs: &[".minimax/skills"],
+        config_dirs: &[".minimax"], command: "",
+        reads_agents: true, note: "另读取通用 ~/.agents/skills。",
+    },
+    SkillToolDef {
+        key: "gitlab_duo", label: "GitLab Duo",
+        install_dir: "AppData/Roaming/GitLab/duo/skills",
+        own_dirs: &["AppData/Roaming/GitLab/duo/skills"],
+        config_dirs: &["AppData/Roaming/GitLab/duo"], command: "glab",
+        reads_agents: true,
+        note: "Windows 配置家目录 %APPDATA%\\GitLab\\duo；另读取通用 ~/.agents/skills。设了 GLAB_CONFIG_DIR 时请在工具卡覆盖路径。",
+    },
+    SkillToolDef {
+        key: "openhands", label: "OpenHands",
+        install_dir: ".openhands/skills", own_dirs: &[".openhands/skills"],
+        config_dirs: &[".openhands"], command: "",
+        reads_agents: false, note: "",
+    },
+    SkillToolDef {
+        key: "hermes", label: "Hermes Agent",
+        install_dir: ".hermes/skills", own_dirs: &[".hermes/skills"],
+        config_dirs: &[".hermes"], command: "hermes",
+        reads_agents: false, note: "技能可按分类子目录嵌套，扫描含一层分类目录。",
+    },
+    SkillToolDef {
+        key: "kimi", label: "Kimi Code CLI",
+        install_dir: ".kimi-code/skills", own_dirs: &[".kimi-code/skills"],
+        config_dirs: &[".kimi-code", ".kimi"], command: "kimi",
+        reads_agents: false, note: "",
     },
     SkillToolDef {
         key: "agents", label: "通用 (.agents)",
         install_dir: ".agents/skills", own_dirs: &[".agents/skills"],
         config_dirs: &[".agents"], command: "",
         reads_agents: false,
-        note: "多工具共同读取的通用目录；装到这里 Codex / Cursor / Copilot 均可见。徽标为推导，不重复计数。",
+        note: "多工具共同读取的通用目录；装到这里 Codex / Cursor / Copilot / Cline / Warp 等均可见。徽标为推导，不重复计数。",
     },
 ];
 
@@ -112,32 +250,289 @@ pub fn skill_tool_def(key: &str) -> Option<&'static SkillToolDef> {
     SKILL_TOOLS.iter().find(|t| t.key == key)
 }
 
-/// 扫描根：一个物理目录 + 归属工具键（通用目录推导多个工具徽标）。
-pub struct SkillRootDef {
-    pub rel_dir: &'static str,
-    /// 物理归属（计数归它，避免重复计数）
-    pub owner_key: &'static str,
-    /// 该目录下技能应用到的全部工具（徽标）
-    pub tool_keys: &'static [&'static str],
+// ---------- 动态注册表（内置 + 自定义工具 + 路径覆盖，v0.2.4） ----------
+
+/// 用户自定义工具（名称 + skills 目录 + 可选命令），落盘 skills-meta.json。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CustomSkillTool {
+    pub key: String,
+    pub label: String,
+    /// skills 目录：绝对路径 / ~/相对 / 相对主目录均可
+    pub install_dir: String,
+    #[serde(default)]
+    pub command: String,
 }
 
-pub const SKILL_ROOTS: &[SkillRootDef] = &[
-    SkillRootDef { rel_dir: ".claude/skills", owner_key: "claude", tool_keys: &["claude"] },
-    SkillRootDef {
-        rel_dir: ".agents/skills", owner_key: "agents",
-        tool_keys: &["agents", "codex", "cursor", "copilot", "qwen"],
-    },
-    SkillRootDef { rel_dir: ".codex/skills", owner_key: "codex", tool_keys: &["codex"] },
-    SkillRootDef { rel_dir: ".cursor/skills", owner_key: "cursor", tool_keys: &["cursor"] },
-    SkillRootDef { rel_dir: ".gemini/skills", owner_key: "gemini", tool_keys: &["gemini"] },
-    SkillRootDef { rel_dir: ".copilot/skills", owner_key: "copilot", tool_keys: &["copilot"] },
-    SkillRootDef { rel_dir: ".codeium/windsurf/skills", owner_key: "windsurf", tool_keys: &["windsurf"] },
-    SkillRootDef { rel_dir: ".config/opencode/skills", owner_key: "opencode", tool_keys: &["opencode"] },
-    SkillRootDef { rel_dir: ".opencode/skills", owner_key: "opencode", tool_keys: &["opencode"] },
-    SkillRootDef { rel_dir: ".gemini/antigravity/skills", owner_key: "antigravity", tool_keys: &["antigravity"] },
-    SkillRootDef { rel_dir: ".qwen/skills", owner_key: "qwen", tool_keys: &["qwen"] },
-    SkillRootDef { rel_dir: ".codebuddy/skills", owner_key: "codebuddy", tool_keys: &["codebuddy"] },
-];
+/// 内置工具路径覆盖（如 WorkBuddy 实际目录与默认不符时用户自配）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillToolOverride {
+    pub install_dir: String,
+    #[serde(default)]
+    pub command: String,
+}
+
+/// 预设：命名的技能分组，可对某工具整组启用/停用。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+}
+
+/// Skills 元数据（预设/标签/自定义工具/覆盖），与安装清单分开落盘，
+/// 旧版本无此文件时全部为空，向后兼容。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SkillsMeta {
+    #[serde(default)]
+    pub presets: Vec<SkillPreset>,
+    /// skill 名 -> 标签列表
+    #[serde(default)]
+    pub tags: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub custom_tools: Vec<CustomSkillTool>,
+    #[serde(default)]
+    pub overrides: HashMap<String, SkillToolOverride>,
+}
+
+pub fn parse_skills_meta(text: &str) -> SkillsMeta {
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+/// 解析工具目录为绝对路径字符串：~/ 前缀或相对路径按主目录拼接，
+/// 绝对路径（盘符/根目录）原样。统一 / 分隔供比较，落盘展示由调用方转 PathBuf。
+pub fn resolve_tool_path(home: &str, raw: &str) -> String {
+    let raw = raw.trim().replace('\\', "/");
+    let home = home.trim_end_matches(['/', '\\']).replace('\\', "/");
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return format!("{home}/{}", rest.trim_start_matches('/'));
+    }
+    if raw == "~" {
+        return home;
+    }
+    let is_abs = raw.starts_with('/')
+        || (raw.len() >= 3 && raw.as_bytes()[1] == b':' && raw.as_bytes()[2] == b'/');
+    if is_abs {
+        raw.trim_end_matches('/').to_string()
+    } else {
+        format!("{home}/{}", raw.trim_start_matches('/'))
+    }
+}
+
+/// 校验用户填写的 skills 目录：非空、不含 .. 段、不能是主目录/盘符根
+/// （防把整个主目录当 skills 根导致误删）。
+pub fn validate_tool_dir(home: &str, raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("skills 目录不能为空".into());
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err("skills 目录不能含 .. 路径段".into());
+    }
+    let resolved = resolve_tool_path(home, raw);
+    let home_norm = home.trim_end_matches(['/', '\\']).replace('\\', "/").to_lowercase();
+    let norm = resolved.to_lowercase();
+    if norm == home_norm || norm.len() <= 3 {
+        return Err("skills 目录不能是主目录或盘符根".into());
+    }
+    Ok(resolved)
+}
+
+/// 自定义工具键校验：小写字母/数字/连字符/下划线，且不与内置键冲突。
+pub fn validate_custom_tool_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 40
+        || !key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err("工具键只能含小写字母、数字、连字符、下划线（1-40 字符）".into());
+    }
+    if skill_tool_def(key).is_some() {
+        return Err(format!("工具键 {key} 与内置工具冲突"));
+    }
+    Ok(())
+}
+
+/// 合并后的工具定义（绝对路径），Skills 页与 AI 工具页共用同一注册表。
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedSkillTool {
+    pub key: String,
+    pub label: String,
+    pub install_dir: String,
+    pub own_dirs: Vec<String>,
+    pub config_dirs: Vec<String>,
+    pub command: String,
+    pub reads_agents: bool,
+    pub note: String,
+    pub custom: bool,
+    pub overridden: bool,
+    /// 技能按分类子目录嵌套（Hermes）：扫描含一层分类目录
+    pub recursive: bool,
+}
+
+pub fn resolve_skill_tools(home: &str, meta: &SkillsMeta) -> Vec<ResolvedSkillTool> {
+    let mut out: Vec<ResolvedSkillTool> = Vec::new();
+    for def in SKILL_TOOLS {
+        let ov = meta.overrides.get(def.key);
+        let install_dir = match ov {
+            Some(o) if !o.install_dir.trim().is_empty() => {
+                resolve_tool_path(home, &o.install_dir)
+            }
+            _ => resolve_tool_path(home, def.install_dir),
+        };
+        // 覆盖后自有扫描目录 = 覆盖目录 + 原自有目录中非默认安装目录的旧路径
+        let mut own_dirs: Vec<String> = Vec::new();
+        if ov.is_some() {
+            own_dirs.push(install_dir.clone());
+            for d in def.own_dirs {
+                let abs = resolve_tool_path(home, d);
+                if abs.to_lowercase() != resolve_tool_path(home, def.install_dir).to_lowercase()
+                    && !own_dirs.iter().any(|x| x.to_lowercase() == abs.to_lowercase())
+                {
+                    own_dirs.push(abs);
+                }
+            }
+        } else {
+            for d in def.own_dirs {
+                own_dirs.push(resolve_tool_path(home, d));
+            }
+        }
+        out.push(ResolvedSkillTool {
+            key: def.key.to_string(),
+            label: def.label.to_string(),
+            install_dir,
+            own_dirs,
+            config_dirs: def.config_dirs.iter().map(|d| resolve_tool_path(home, d)).collect(),
+            command: ov
+                .map(|o| o.command.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| def.command.to_string()),
+            reads_agents: def.reads_agents,
+            note: def.note.to_string(),
+            custom: false,
+            overridden: ov.is_some(),
+            recursive: def.key == "hermes",
+        });
+    }
+    for custom in &meta.custom_tools {
+        if validate_custom_tool_key(&custom.key).is_err()
+            || out.iter().any(|t| t.key == custom.key)
+        {
+            continue; // 脏数据跳过，不让扫描崩
+        }
+        let install_dir = resolve_tool_path(home, &custom.install_dir);
+        out.push(ResolvedSkillTool {
+            key: custom.key.clone(),
+            label: custom.label.clone(),
+            own_dirs: vec![install_dir.clone()],
+            install_dir,
+            config_dirs: vec![],
+            command: custom.command.trim().to_string(),
+            reads_agents: false,
+            note: "自定义工具（删除只删配置，不删目录内容）。".into(),
+            custom: true,
+            overridden: false,
+            recursive: false,
+        });
+    }
+    out
+}
+
+/// 扫描根：一个物理目录 + 归属工具（通用目录推导多个工具徽标）。
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedSkillRoot {
+    pub dir: String,
+    pub owner_key: String,
+    pub owner_label: String,
+    pub tool_keys: Vec<String>,
+    pub recursive: bool,
+}
+
+pub fn build_skill_roots(tools: &[ResolvedSkillTool]) -> Vec<ResolvedSkillRoot> {
+    let agents_readers: Vec<String> = tools
+        .iter()
+        .filter(|t| t.reads_agents)
+        .map(|t| t.key.clone())
+        .collect();
+    let mut roots: Vec<ResolvedSkillRoot> = Vec::new();
+    for tool in tools {
+        for dir in &tool.own_dirs {
+            let norm = dir.to_lowercase();
+            if let Some(existing) = roots.iter_mut().find(|r| r.dir.to_lowercase() == norm) {
+                if !existing.tool_keys.contains(&tool.key) {
+                    existing.tool_keys.push(tool.key.clone());
+                }
+                continue;
+            }
+            let mut tool_keys = vec![tool.key.clone()];
+            if tool.key == "agents" {
+                for reader in &agents_readers {
+                    if !tool_keys.contains(reader) {
+                        tool_keys.push(reader.clone());
+                    }
+                }
+            }
+            roots.push(ResolvedSkillRoot {
+                dir: dir.clone(),
+                owner_key: tool.key.clone(),
+                owner_label: tool.label.clone(),
+                tool_keys,
+                recursive: tool.recursive,
+            });
+        }
+    }
+    roots
+}
+
+// ---------- 标签与预设（纯逻辑） ----------
+
+/// 标签校验与规范化：去空白、1-24 字符、无控制字符；返回规范化标签。
+pub fn normalize_tag(raw: &str) -> Result<String, String> {
+    let tag = raw.trim().to_string();
+    if tag.is_empty() || tag.chars().count() > 24 {
+        return Err("标签需为 1-24 个字符".into());
+    }
+    if tag.chars().any(|c| c.is_control() || c == ',' || c == '，') {
+        return Err("标签不能含逗号或控制字符".into());
+    }
+    Ok(tag)
+}
+
+/// 一组标签规范化：逐个校验、去重（大小写不敏感保留首个写法）、上限 12 个。
+pub fn normalize_tags(raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let tag = normalize_tag(item)?;
+        if !out.iter().any(|t| t.to_lowercase() == tag.to_lowercase()) {
+            out.push(tag);
+        }
+    }
+    if out.len() > 12 {
+        return Err("单个技能最多 12 个标签".into());
+    }
+    Ok(out)
+}
+
+/// 预设对某工具的应用状态：成员中已在该工具启用（有启用位置且徽标含该工具）的数量。
+/// 返回 (enabled, total)；成员技能不存在时计入 total 但不计 enabled。
+pub fn preset_apply_state(
+    preset: &SkillPreset,
+    skills: &[SkillAggregate],
+    tool_key: &str,
+) -> (usize, usize) {
+    let total = preset.members.len();
+    let enabled = preset
+        .members
+        .iter()
+        .filter(|name| {
+            skills.iter().any(|s| {
+                &s.name == *name
+                    && s.locations.iter().any(|loc| {
+                        !loc.disabled && loc.tool_keys.iter().any(|k| k == tool_key)
+                    })
+            })
+        })
+        .count();
+    (enabled, total)
+}
 
 // ---------- 数据模型（与前端 lib.ts 一一对应） ----------
 
@@ -155,6 +550,13 @@ pub struct SkillToolInfo {
     /// 经通用目录可见的技能数（reads_agents 的工具才有值）
     pub shared_count: usize,
     pub note: String,
+    /// 自定义工具 / 路径已被用户覆盖（工具卡可编辑/删除配置）
+    #[serde(default)]
+    pub custom: bool,
+    #[serde(default)]
+    pub overridden: bool,
+    #[serde(default)]
+    pub command: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -214,6 +616,9 @@ pub struct SkillAggregate {
     pub disabled_count: usize,
     #[serde(default)]
     pub all_disabled: bool,
+    /// 用户标签（skills-meta.json）
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -222,6 +627,12 @@ pub struct SkillsScan {
     pub tools: Vec<SkillToolInfo>,
     pub skills: Vec<SkillAggregate>,
     pub notes: Vec<String>,
+    /// 预设列表（v0.2.4）
+    #[serde(default)]
+    pub presets: Vec<SkillPreset>,
+    /// 全部已用标签（筛选下拉用，按使用数降序）
+    #[serde(default)]
+    pub all_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -800,6 +1211,7 @@ pub fn aggregate_skills(
                 disabled_count: group.iter().filter(|g| g.location.disabled).count(),
                 all_disabled: !group.is_empty()
                     && group.iter().all(|g| g.location.disabled),
+                tags: Vec::new(),
             }
         })
         .collect();
@@ -1036,10 +1448,11 @@ mod tests {
     }
 
     fn scanned(name: &str, owner: &str, kind: &str, hash: &str, canonical: &str) -> ScannedSkill {
-        let tool_keys: Vec<String> = SKILL_ROOTS
+        let tools = resolve_skill_tools("/home/u", &SkillsMeta::default());
+        let tool_keys: Vec<String> = build_skill_roots(&tools)
             .iter()
             .find(|r| r.owner_key == owner)
-            .map(|r| r.tool_keys.iter().map(|s| s.to_string()).collect())
+            .map(|r| r.tool_keys.clone())
             .unwrap_or_else(|| vec![owner.to_string()]);
         ScannedSkill {
             dir_name: name.into(),
@@ -1079,7 +1492,7 @@ mod tests {
         assert!(pdf.linked_same_source);
         assert!(!pdf.copies_inconsistent);
         // 通用目录推导 Codex/Cursor/Copilot 徽标 + Claude 自有
-        assert_eq!(pdf.tool_keys, vec!["claude", "codex", "cursor", "copilot", "qwen", "agents"]);
+        assert_eq!(pdf.tool_keys, vec!["claude", "codex", "cursor", "copilot", "qwen", "cline", "warp", "minimax", "gitlab_duo", "agents"]);
         assert_eq!(pdf.source.kind, "local");
     }
 
@@ -1120,5 +1533,66 @@ mod tests {
         assert!(is_protected_skill_path("C:\\Users\\Maxx\\.codex\\skills\\.system\\pdf"));
         assert!(!is_protected_skill_path("C:\\Users\\Maxx\\.codex\\skills\\pdf"));
         assert!(!is_protected_skill_path("C:\\Users\\Maxx\\.claude\\skills\\pdf"));
+    }
+
+    #[test]
+    fn registry_merge_custom_override_and_roots() {
+        let mut meta = SkillsMeta::default();
+        meta.custom_tools.push(CustomSkillTool {
+            key: "my-tool".into(), label: "My Tool".into(),
+            install_dir: "~/my/skills".into(), command: "mytool".into(),
+        });
+        meta.custom_tools.push(CustomSkillTool {
+            key: "claude".into(), label: "冲突".into(),
+            install_dir: "~/x/skills".into(), command: String::new(),
+        });
+        meta.overrides.insert("workbuddy".into(), SkillToolOverride {
+            install_dir: "D:/WB/skills".into(), command: String::new(),
+        });
+        let tools = resolve_skill_tools("/home/u", &meta);
+        let custom = tools.iter().find(|t| t.key == "my-tool").unwrap();
+        assert!(custom.custom);
+        assert_eq!(custom.install_dir, "/home/u/my/skills");
+        assert_eq!(tools.iter().filter(|t| t.key == "claude").count(), 1);
+        let wb = tools.iter().find(|t| t.key == "workbuddy").unwrap();
+        assert!(wb.overridden);
+        assert_eq!(wb.install_dir, "D:/WB/skills");
+        assert!(wb.own_dirs.iter().any(|d| d == "D:/WB/skills"));
+        // 通用根推导全部 reads_agents 工具，cline/warp 无自有根
+        let roots = build_skill_roots(&tools);
+        let agents = roots.iter().find(|r| r.owner_key == "agents").unwrap();
+        for k in ["codex", "cline", "warp", "minimax", "gitlab_duo"] {
+            assert!(agents.tool_keys.iter().any(|x| x == k), "agents 根应推导 {k}");
+        }
+        assert!(!roots.iter().any(|r| r.owner_key == "cline"));
+        assert!(roots.iter().any(|r| r.owner_key == "my-tool"));
+        assert!(validate_tool_dir("/home/u", "~").is_err());
+        assert!(validate_tool_dir("/home/u", "~/a/../skills").is_err());
+        assert_eq!(validate_tool_dir("/home/u", ".foo/skills").unwrap(), "/home/u/.foo/skills");
+    }
+
+    #[test]
+    fn tags_normalize_and_preset_state() {
+        assert_eq!(
+            normalize_tags(&[" 前端 ".into(), "前端".into(), "React".into(), "react".into()]).unwrap(),
+            vec!["前端".to_string(), "React".to_string()]
+        );
+        assert!(normalize_tag("a,b").is_err());
+        assert!(normalize_tag("").is_err());
+        let loc = |keys: &[&str], disabled: bool| SkillLocation {
+            tool_keys: keys.iter().map(|s| s.to_string()).collect(),
+            disabled, ..Default::default()
+        };
+        let skills = vec![
+            SkillAggregate { name: "a".into(), locations: vec![loc(&["claude"], false)], ..Default::default() },
+            SkillAggregate { name: "b".into(), locations: vec![loc(&["claude"], true)], ..Default::default() },
+            SkillAggregate { name: "c".into(), locations: vec![loc(&["cursor"], false)], ..Default::default() },
+        ];
+        let preset = SkillPreset {
+            id: "p1".into(), name: "前端".into(),
+            members: vec!["a".into(), "b".into(), "c".into(), "missing".into()],
+        };
+        assert_eq!(preset_apply_state(&preset, &skills, "claude"), (1, 4));
+        assert_eq!(preset_apply_state(&preset, &skills, "cursor"), (1, 4));
     }
 }

@@ -608,6 +608,10 @@ export interface SkillToolInfo {
   key: string; label: string; detected: boolean; detect_detail: string;
   install_dir: string; install_dir_exists: boolean;
   own_count: number; shared_count: number; note: string;
+  custom?: boolean; overridden?: boolean; command?: string;
+}
+export interface SkillPreset {
+  id: string; name: string; members: string[];
 }
 export interface SkillLocation {
   path: string; owner_key: string; owner_label: string; tool_keys: string[];
@@ -624,10 +628,11 @@ export interface SkillAggregate {
   valid: boolean; error: string; source: SkillSource;
   locations: SkillLocation[]; tool_keys: string[];
   linked_same_source: boolean; copies_inconsistent: boolean; system_only: boolean;
-  disabled_count: number; all_disabled: boolean;
+  disabled_count: number; all_disabled: boolean; tags?: string[];
 }
 export interface SkillsScan {
   checked_at: string; tools: SkillToolInfo[]; skills: SkillAggregate[]; notes: string[];
+  presets?: SkillPreset[]; all_tags?: string[];
 }
 export interface SkillUpdateInfo {
   name: string; status: "update" | "latest" | "unknown" | "error" | string;
@@ -647,7 +652,14 @@ export const SKILL_TOOL_LABELS: Record<string, string> = {
   claude: "Claude Code", codex: "Codex", cursor: "Cursor", gemini: "Gemini CLI",
   copilot: "Copilot", windsurf: "Windsurf", opencode: "OpenCode",
   antigravity: "Antigravity", qwen: "Qwen Code",
-  codebuddy: "CodeBuddy / WorkBuddy", agents: "通用 (.agents)",
+  codebuddy: "CodeBuddy", agents: "通用 (.agents)",
+  workbuddy: "WorkBuddy", workbuddy_overseas: "WorkBuddy AI",
+  trae: "TRAE IDE", trae_cn: "TRAE CN", kiro: "Kiro CLI", amp: "Amp",
+  goose: "Goose", cline: "Cline", roo: "Roo Code", continue: "Continue",
+  openclaw: "OpenClaw", warp: "Warp", zcode: "ZCode", crush: "Crush",
+  kilo: "Kilo Code", droid: "Droid", qoder: "Qoder",
+  minimax: "MiniMax Code", gitlab_duo: "GitLab Duo",
+  openhands: "OpenHands", hermes: "Hermes Agent", kimi: "Kimi Code CLI",
 };
 export function skillToolLabel(key: string): string {
   return SKILL_TOOL_LABELS[key] || key;
@@ -666,16 +678,77 @@ export function skillUpdateBadge(
   }
 }
 
+export interface SkillExtraFilter {
+  /** all / untagged / 具体标签 */
+  tag: string;
+  /** all / manifest / lock / git / local */
+  sourceKind: string;
+}
+
 export function filterSkills(
   skills: SkillAggregate[], query: string, toolKey: string,
+  extra: SkillExtraFilter = { tag: "all", sourceKind: "all" },
 ): SkillAggregate[] {
   const q = query.trim().toLowerCase();
   return skills.filter((s) => {
     if (toolKey !== "all" && !s.tool_keys.includes(toolKey)) return false;
+    if (extra.tag === "untagged" && (s.tags?.length ?? 0) > 0) return false;
+    if (extra.tag !== "all" && extra.tag !== "untagged"
+      && !(s.tags ?? []).some((t) => t.toLowerCase() === extra.tag.toLowerCase())) return false;
+    if (extra.sourceKind !== "all" && s.source.kind !== extra.sourceKind) return false;
     if (!q) return true;
-    const hay = `${s.name} ${s.description} ${s.source.label} ${s.tool_keys.map(skillToolLabel).join(" ")}`.toLowerCase();
+    const hay = `${s.name} ${s.description} ${s.source.label} ${(s.tags ?? []).join(" ")} ${s.tool_keys.map(skillToolLabel).join(" ")}`.toLowerCase();
     return hay.includes(q);
   });
+}
+
+/** 标签颜色：按名称哈希从克制色板自动分配（同名恒定）。 */
+const TAG_COLORS = [
+  "bg-[#EFF4FF] text-[#185CE5]", "bg-[#E6F4EA] text-[#0E7C47]",
+  "bg-[#FEF3E2] text-[#9A4D00]", "bg-[#F3E8FD] text-[#6D28D9]",
+  "bg-[#E0F2F7] text-[#0E7490]", "bg-[#FDE8EC] text-[#BE123C]",
+  "bg-[#EEF2E6] text-[#4D7C0F]", "bg-[#F1F1F4] text-[#434655]",
+];
+export function tagColorClass(tag: string): string {
+  let h = 0;
+  for (const ch of tag) h = (h * 31 + ch.codePointAt(0)!) >>> 0;
+  return TAG_COLORS[h % TAG_COLORS.length];
+}
+
+/** 预设对某工具的应用状态（与后端 preset_apply_state 一致）。 */
+export function presetApplyState(
+  preset: SkillPreset, skills: SkillAggregate[], toolKey: string,
+): { enabled: number; total: number; label: string } {
+  const total = preset.members.length;
+  const enabled = preset.members.filter((name) =>
+    skills.some((s) => s.name === name && s.locations.some(
+      (loc) => !loc.disabled && loc.tool_keys.includes(toolKey),
+    ))).length;
+  const label = total === 0 ? "空预设"
+    : enabled === total ? "全部启用 ✓"
+    : enabled === 0 ? "未启用"
+    : `部分启用 ${enabled}/${total}`;
+  return { enabled, total, label };
+}
+
+/**
+ * 卡片工具徽标状态：link/copy/disabled/none/shared。
+ * shared = 经通用共享目录可见（自有位置无），点击移除需走通用目录确认。
+ */
+export type SkillBadgeState = "link" | "copy" | "disabled" | "shared" | "none";
+export function skillBadgeState(skill: SkillAggregate, toolKey: string): SkillBadgeState {
+  const own = skill.locations.filter((l) => l.owner_key === toolKey);
+  const enabled = own.find((l) => !l.disabled);
+  if (enabled) return enabled.kind === "link" ? "link" : "copy";
+  if (own.length > 0) return "disabled";
+  const shared = skill.locations.some(
+    (l) => !l.disabled && l.tool_keys.includes(toolKey),
+  );
+  if (shared) return "shared";
+  const sharedDisabled = skill.locations.some(
+    (l) => l.disabled && l.tool_keys.includes(toolKey),
+  );
+  return sharedDisabled ? "disabled" : "none";
 }
 
 export type SkillStatusFilter =

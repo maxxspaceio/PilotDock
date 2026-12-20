@@ -311,7 +311,7 @@ export default function App() {
             <img src="/logo.png" alt="PilotDock" className="h-10 w-10 shrink-0 rounded-[10px]" />
             <div className="hidden lg:block">
               <div className="text-[15px] font-bold leading-tight">PilotDock</div>
-              <div className="text-[12px] text-[#434655]">领航台 · v0.2.0</div>
+              <div className="text-[12px] text-[#434655]">领航台 · v0.2.4</div>
             </div>
           </div>
           <nav className="mt-6 flex flex-col gap-1">

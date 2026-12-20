@@ -337,6 +337,48 @@ async fn import_skills_list(path: String) -> Result<String, String> {
     blocking(move || skills_fs::import_skills_list(&path)).await
 }
 
+/// 新建/更新技能预设（分组命名，成员多选）。
+#[tauri::command]
+async fn save_skill_preset(id: String, name: String, members: Vec<String>) -> Result<String, String> {
+    blocking(move || skills_fs::save_skill_preset(&id, &name, &members)).await
+}
+
+/// 删除技能预设（技能本身不受影响）。
+#[tauri::command]
+async fn delete_skill_preset(id: String) -> Result<String, String> {
+    blocking(move || skills_fs::delete_skill_preset(&id)).await
+}
+
+/// 对某工具整组启用/停用预设，后台队列执行。
+#[tauri::command]
+async fn apply_skill_preset(id: String, tool_key: String, enable: bool, mode: String) -> Result<String, String> {
+    blocking(move || skills_fs::apply_skill_preset(&id, &tool_key, enable, &mode)).await
+}
+
+/// 设置/添加/移除技能标签（支持批量）。
+#[tauri::command]
+async fn set_skill_tags(names: Vec<String>, tags: Vec<String>, mode: String) -> Result<String, String> {
+    blocking(move || skills_fs::set_skill_tags(&names, &tags, &mode)).await
+}
+
+/// 新增/更新自定义工具（名称+skills 目录+可选命令），只写配置。
+#[tauri::command]
+async fn save_custom_skill_tool(key: String, label: String, install_dir: String, command: String) -> Result<String, String> {
+    blocking(move || skills_fs::save_custom_skill_tool(&key, &label, &install_dir, &command)).await
+}
+
+/// 删除自定义工具配置（不删目录内容）。
+#[tauri::command]
+async fn delete_custom_skill_tool(key: String) -> Result<String, String> {
+    blocking(move || skills_fs::delete_custom_skill_tool(&key)).await
+}
+
+/// 覆盖/清除内置工具 skills 目录（空目录=清除恢复默认）。
+#[tauri::command]
+async fn set_skill_tool_override(key: String, install_dir: String, command: String) -> Result<String, String> {
+    blocking(move || skills_fs::set_skill_tool_override(&key, &install_dir, &command)).await
+}
+
 // ---------------- AI 工具（v0.2.0） ----------------
 
 /// AI 工具多路检测（注册表/命令/npm/扩展/配置目录）与总占用。
@@ -458,6 +500,8 @@ pub fn run() {
             check_skill_updates, update_skill,
             toggle_skill_location, distribute_skill, converge_skill,
             export_skills_list, import_skills_list,
+            save_skill_preset, delete_skill_preset, apply_skill_preset, set_skill_tags,
+            save_custom_skill_tool, delete_custom_skill_tool, set_skill_tool_override,
             scan_ai_tools, get_ai_tool_detail, clean_ai_tool_temp, read_ai_file_preview,
             get_ai_residual_preview, clean_ai_residuals,
             install_ai_tool, check_ai_tool_updates, read_ai_md_file, write_ai_md_file

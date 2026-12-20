@@ -222,7 +222,7 @@ export function invalidateAfterEnvChange() {
 
 /** Skills 扫描：落盘缓存切页秒开，手动「重新扫描」刷新；写操作后失效局部刷新 */
 export const skillsSlice = new CachedSlice<SkillsScan>({
-  key: "skills",
+  key: "skills-v2",
   stage: "正在扫描各工具 Skills 目录…",
   persist,
   loader: async () => {

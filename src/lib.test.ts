@@ -437,6 +437,39 @@ describe("Skills 管理（v0.2.0）", () => {
     expect(lines[1]).toContain("回收站");
     expect(lines[2]).toContain("不可删");
   });
+  it("标签/来源筛选、预设状态、徽标状态（v0.2.4）", async () => {
+    const { filterSkills, presetApplyState, skillBadgeState, tagColorClass } =
+      await import("./lib");
+    const loc = (owner: string, keys: string[], kind: string, disabled = false) => ({
+      path: `C:\\${owner}\\x`, owner_key: owner, owner_label: owner,
+      tool_keys: keys, kind, link_target: "", hash: "", deletable: true,
+      note: "", disabled,
+    });
+    const a = { ...skill("a", ["claude"]), tags: ["前端"],
+      locations: [loc("claude", ["claude"], "link")] };
+    const b = { ...skill("b", ["agents", "codex"]), tags: [],
+      source: { ...skill("b", []).source, kind: "manifest" },
+      locations: [loc("agents", ["agents", "codex"], "copy")] };
+    const c = { ...skill("c", ["cursor"]), tags: ["前端", "React"],
+      locations: [loc("cursor", ["cursor"], "copy", true)] };
+    const skills = [a, b, c];
+    expect(filterSkills(skills, "", "all", { tag: "前端", sourceKind: "all" })).toHaveLength(2);
+    expect(filterSkills(skills, "", "all", { tag: "untagged", sourceKind: "all" })).toHaveLength(1);
+    expect(filterSkills(skills, "", "all", { tag: "all", sourceKind: "manifest" })).toHaveLength(1);
+    expect(filterSkills(skills, "react", "all")).toHaveLength(1);
+    const preset = { id: "p", name: "前端", members: ["a", "b", "c", "missing"] };
+    expect(presetApplyState(preset, skills, "claude")).toEqual(
+      { enabled: 1, total: 4, label: "部分启用 1/4" });
+    expect(presetApplyState({ ...preset, members: ["a"] }, skills, "claude").label)
+      .toBe("全部启用 ✓");
+    expect(presetApplyState({ ...preset, members: ["c"] }, skills, "claude").label)
+      .toBe("未启用");
+    expect(skillBadgeState(a, "claude")).toBe("link");
+    expect(skillBadgeState(b, "codex")).toBe("shared");
+    expect(skillBadgeState(c, "cursor")).toBe("disabled");
+    expect(skillBadgeState(a, "cursor")).toBe("none");
+    expect(tagColorClass("前端")).toBe(tagColorClass("前端"));
+  });
 });
 
 describe("AI 工具（v0.2.0）", () => {
