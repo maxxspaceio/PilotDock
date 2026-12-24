@@ -24,6 +24,14 @@ export const DEMO_APPS: InstalledApp[] = [
   mk({ name: "计算器", version: "11.2405.2.0", publisher: "Microsoft Corporation", category: "系统工具", source: "Store",
        install_location: "C:\\Program Files\\WindowsApps\\Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe",
        package_full_name: "Microsoft.WindowsCalculator_11.2405.2.0_x64__8wekyb3d8bbwe" }),
+  // 版本误报演示：注册表/winget 停在旧版，程序文件已自更新，取最高者且不报新版本
+  mk({ name: "WorkBuddy 5.12.3", version: "5.13.2", publisher: "Tencent Technology (Shenzhen) Company Limited", category: "其他", estimated_size_kb: 1360000, source: "HKCU",
+       version_source: "程序文件",
+       version_sources: [
+         { label: "程序文件", version: "5.13.2" },
+         { label: "注册表", version: "5.12.3" },
+         { label: "winget", version: "5.12.3" },
+       ] }),
   mk({ name: "Windows Terminal", version: "1.21.3231.0", publisher: "Microsoft Corporation", category: "开发工具", source: "Store",
        install_location: "C:\\Program Files\\WindowsApps\\Microsoft.WindowsTerminal_1.21.3231.0_x64__8wekyb3d8bbwe",
        package_full_name: "Microsoft.WindowsTerminal_1.21.3231.0_x64__8wekyb3d8bbwe" }),
@@ -33,6 +41,8 @@ export const DEMO_UPGRADES: WingetUpgrade[] = [
   { name: "百度网盘", id: "Baidu.BaiduNetdisk", current: "7.61.5", available: "8.11.2", source: "winget" },
   { name: "Docker Desktop", id: "Docker.DockerDesktop", current: "4.34.2", available: "4.36.0", source: "winget" },
   { name: "Google Chrome", id: "Google.Chrome", current: "131.0.6778.86", available: "132.0.6834.83", source: "winget" },
+  // winget 误报条目：本地程序文件已是 5.13.2，前端误报防护应隐藏此更新
+  { name: "WorkBuddy", id: "Tencent.WorkBuddy", current: "5.12.3", available: "5.13.2", source: "winget" },
 ];
 
 export function demoAssoc(app: InstalledApp): AssocPath[] {

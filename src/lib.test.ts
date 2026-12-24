@@ -3,7 +3,7 @@ import {
   APP_TABLE_COLUMNS, APP_TABLE_MIN_WIDTH,
   aggregateDashboard, analyzePathEntries, buildUpgradeIndex, componentBadge, confidenceLabel, dedupeEnvEntries, diffEnvImport,
   effectiveCategory, filterApps, formatBytes, isValidEnvName, matchUpgrade, matchUpgradeIndexed, parseEnvJson,
-  appVersionStatus, parseEnvText, pickBestRuntimeDir, runtimeBadge, runtimeLatestLine, runtimePathLabel,
+  appVersionStatus, compareVersions, isFalseUpgrade, parseEnvText, versionSourcesLabel, pickBestRuntimeDir, runtimeBadge, runtimeLatestLine, runtimePathLabel,
   runtimeUpdateUnknownCount,
   parseRuntimeDetailHash, resolveRuntimeDetailTab, runtimeDetailTabs, serializeEnvText, sortApps,
   stepRuntimeDetailTab, wingetAvailableFrom, withMeta, type EnvVar, type InstalledApp, type RuntimeDetail, type RuntimeInfo,
@@ -268,6 +268,28 @@ describe("已安装程序版本状态徽标（badge 前置对齐，文案简洁�
   it("已有检测结果时刷新失败不覆盖已知状态", () => {
     expect(appVersionStatus(true, true, true).label).toBe("新版本");
     expect(appVersionStatus(false, true, true).label).toBe("无更新");
+  });
+  it("版本误报防护：注册表旧/程序文件新时不报新版本（WorkBuddy 案例）", () => {
+    const workbuddy: InstalledApp = {
+      ...app("WorkBuddy 5.12.3", "其他", 100),
+      version: "5.13.2", version_source: "程序文件",
+      version_sources: [
+        { label: "程序文件", version: "5.13.2" },
+        { label: "注册表", version: "5.12.3" },
+        { label: "winget", version: "5.12.3" },
+      ],
+    };
+    const falseUpgrade = { name: "WorkBuddy", id: "Tencent.WorkBuddy", current: "5.12.3", available: "5.13.2", source: "winget" };
+    expect(isFalseUpgrade(workbuddy, falseUpgrade)).toBe(true);
+    expect(matchUpgrade(workbuddy, [falseUpgrade])).toBeUndefined();
+    expect(matchUpgradeIndexed(workbuddy, buildUpgradeIndex([falseUpgrade]))).toBeUndefined();
+    const real = { ...falseUpgrade, available: "5.14.0" };
+    expect(isFalseUpgrade(workbuddy, real)).toBe(false);
+    expect(matchUpgrade(workbuddy, [real])?.available).toBe("5.14.0");
+    expect(versionSourcesLabel(workbuddy)).toBe("程序文件 5.13.2 · 注册表 5.12.3 · winget 5.12.3");
+    expect(compareVersions("5.13.2.0", "5.13.2")).toBe(0);
+    expect(compareVersions("v5.13.2", "5.12.3")).toBe(1);
+    expect(compareVersions("5.13.2-beta1", "5.13.2")).toBe(-1);
   });
 });
 

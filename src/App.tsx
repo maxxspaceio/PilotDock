@@ -9,7 +9,7 @@ import {
   resolveRuntimeDetailTab, runtimeBadge, runtimeDetailTabs, runtimeLatestLine, runtimePathLabel,
   middlewareBadge, middlewarePortLabel, middlewareServiceLabel,
   runtimeUpdateUnknownCount, sortApps, stepRuntimeDetailTab, validatePackageSpec, validateSourceUrl,
-  wingetAvailableFrom, withMeta,
+  versionSourcesLabel, wingetAvailableFrom, withMeta,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
   type MiddlewareDetail, type MiddlewareInfo,
   type PackageManager, type PackageSourceInfo, type PathEntry, type RuntimeDetail,
@@ -311,7 +311,7 @@ export default function App() {
             <img src="/logo.png" alt="PilotDock" className="h-10 w-10 shrink-0 rounded-[10px]" />
             <div className="hidden lg:block">
               <div className="text-[15px] font-bold leading-tight">PilotDock</div>
-              <div className="text-[12px] text-[#434655]">领航台 · v0.2.4</div>
+              <div className="text-[12px] text-[#434655]">领航台 · v0.2.5</div>
             </div>
           </div>
           <nav className="mt-6 flex flex-col gap-1">
@@ -624,7 +624,7 @@ function AppsPage({ settings, toast, nav }: {
     try {
       await upgradesSlice.refresh();
       const n = upgradesSlice.getSnapshot().data?.upgrades.length ?? 0;
-      toast(isTauri ? `官方版本检测完成：winget 报告 ${n} 项可升级` : "演示模式：已显示示例检测结果");
+      toast(isTauri ? `官方版本检测完成：${n} 项可升级（本地版本已刷新，误报已排除）` : "演示模式：已显示示例检测结果");
     } catch (e) { toast(String(e)); }
   };
 
@@ -821,7 +821,7 @@ function AppsPage({ settings, toast, nav }: {
           )}
         </div>
       )}
-      <p className="mt-3 text-[12px] text-[#434655]">版本检测经 winget 官方源比对；不在 winget 源中的应用显示「无更新」，不代表厂商官网没有新版。Store 应用来自 Get-AppxPackage 枚举。</p>
+      <p className="mt-3 text-[12px] text-[#434655]">本地版本取注册表、程序文件、winget 三路最高者（应用自更新后注册表可能仍是旧值）；官方版本经 winget 比对，不在 winget 源中的应用显示「无更新」，不代表厂商官网没有新版。Store 应用来自 Get-AppxPackage 枚举。</p>
 
       {selected && (
         <AppDrawer app={selected} assoc={assoc}
@@ -910,7 +910,7 @@ const AppRow = memo(function AppRow({ app: a, upgrade: up, checked, checkFailed,
       </td>
       <td className="whitespace-nowrap px-3 py-3"><Badge tone="gray">{a.category}</Badge></td>
       <td className="mono whitespace-nowrap px-3 py-3 text-[12px]"
-        title={up ? `${a.version} → 官方 ${up.available}（winget）` : checked ? `${a.version}（winget 无更新）` : a.version}>
+        title={`${up ? `${a.version} → 官方 ${up.available}（winget）` : checked ? `${a.version}（winget 无更新）` : a.version}${versionSourcesLabel(a) ? `；版本来源：${versionSourcesLabel(a)}（取最高者）` : ""}`}>
         {/* 状态 badge 固定宽度放最前面对齐成列，版本号等宽左对齐可截断 */}
         <span className="flex items-center gap-2">
           <VersionStatusBadge hasUpgrade={!!up} checked={checked} checkFailed={checkFailed} />
@@ -993,6 +993,7 @@ function AppDrawer({ app, assoc, loading, error, savedAt, onRescan, upgrade, che
             {app.url && <button className={btnGhost} onClick={() => onQuick("url")}>打开官网</button>}
           </div>
           <dl className="mt-4 grid grid-cols-[84px_1fr] gap-y-2 text-[12px]">
+            {versionSourcesLabel(app) && (<><dt className="text-[#434655]">版本来源</dt><dd className="mono">{versionSourcesLabel(app)}（取最高者，注册表可能未随自更新刷新）</dd></>)}
             <dt className="text-[#434655]">安装日期</dt><dd className="mono">{app.install_date || "—"}</dd>
             <dt className="text-[#434655]">预估大小</dt><dd className="mono">{formatKb(app.estimated_size_kb)}</dd>
             <dt className="text-[#434655]">安装位置</dt><dd className="mono break-all" title={app.install_location}>{app.install_location || "—"}</dd>

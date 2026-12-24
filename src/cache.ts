@@ -18,7 +18,9 @@
 // v5（0.2.1）：AI 工具强证据探针补齐（Codex 扩展/独立安装器、shim 目录、
 // npm 多根、winget 便携包），旧缓存可能把已安装误判「仅配置残留」，
 // bump 后升级首次启动自动重检一次。
-export const CACHE_VERSION = 5;
+// v6（0.2.5）：本地版本多路交叉（注册表+程序文件+winget 取最高者），
+// 旧缓存版本可能停在自更新前的注册表旧值并误报新版本，bump 后重扫一次。
+export const CACHE_VERSION = 6;
 export const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 小时
 
 export interface CacheEnvelope<T> {

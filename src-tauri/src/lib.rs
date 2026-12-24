@@ -1,5 +1,5 @@
 use pilotdock_core::{ai_tools, ai_tools_fs, core, platform, ports, ports_fs, skills, skills_fs};
-use core::{AssocPath, EnvVar, InstalledApp, MiddlewareDetail, MiddlewareInfo, PackageSourceInfo, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, SystemComponents, WingetUpgrade};
+use core::{AssocPath, EnvVar, InstalledApp, MiddlewareDetail, MiddlewareInfo, PackageSourceInfo, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, SystemComponents};
 use ai_tools::{AiToolDetail, AiToolUpdateInfo, AiToolsScan, ResidualPreview, ResidualSelection};
 use skills::{SkillInstallPreview, SkillUpdateInfo, SkillsScan};
 
@@ -29,8 +29,10 @@ async fn app_assoc(app: InstalledApp) -> Vec<AssocPath> {
 #[tauri::command]
 async fn check_app_updates() -> Result<serde_json::Value, String> {
     blocking(|| {
-        let upgrades: Vec<WingetUpgrade> = platform::winget_upgrades()?;
-        Ok(serde_json::json!({"checked_at": platform::now_str(), "source": "winget upgrade", "upgrades": upgrades}))
+        // 先刷新本地版本（注册表+程序文件）再查 winget 并过滤误报，
+        // 刷新后的应用列表一并回传前端替换缓存
+        let (apps, upgrades) = platform::check_app_updates()?;
+        Ok(serde_json::json!({"checked_at": platform::now_str(), "source": "winget upgrade", "upgrades": upgrades, "apps": apps}))
     }).await
 }
 

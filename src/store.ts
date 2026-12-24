@@ -27,7 +27,7 @@ const persist: PersistAdapter | undefined = isTauri
     }
   : undefined;
 
-export interface UpgradesData { checked_at: string; upgrades: WingetUpgrade[] }
+export interface UpgradesData { checked_at: string; upgrades: WingetUpgrade[]; apps?: InstalledApp[] }
 export interface RuntimesData { runtimes: RuntimeInfo[]; wingetOk: boolean }
 export interface LatestData { checked_at: string; runtimes: RuntimeInfo[] }
 export interface EnvVarsData { vars: EnvVar[]; backups: { id: string; path: string }[] }
@@ -51,7 +51,12 @@ export const upgradesSlice = new CachedSlice<UpgradesData>({
   autoLoad: false,
   loader: async () => {
     if (!isTauri) { await demoDelay(); return { checked_at: "演示检测", upgrades: DEMO_UPGRADES }; }
-    return invoke<UpgradesData>("check_app_updates");
+    // 后端先刷新本地版本（注册表+程序文件）再查 winget 并过滤误报；
+    // 刷新后的应用列表替换程序缓存，本地版本立即更新
+    const data = await invoke<UpgradesData>("check_app_updates");
+    if (data.apps?.length) appsSlice.update(data.apps);
+    const { apps: _apps, ...rest } = data; // 应用列表不重复落盘到 upgrades 缓存
+    return rest;
   },
 });
 

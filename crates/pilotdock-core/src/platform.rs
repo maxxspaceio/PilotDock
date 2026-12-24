@@ -275,6 +275,8 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
                 source: source.to_string(),
                 system_component: system_component || is_update,
                 package_full_name: String::new(),
+                version_sources: Vec::new(),
+                version_source: String::new(),
             });
         }
     }
@@ -300,8 +302,135 @@ pub fn list_installed_apps() -> Result<Vec<InstalledApp>, String> {
             }
         }
     }
-    Ok(dedupe_apps(apps))
+    let mut apps = dedupe_apps(apps);
+    enrich_app_versions(&mut apps);
+    Ok(apps)
 }
+
+/// 本地版本多路交叉：注册表 DisplayVersion（或 Store 包版本）+ 主 exe
+/// 文件版本，取可信最高者。应用自更新后注册表常未刷新（真机 WorkBuddy
+/// 注册表 5.12.3 / 实际 5.13.2），只信注册表会持续误报新版本。
+/// 并行分片读 exe 版本信息，不拖慢扫描；Store 应用以包版本为准。
+fn enrich_app_versions(apps: &mut [InstalledApp]) {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let chunk = apps.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for part in apps.chunks_mut(chunk) {
+            scope.spawn(move || {
+                for app in part.iter_mut() {
+                    if app.source == "Store" {
+                        let v = app.version.clone();
+                        merge_app_version_sources(app, &[("Store 包", &v)]);
+                        continue;
+                    }
+                    let registry = app.version.clone();
+                    let exe = main_exe_version(app);
+                    merge_app_version_sources(app, &[
+                        ("程序文件", &exe),
+                        ("注册表", &registry),
+                    ]);
+                }
+            });
+        }
+    });
+}
+
+/// 主 exe 文件版本：候选与图标选源同源（DisplayIcon + 猜测路径优先，
+/// 无果再浅层扫描安装目录），打分排序后取第一个非辅助/卸载程序的
+/// 可读版本。读不到返回空串，不编造。
+fn main_exe_version(app: &InstalledApp) -> String {
+    let display_icon = expand_env_path(&app.display_icon);
+    let install_location = expand_env_path(&app.install_location);
+    let uninstall_command = expand_env_path(&app.uninstall_command);
+    let install_dir = derive_install_dir(&install_location, &display_icon, &uninstall_command);
+    let mut candidates: Vec<IconCandidateInput> = Vec::new();
+    let icon = parse_display_icon(&display_icon);
+    if icon.to_lowercase().ends_with(".exe") && Path::new(&icon).is_file() {
+        let size = std::fs::metadata(&icon).map(|m| m.len()).unwrap_or(0);
+        candidates.push(IconCandidateInput { path: icon, size, source: IconSource::DisplayIcon });
+    }
+    for guessed in icon_candidates(&app.name, &display_icon, &install_location, &uninstall_command) {
+        if guessed.to_lowercase().ends_with(".exe") && Path::new(&guessed).is_file() {
+            let size = std::fs::metadata(&guessed).map(|m| m.len()).unwrap_or(0);
+            candidates.push(IconCandidateInput { path: guessed, size, source: IconSource::GuessedExe });
+        }
+    }
+    let pick = |cands: Vec<IconCandidateInput>| -> String {
+        for path in rank_icon_candidates(&app.name, &install_dir, cands) {
+            if is_helper_exe(&path) || is_uninstaller_exe(&path) { continue; }
+            let v = exe_file_version(&path);
+            if !v.is_empty() { return v; }
+        }
+        String::new()
+    };
+    let v = pick(candidates);
+    if !v.is_empty() { return v; }
+    // 回退：浅层扫描安装目录（深度 2、预算 800），只认打分像主程序的
+    let mut scanned: Vec<IconCandidateInput> = Vec::new();
+    scan_exe_candidates(&install_dir, 2, 800, IconSource::ScannedExe, &mut scanned);
+    scanned.retain(|c| score_icon_candidate(&app.name, &install_dir, c) >= 40);
+    pick(scanned)
+}
+
+/// exe 版本信息：优先 StringFileInfo 的 ProductVersion/FileVersion 字符串
+/// （与应用内显示版本同源），无字符串时用 VS_FIXEDFILEINFO 固定版本。
+#[cfg(windows)]
+fn exe_file_version(path: &str) -> String {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
+    };
+    unsafe {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut handle: u32 = 0;
+        let size = GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle);
+        if size == 0 { return String::new(); }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(wide.as_ptr(), 0, size, buf.as_mut_ptr() as *mut core::ffi::c_void) == 0 {
+            return String::new();
+        }
+        let query = |sub: &str| -> Option<(*mut core::ffi::c_void, u32)> {
+            let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut len: u32 = 0;
+            if VerQueryValueW(buf.as_ptr() as *const core::ffi::c_void,
+                              sub_w.as_ptr(), &mut ptr, &mut len) != 0 && !ptr.is_null() {
+                Some((ptr, len))
+            } else { None }
+        };
+        // 语言/代码页翻译表 -> StringFileInfo 字符串版本
+        if let Some((ptr, len)) = query("\\VarFileInfo\\Translation") {
+            if len >= 4 {
+                let words = std::slice::from_raw_parts(ptr as *const u16, (len / 2) as usize);
+                for pair in words.chunks_exact(2) {
+                    for key in ["ProductVersion", "FileVersion"] {
+                        let sub = format!("\\StringFileInfo\\{:04x}{:04x}\\{key}", pair[0], pair[1]);
+                        if let Some((sptr, slen)) = query(&sub) {
+                            if slen > 0 {
+                                let units = std::slice::from_raw_parts(sptr as *const u16, slen as usize);
+                                let text = String::from_utf16_lossy(units);
+                                let v = extract_version(text.trim_matches('\0').trim());
+                                if !v.is_empty() { return v; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((ptr, len)) = query("\\") {
+            if (len as usize) >= std::mem::size_of::<VS_FIXEDFILEINFO>() {
+                let info = &*(ptr as *const VS_FIXEDFILEINFO);
+                let product = format_fixed_version(info.dwProductVersionMS, info.dwProductVersionLS);
+                if !product.is_empty() { return product; }
+                return format_fixed_version(info.dwFileVersionMS, info.dwFileVersionLS);
+            }
+        }
+        String::new()
+    }
+}
+
+#[cfg(not(windows))]
+fn exe_file_version(_path: &str) -> String { String::new() }
 
 /// Store/UWP 枚举：PowerShell Get-AppxPackage + Get-StartApps -> JSON -> 纯函数解析。
 /// 名称解析（真机教训：包名可能是 04LTS/49937325EFC59 这类标识串、发布者是 GUID）：
@@ -516,6 +645,28 @@ pub fn winget_upgrades() -> Result<Vec<WingetUpgrade>, String> {
     }
     let out = run_capture("winget", &["upgrade", "--include-unknown", "--accept-source-agreements"])?;
     Ok(parse_winget_table(&out))
+}
+
+/// 检测全部官方版本：先快速刷新本地版本（重读注册表 + 主 exe 文件版本，
+/// 不扫关联文件夹），再查 winget，并过滤「本地已是官方版本」的误报；
+/// winget 记录的已装版本并入来源供详情展示。返回 (刷新后应用, 真更新)。
+pub fn check_app_updates() -> Result<(Vec<InstalledApp>, Vec<WingetUpgrade>), String> {
+    let mut apps = list_installed_apps().unwrap_or_default();
+    let upgrades = winget_upgrades()?;
+    for u in &upgrades {
+        if let Some(app) = apps.iter_mut()
+            .find(|a| winget_match(&a.name, std::slice::from_ref(u)).is_some())
+        {
+            let mut sources: Vec<(String, String)> = app.version_sources.iter()
+                .map(|x| (x.label.clone(), x.version.clone())).collect();
+            sources.push(("winget".into(), u.current.clone()));
+            let refs: Vec<(&str, &str)> = sources.iter()
+                .map(|(l, v)| (l.as_str(), v.as_str())).collect();
+            merge_app_version_sources(app, &refs);
+        }
+    }
+    let upgrades = filter_false_upgrades(&apps, upgrades);
+    Ok((apps, upgrades))
 }
 
 pub fn winget_install(id: &str) -> Result<String, String> {
@@ -2626,7 +2777,13 @@ fn detect_one_middleware(def: &MiddlewareDef, probe: &MiddlewareProbe) -> Middle
             }
         }
         let v = parse_middleware_version(def.key, &out);
-        if !v.is_empty() { version = v; }
+        // 命令版本与注册表版本取高者：自更新后注册表可能过期（同 WorkBuddy 误报根因）
+        if !v.is_empty()
+            && (version.is_empty()
+                || compare_versions(&v, &version) == std::cmp::Ordering::Greater)
+        {
+            version = v;
+        }
     }
     // Windows 服务
     let mut service_name = String::new();

@@ -26,6 +26,21 @@ pub struct InstalledApp {
     /// Store/UWP 包全名（仅 source="Store"）；旧缓存无此字段，serde 默认空串
     #[serde(default)]
     pub package_full_name: String,
+    /// 本地版本多路来源（注册表/程序文件/winget/Store 包），旧缓存默认空。
+    /// 应用自更新后注册表 DisplayVersion 可能仍是旧值（真机 WorkBuddy
+    /// 5.12.3 vs 实际 5.13.2），version 取各来源可信最高者。
+    #[serde(default)]
+    pub version_sources: Vec<VersionSource>,
+    /// version 采用的来源标签（如「程序文件」）；旧缓存默认空串
+    #[serde(default)]
+    pub version_source: String,
+}
+
+/// 本地版本的一个来源读数（label 展示用，version 已归一化去 v 前缀）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VersionSource {
+    pub label: String,
+    pub version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,14 +139,27 @@ pub fn classify(name: &str, publisher: &str) -> &'static str {
 
 // ---------- 版本 ----------
 pub fn version_parts(v: &str) -> Vec<u64> {
-    let v = v.trim().trim_start_matches(['v', 'V']);
+    // 只取核心段：去 v 前缀、去 +build、去 -prerelease（预发布段的数字
+    // 不能混进核心段，否则 5.13.2-beta1 会被误判高于 5.13.2）
+    let core = v.trim().trim_start_matches(['v', 'V'])
+        .split('+').next().unwrap_or("")
+        .split('-').next().unwrap_or("");
     let mut parts = Vec::new();
-    for seg in v.split(|c: char| !c.is_ascii_digit()) {
+    for seg in core.split(|c: char| !c.is_ascii_digit()) {
         if seg.is_empty() { continue; }
         if let Ok(n) = seg.parse::<u64>() { parts.push(n); }
         if parts.len() >= 6 { break; }
     }
     parts
+}
+
+/// 预发布后缀（如 -beta.1 / -rc2）；无后缀返回空串
+fn prerelease_tag(v: &str) -> &str {
+    let v = v.trim().trim_start_matches(['v', 'V']).split('+').next().unwrap_or("");
+    match v.split_once('-') {
+        Some((_, tag)) => tag.trim(),
+        None => "",
+    }
 }
 
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
@@ -141,7 +169,80 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
         let (x, y) = (pa.get(i).copied().unwrap_or(0), pb.get(i).copied().unwrap_or(0));
         match x.cmp(&y) { Ordering::Equal => continue, o => return o }
     }
-    Ordering::Equal
+    // 核心段相等：正式版 > 预发布版（1.0.0 > 1.0.0-beta.1）
+    let (ta, tb) = (prerelease_tag(a), prerelease_tag(b));
+    match (ta.is_empty(), tb.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => ta.to_lowercase().cmp(&tb.to_lowercase()),
+    }
+}
+
+/// 版本展示归一化：去 v 前缀与空白，保留四段/后缀原样
+pub fn normalize_version(v: &str) -> String {
+    v.trim().trim_start_matches(['v', 'V']).trim().to_string()
+}
+
+/// VS_FIXEDFILEINFO 的 MS/LS 双字 -> 版本串（尾部零段收起，至少两段）：
+/// (5<<16|13, 2<<16|0) -> "5.13.2"；全零返回空串（无版本信息）
+pub fn format_fixed_version(ms: u32, ls: u32) -> String {
+    let mut parts = vec![ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff];
+    if parts.iter().all(|p| *p == 0) { return String::new(); }
+    while parts.len() > 2 && *parts.last().unwrap() == 0 { parts.pop(); }
+    parts.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(".")
+}
+
+/// 多路本地版本合并：sources 为 (来源标签, 版本) 列表，空版本忽略；
+/// app.version 取可信最高者（同版优先靠前来源），version_sources 记录
+/// 全部读数供详情展示来源不一致（如注册表旧/程序文件新）。
+pub fn merge_app_version_sources(app: &mut InstalledApp, sources: &[(&str, &str)]) {
+    let mut merged: Vec<VersionSource> = Vec::new();
+    for (label, version) in sources {
+        let version = normalize_version(version);
+        if version.is_empty() || version_parts(&version).is_empty() { continue; }
+        if let Some(existing) = merged.iter_mut().find(|x| x.label == *label) {
+            existing.version = version;
+        } else {
+            merged.push(VersionSource { label: label.to_string(), version });
+        }
+    }
+    if merged.is_empty() { return; }
+    let mut best = &merged[0];
+    for cand in &merged[1..] {
+        if compare_versions(&cand.version, &best.version) == Ordering::Greater {
+            best = cand;
+        }
+    }
+    app.version = best.version.clone();
+    app.version_source = best.label.clone();
+    app.version_sources = merged;
+}
+
+/// 误报防护：官方版本 <= 任一可信本地版本（多路来源/已选版本/winget
+/// 记录的已装版本）时不是更新。真机案例：注册表与 winget 都停在
+/// 5.12.3、程序文件已是 5.13.2，winget 仍报「新版本 5.13.2」。
+pub fn upgrade_is_false_positive(app: &InstalledApp, upgrade: &WingetUpgrade) -> bool {
+    if upgrade.available.trim().is_empty() { return true; }
+    let mut locals: Vec<&str> = app.version_sources.iter().map(|x| x.version.as_str()).collect();
+    locals.push(app.version.as_str());
+    locals.push(upgrade.current.as_str());
+    locals.iter().any(|local| {
+        !local.trim().is_empty()
+            && !version_parts(local).is_empty()
+            && compare_versions(&upgrade.available, local) != Ordering::Greater
+    })
+}
+
+/// 过滤 winget 升级列表中的误报（与已装应用按名称匹配后逐项判定；
+/// 匹配不到应用的条目保留，不擅自隐藏 winget 报告）。
+pub fn filter_false_upgrades(apps: &[InstalledApp], upgrades: Vec<WingetUpgrade>) -> Vec<WingetUpgrade> {
+    upgrades.into_iter().filter(|u| {
+        match apps.iter().find(|a| winget_match(&a.name, std::slice::from_ref(u)).is_some()) {
+            Some(app) => !upgrade_is_false_positive(app, u),
+            None => true,
+        }
+    }).collect()
 }
 
 /// 从任意输出中提取第一个形如 1.2.3 的版本号
@@ -1408,6 +1509,8 @@ pub fn parse_appx_json(json_text: &str) -> Vec<InstalledApp> {
             source: "Store".into(),
             system_component: signature.eq_ignore_ascii_case("System"),
             package_full_name: full,
+            version_sources: Vec::new(),
+            version_source: String::new(),
         });
     }
     out
@@ -3068,6 +3171,46 @@ mod tests {
         assert_eq!(parse_runtime_version("java", "openjdk version \"21.0.5\" 2024-10-15"), "21.0.5");
         assert_eq!(parse_runtime_version("java", "java version \"1.8.0_422\""), "8.0.422");
         assert_eq!(parse_runtime_version("go", "go version go1.23.4 windows/amd64"), "1.23.4");
+        // 四段 / v 前缀 / 预发布后缀
+        assert_eq!(compare_versions("5.13.2.0", "5.13.2"), Ordering::Equal);
+        assert_eq!(compare_versions("v5.13.2", "5.12.3"), Ordering::Greater);
+        assert_eq!(compare_versions("5.13.2-beta1", "5.13.2"), Ordering::Less);
+        assert_eq!(compare_versions("5.13.2", "5.13.2-rc.1"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.0+build9", "1.0.0"), Ordering::Equal);
+        assert_eq!(format_fixed_version((5 << 16) | 13, 2 << 16), "5.13.2");
+        assert_eq!(format_fixed_version(0, 0), "");
+    }
+
+    #[test]
+    fn local_version_multi_source_no_false_upgrade() {
+        // 真机案例：注册表/winget 停在 5.12.3，程序文件已自更新到 5.13.2
+        let mut app = InstalledApp {
+            id: "HKCU:WorkBuddy".into(), name: "WorkBuddy 5.12.3".into(),
+            version: "5.12.3".into(), publisher: "Tencent".into(),
+            install_date: String::new(), estimated_size_kb: 0,
+            install_location: "C:\\WorkBuddy".into(), uninstall_command: String::new(),
+            quiet_uninstall_command: String::new(), display_icon: String::new(),
+            url: String::new(), url_source: String::new(), source: "HKCU".into(),
+            system_component: false, category: "其他".into(),
+            package_full_name: String::new(),
+            version_sources: Vec::new(), version_source: String::new(),
+        };
+        merge_app_version_sources(&mut app, &[
+            ("程序文件", "5.13.2"), ("注册表", "5.12.3"), ("winget", "5.12.3"),
+        ]);
+        assert_eq!(app.version, "5.13.2");
+        assert_eq!(app.version_source, "程序文件");
+        assert_eq!(app.version_sources.len(), 3);
+        let upgrade = WingetUpgrade {
+            name: "WorkBuddy".into(), id: "Tencent.WorkBuddy".into(),
+            current: "5.12.3".into(), available: "5.13.2".into(), source: "winget".into(),
+        };
+        assert!(upgrade_is_false_positive(&app, &upgrade));
+        assert!(filter_false_upgrades(&[app.clone()], vec![upgrade.clone()]).is_empty());
+        // 真有更新时不误杀
+        let real = WingetUpgrade { available: "5.14.0".into(), ..upgrade };
+        assert!(!upgrade_is_false_positive(&app, &real));
+        assert_eq!(filter_false_upgrades(&[app], vec![real]).len(), 1);
     }
 
     #[test]
@@ -3170,6 +3313,7 @@ mod tests {
             uninstall_command: "".into(), quiet_uninstall_command: "".into(), display_icon: "".into(),
             url: "".into(), url_source: "".into(), source: "HKLM".into(), system_component: false, category: "其他".into(),
             package_full_name: String::new(),
+            version_sources: Vec::new(), version_source: String::new(),
         };
         let out = dedupe_apps(vec![mk("App", "C:\\App"), mk("App", "C:\\App"), mk("", "C:\\X"), mk("Other", "")]);
         assert_eq!(out.len(), 2);

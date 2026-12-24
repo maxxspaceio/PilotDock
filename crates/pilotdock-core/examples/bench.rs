@@ -49,6 +49,7 @@ fn main() {
         install_location: String::new(), uninstall_command: String::new(),
         quiet_uninstall_command: String::new(), display_icon: String::new(), url: String::new(), url_source: String::new(),
         source: "HKLM".into(), system_component: false, category: "开发工具".into(), package_full_name: String::new(),
+        version_sources: Vec::new(), version_source: String::new(),
     };
     let t = Instant::now();
     let assoc = scan_assoc(&app);

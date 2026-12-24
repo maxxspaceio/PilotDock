@@ -8,6 +8,10 @@ export interface InstalledApp {
   system_component: boolean; category: string;
   /** Store/UWP 包全名（仅 source="Store" 时有值） */
   package_full_name?: string;
+  /** 本地版本多路来源（注册表/程序文件/winget/Store 包），version 取最高者 */
+  version_sources?: { label: string; version: string }[];
+  /** version 采用的来源标签 */
+  version_source?: string;
   /** 用户自定义标签（前端合并，不来自后端） */
   tags?: string[];
 }
@@ -90,12 +94,57 @@ export function sortApps(apps: InstalledApp[], key: SortKey): InstalledApp[] {
 export function normalizeName(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]/g, "");
 }
+/** 版本比较：四段/v 前缀/预发布后缀（正式版 > -beta），与后端 compare_versions 同语义 */
+export function compareVersions(a: string, b: string): number {
+  const parse = (v: string) => {
+    const clean = v.trim().replace(/^[vV]/, "").split("+")[0];
+    const [core, ...rest] = clean.split("-");
+    return {
+      parts: core.split(/[^0-9]+/).filter(Boolean).map(Number),
+      tag: rest.join("-").trim().toLowerCase(),
+    };
+  };
+  const pa = parse(a); const pb = parse(b);
+  if (!pa.parts.length || !pb.parts.length) return 0;
+  for (let i = 0; i < Math.max(pa.parts.length, pb.parts.length); i++) {
+    const d = (pa.parts[i] || 0) - (pb.parts[i] || 0);
+    if (d !== 0) return d > 0 ? 1 : -1;
+  }
+  if (!pa.tag && pb.tag) return 1;
+  if (pa.tag && !pb.tag) return -1;
+  return pa.tag < pb.tag ? -1 : pa.tag > pb.tag ? 1 : 0;
+}
+
+/**
+ * 误报防护：官方版本 <= 任一可信本地版本（多路来源/已选版本/winget
+ * 记录的已装版本）时不算更新。真机案例：WorkBuddy 注册表与 winget
+ * 停在 5.12.3、程序文件已是 5.13.2，winget 仍报「新版本 5.13.2」。
+ */
+export function isFalseUpgrade(app: InstalledApp, u: WingetUpgrade): boolean {
+  if (!u.available.trim()) return true;
+  const locals = [
+    ...(app.version_sources || []).map((x) => x.version),
+    app.version, u.current,
+  ];
+  return locals.some((local) => local.trim() && compareVersions(u.available, local) <= 0);
+}
+
+/** 版本来源不一致时的展示文案（如「注册表 5.12.3 · 程序文件 5.13.2」），一致返回空 */
+export function versionSourcesLabel(app: InstalledApp): string {
+  const sources = app.version_sources || [];
+  if (sources.length < 2) return "";
+  const distinct = new Set(sources.map((x) => x.version));
+  if (distinct.size < 2) return "";
+  return sources.map((x) => `${x.label} ${x.version}`).join(" · ");
+}
+
 export function matchUpgrade(app: InstalledApp, upgrades: WingetUpgrade[]): WingetUpgrade | undefined {
   const t = normalizeName(app.name);
-  return upgrades.find((u) => {
+  const hit = upgrades.find((u) => {
     const un = normalizeName(u.name);
     return un === t || (un.length >= 4 && t.startsWith(un)) || (t.length >= 4 && un.startsWith(t));
   });
+  return hit && !isFalseUpgrade(app, hit) ? hit : undefined;
 }
 
 /**
@@ -118,10 +167,9 @@ export function buildUpgradeIndex(upgrades: WingetUpgrade[]): UpgradeIndex {
 }
 export function matchUpgradeIndexed(app: InstalledApp, index: UpgradeIndex): WingetUpgrade | undefined {
   const t = normalizeName(app.name);
-  const hit = index.exact.get(t);
-  if (hit) return hit;
-  return index.entries.find(({ norm: un }) =>
+  const hit = index.exact.get(t) ?? index.entries.find(({ norm: un }) =>
     (un.length >= 4 && t.startsWith(un)) || (t.length >= 4 && un.startsWith(t)))?.upgrade;
+  return hit && !isFalseUpgrade(app, hit) ? hit : undefined;
 }
 
 export function confidenceLabel(c: number): string {
