@@ -799,7 +799,7 @@ pub fn check_system_components() -> SystemComponents {
 }
 
 /// 下载专用 agent：与 official_agent 同 TLS 配置，超时放宽到 5 分钟。
-fn download_agent() -> ureq::Agent {
+pub(crate) fn download_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(300)))
         .tls_config(

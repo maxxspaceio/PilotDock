@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    tags: ["v*"]
+  # tag 发布走 release.yml（构建+建 Release），这里不再重复触发
 jobs:
   build-windows:
     runs-on: windows-latest

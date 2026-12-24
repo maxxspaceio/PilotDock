@@ -3,7 +3,7 @@
 你的系统驾驶舱：已安装程序、开发环境、AI 工具、Skills、环境变量，一切尽在掌握。
 Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 
-## 功能（v0.2.5）
+## 功能（v0.2.6）
 
 ### 已安装程序
 - 注册表枚举 HKLM / HKCU 的 Uninstall 键 + WOW6432Node，并经 Get-AppxPackage 枚举 Store/UWP 应用（框架包过滤、系统签名包默认隐藏）：名称、版本、发布者、安装日期、预估大小、安装位置、卸载命令、图标路径、官网 URL；去重；系统组件/更新包默认隐藏，可在设置中显示。
@@ -56,6 +56,7 @@ Windows 桌面端，Tauri 2 + React + TypeScript + Tailwind + Rust 核心。
 ### 系统设置与日志
 - 安全策略开关（删除进回收站默认开、卸载前确认、显示系统组件）、操作历史日志、关于。
 - 系统组件自检（v0.1.7）：winget / PowerShell / WebView2 可用性与版本，缺失时给出补救入口。
+- 应用内自更新（v0.2.6）：检测渠道为 GitHub Releases（maxxspaceio/PilotDock），启动后台检查（24 小时节流缓存），有新版顶部横幅提示（可对该版本「稍后再说」），设置页「应用更新」可手动检查、展开更新说明、一键更新。下载带进度，后台队列执行不锁界面；下载后校验 SHA256（对照 release 附件 SHA256SUMS.txt），不一致删除并拒绝安装；只升不降，资产 URL 只接受本仓库 release 路径白名单。安装版走 NSIS `/S` 静默覆盖安装、辅助脚本等安装器退出后自动拉起新版；portable 版下载新版 exe，关闭后自动替换（旧版备份 `PilotDock.exe.bak`）并重新打开，目录不可写时明确提示改用安装包。检查可自动，安装必须用户确认。未用 Tauri 官方 updater：它需要签名私钥存 GitHub Secrets，当前无 Secrets 设置权限，自研渠道以 URL 白名单 + SHA256 校验兜底，未来可迁移。
 
 ## 依赖清单
 
@@ -75,6 +76,21 @@ PilotDock 依赖的系统组件就以下三项，设置页「系统组件」可�
 - 共享发布者目录低置信、默认不勾选；每个关联文件夹都给出「为什么认为属于它」。
 - 一键安装只允许内置官方 winget 包 ID，防任意命令注入；卸载命令按解析后的程序+参数执行，不经 shell 拼接。
 - 环境变量每次写入前自动备份；恢复操作本身也可回滚。
+
+## 发布（自动化）
+
+打 tag 即发版：先把四处版本（package.json / tauri.conf.json / 两处 Cargo.toml）
+bump 到新版本、在 CHANGELOG.md 加对应版本段落，提交后打 tag 推送：
+
+```bash
+git tag v0.2.6 && git push origin v0.2.6
+```
+
+`.github/workflows/release.yml` 自动校验 tag 与项目版本一致（不一致直接失败），
+构建并创建 GitHub Release：title 为 `PilotDock vX.Y.Z`，notes 取 CHANGELOG 对应段落
+（没有则用 git 提交摘要分组），附件为 `PilotDock_X.Y.Z_x64-setup.exe`、
+`PilotDock_X.Y.Z_portable.exe` 与 `SHA256SUMS.txt`。也可手动 workflow_dispatch 输入版本号触发；
+tag 带 `-beta` 等后缀时建 prerelease。重跑同一 tag 会更新 notes 并覆盖附件，不重复建 release。
 
 ## 构建
 

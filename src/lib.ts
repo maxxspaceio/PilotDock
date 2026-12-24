@@ -1077,3 +1077,49 @@ export function formatUptime(secs: number): string {
   if (secs < 86400) return `${Math.floor(secs / 3600)} 小时 ${Math.floor((secs % 3600) / 60)} 分`;
   return `${Math.floor(secs / 86400)} 天 ${Math.floor((secs % 86400) / 3600)} 小时`;
 }
+
+// ---------------- 应用内自更新（v0.2.6，GitHub Releases 渠道） ----------------
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  title: string;
+  notes: string;
+  release_url: string;
+  published_at: string;
+  checked_at: string;
+  mode: "installed" | "portable" | string;
+  asset_name: string;
+  asset_size: number;
+  from_cache: boolean;
+  error: string;
+}
+export interface UpdateProgress {
+  stage: string;
+  downloaded: number;
+  total: number;
+  percent: number;
+  message: string;
+}
+
+/** 横幅是否展示：有新版且用户未对该版本点过「稍后再说」。 */
+export function shouldShowUpdateBanner(
+  info: UpdateInfo | null, dismissedVersion: string | undefined,
+): boolean {
+  return !!info?.has_update && info.latest_version !== dismissedVersion;
+}
+
+/** 更新说明摘要：去掉 markdown 标题符号，取前几行非空文本。 */
+export function updateNotesSummary(notes: string, maxLines = 6): string {
+  return notes.split(/\r?\n/)
+    .map((l) => l.replace(/^#{1,6}\s+/, "").replace(/^[-*]\s+/, "• ").trim())
+    .filter(Boolean)
+    .slice(0, maxLines)
+    .join("\n");
+}
+
+export function updateModeLabel(mode: string): string {
+  return mode === "portable"
+    ? "portable 版：下载新版 exe，关闭后自动替换并重新打开（旧版备份 .bak）"
+    : "安装版：下载安装包静默覆盖安装，完成后自动重新打开";
+}

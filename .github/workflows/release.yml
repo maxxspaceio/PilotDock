@@ -1,0 +1,122 @@
+name: Release
+# 自动化发布：push tag vX.Y.Z 触发，或手动 workflow_dispatch 输入版本号。
+# 构建 NSIS 安装包 + portable，生成 SHA256SUMS.txt，自动填写
+# release title/notes 并创建正式 GitHub Release（附件即编译产物）。
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（X.Y.Z，不带 v；必须与项目版本一致）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # notes 兜底需要 git log 与上一 tag
+
+      - name: Resolve and verify version
+        id: ver
+        shell: pwsh
+        run: |
+          $version = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.version }}".Trim().TrimStart("v")
+          } else {
+            "${{ github.ref_name }}".TrimStart("v")
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            Write-Host "::error::版本号不是 X.Y.Z 形态：$version"
+            exit 1
+          }
+          $core = ($version -split '-')[0]
+          $checks = @{
+            "package.json" = (Get-Content package.json -Raw | ConvertFrom-Json).version
+            "src-tauri/tauri.conf.json" = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+            "src-tauri/Cargo.toml" = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+            "crates/pilotdock-core/Cargo.toml" = (Select-String -Path crates/pilotdock-core/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          }
+          foreach ($k in $checks.Keys) {
+            if ($checks[$k] -ne $core) {
+              Write-Host "::error::$k 版本 $($checks[$k]) 与发布版本 $core 不一致，先 bump 版本再发版"
+              exit 1
+            }
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "core=$core" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Releasing PilotDock v$version"
+
+      - uses: pnpm/action-setup@v4
+        with: { version: 11 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: pnpm }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: x86_64-pc-windows-msvc }
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+
+      - run: pnpm install --no-frozen-lockfile
+      - name: Frontend tests (vitest)
+        run: pnpm test
+      - name: Tauri contract check
+        run: node scripts/check-contract.mjs
+      - name: Rust unit tests
+        run: cargo test --manifest-path crates/pilotdock-core/Cargo.toml
+
+      - name: Build NSIS installer
+        run: pnpm tauri build --bundles nsis
+
+      - name: Stage release assets + checksums + notes
+        id: assets
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $version = $env:VERSION
+          New-Item -ItemType Directory -Force dist-release | Out-Null
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not $setup) { Write-Host "::error::未找到 NSIS 安装包产物"; exit 1 }
+          Copy-Item $setup.FullName "dist-release/PilotDock_${version}_x64-setup.exe"
+          Copy-Item "src-tauri/target/release/PilotDock.exe" "dist-release/PilotDock_${version}_portable.exe"
+          $lines = foreach ($f in Get-ChildItem dist-release/*.exe) {
+            $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($f.Name)"
+          }
+          $lines | Set-Content "dist-release/SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist-release/SHA256SUMS.txt"
+          node scripts/release-notes.mjs $version dist-release/RELEASE_NOTES.md
+          Get-Content dist-release/RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $version = $env:VERSION
+          $tag = "v$version"
+          $title = "PilotDock v$version"
+          $assets = @(
+            "dist-release/PilotDock_${version}_x64-setup.exe",
+            "dist-release/PilotDock_${version}_portable.exe",
+            "dist-release/SHA256SUMS.txt"
+          )
+          $prerelease = if ($version -match '-') { @("--prerelease") } else { @() }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # 重跑幂等：更新 title/notes 并覆盖附件，不重复建 release
+            gh release edit $tag --title $title --notes-file dist-release/RELEASE_NOTES.md
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title $title --notes-file dist-release/RELEASE_NOTES.md @prerelease
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release view $tag --json url --jq .url

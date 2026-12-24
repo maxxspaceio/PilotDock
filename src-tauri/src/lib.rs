@@ -1,4 +1,4 @@
-use pilotdock_core::{ai_tools, ai_tools_fs, core, platform, ports, ports_fs, skills, skills_fs};
+use pilotdock_core::{ai_tools, ai_tools_fs, core, platform, ports, ports_fs, skills, skills_fs, update};
 use core::{AssocPath, EnvVar, InstalledApp, MiddlewareDetail, MiddlewareInfo, PackageSourceInfo, PathEntry, RuntimeDetail, RuntimeDetailEntry, RuntimeInfo, SystemComponents};
 use ai_tools::{AiToolDetail, AiToolUpdateInfo, AiToolsScan, ResidualPreview, ResidualSelection};
 use skills::{SkillInstallPreview, SkillUpdateInfo, SkillsScan};
@@ -443,6 +443,28 @@ async fn write_ai_md_file(path: String, content: String) -> Result<String, Strin
     blocking(move || ai_tools_fs::write_ai_md_file(&path, &content)).await
 }
 
+
+// ---------------- 应用内自更新（v0.2.6，GitHub Releases 渠道） ----------------
+
+/// 检查更新：force=false 启动自动检查（24h 节流缓存），手动检查 force=true。
+#[tauri::command]
+async fn check_app_update(force: bool) -> Result<update::UpdateInfo, String> {
+    blocking(move || update::check_update(force)).await
+}
+
+/// 下载+SHA256 校验+静默安装（前端已确认）；成功后前端关闭应用，
+/// 辅助脚本在安装完成/替换后自动拉起新版。
+#[tauri::command]
+async fn download_and_install_update() -> Result<String, String> {
+    blocking(update::download_and_install_update).await
+}
+
+/// 更新下载进度（前端轮询展示进度条）。
+#[tauri::command]
+async fn get_update_progress() -> Option<update::UpdateProgress> {
+    blocking(update::read_progress).await
+}
+
 /// 启动时把主窗口钳制到当前显示器工作区（扣除任务栏）内并按工作区居中。
 /// 真机教训：center 按全屏居中，缩放后工作区高度不足时窗口底部被任务栏盖住。
 /// 窗口在配置里 visible:false，这里钳制完再 show，避免先闪现越界位置。
@@ -506,7 +528,8 @@ pub fn run() {
             save_custom_skill_tool, delete_custom_skill_tool, set_skill_tool_override,
             scan_ai_tools, get_ai_tool_detail, clean_ai_tool_temp, read_ai_file_preview,
             get_ai_residual_preview, clean_ai_residuals,
-            install_ai_tool, check_ai_tool_updates, read_ai_md_file, write_ai_md_file
+            install_ai_tool, check_ai_tool_updates, read_ai_md_file, write_ai_md_file,
+            check_app_update, download_and_install_update, get_update_progress
         ])
         .run(tauri::generate_context!())
         .expect("error while running PilotDock");

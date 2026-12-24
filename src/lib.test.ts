@@ -618,3 +618,24 @@ describe("端口管理", () => {
     expect(formatUptime(0)).toBe("—");
   });
 });
+
+describe("应用内自更新（v0.2.6）", () => {
+  const info = {
+    current_version: "0.2.5", latest_version: "0.2.6", has_update: true,
+    title: "PilotDock v0.2.6", notes: "## 更新内容\n- 自更新\n\n- 发布自动化",
+    release_url: "https://github.com/maxxspaceio/PilotDock/releases/tag/v0.2.6",
+    published_at: "", checked_at: "", mode: "installed",
+    asset_name: "PilotDock_0.2.6_x64-setup.exe", asset_size: 1,
+    from_cache: false, error: "",
+  };
+  it("横幅展示与稍后再说", async () => {
+    const { shouldShowUpdateBanner, updateNotesSummary, updateModeLabel } = await import("./lib");
+    expect(shouldShowUpdateBanner(info, undefined)).toBe(true);
+    expect(shouldShowUpdateBanner(info, "0.2.6")).toBe(false);
+    expect(shouldShowUpdateBanner({ ...info, has_update: false }, undefined)).toBe(false);
+    expect(shouldShowUpdateBanner(null, undefined)).toBe(false);
+    expect(updateNotesSummary(info.notes)).toContain("• 自更新");
+    expect(updateModeLabel("portable")).toContain("portable");
+    expect(updateModeLabel("installed")).toContain("静默");
+  });
+});

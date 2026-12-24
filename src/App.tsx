@@ -10,12 +10,13 @@ import {
   middlewareBadge, middlewarePortLabel, middlewareServiceLabel,
   runtimeUpdateUnknownCount, sortApps, stepRuntimeDetailTab, validatePackageSpec, validateSourceUrl,
   versionSourcesLabel, wingetAvailableFrom, withMeta,
+  shouldShowUpdateBanner, updateModeLabel, updateNotesSummary,
   type AppMetaMap, type AssocPath, type EnvDiffItem, type EnvVar, type InstalledApp,
   type MiddlewareDetail, type MiddlewareInfo,
   type PackageManager, type PackageSourceInfo, type PathEntry, type RuntimeDetail,
   type RuntimeDetailEntry, type RuntimeDetailList, type RuntimeDetailTab,
   type RuntimeInfo,
-  type SortKey, type WingetUpgrade,
+  type SortKey, type UpdateInfo, type UpdateProgress, type WingetUpgrade,
 } from "./lib";
 import { DEMO_APPS, DEMO_MIDDLEWARE_DETAILS, DEMO_PACKAGE_SOURCES, DEMO_RUNTIME_DETAILS } from "./demo";
 import { busy, formatScanTime, type CachedSlice } from "./cache";
@@ -73,7 +74,7 @@ function AppIcon({ app, size = 36 }: { app: InstalledApp; size?: number }) {
 
 
 type Page = "overview" | "apps" | "envs" | "aitools" | "skills" | "vars" | "settings";
-interface Settings { use_trash: boolean; confirm_uninstall: boolean; show_system: boolean }
+interface Settings { use_trash: boolean; confirm_uninstall: boolean; show_system: boolean; dismissed_update_version?: string }
 
 const NAV: { key: Page; label: string; icon: string }[] = [
   { key: "overview", label: "总览", icon: "M12 21a9 9 0 119-9M12 12l4.5-4.5M12 3v3M21 12h-3M5.6 5.6l2.1 2.1" },
@@ -176,6 +177,113 @@ function WingetMissingBanner({ toast }: { toast: (m: string) => void }) {
   );
 }
 
+
+/**
+ * 应用内自更新（v0.2.6）：下载+SHA256 校验+静默安装走后台队列，
+ * 轮询后端进度文件展示进度条；成功后关闭应用，辅助脚本自动拉起新版。
+ * 检查可自动，安装必须用户在确认框点确认。
+ */
+function startUpdateInstall(
+  info: UpdateInfo, toast: (m: string) => void,
+  setProgress: (p: UpdateProgress | null) => void,
+) {
+  if (!isTauri) { toast("演示模式：真实模式将下载并静默安装新版"); return; }
+  const accepted = taskQueue.enqueue(
+    "app-update",
+    `更新 PilotDock 到 v${info.latest_version}`,
+    async () => {
+      const timer = window.setInterval(() => {
+        invoke<UpdateProgress | null>("get_update_progress")
+          .then((p) => { if (p) setProgress(p); }).catch(() => {});
+      }, 500);
+      try {
+        return await invoke<string>("download_and_install_update");
+      } finally {
+        window.clearInterval(timer);
+        setProgress(null);
+      }
+    },
+    (msg) => {
+      toast(msg);
+      // 安装器/辅助脚本已就绪，关闭当前应用释放文件锁，完成后自动拉起新版
+      window.setTimeout(() => {
+        void import("@tauri-apps/api/window")
+          .then(({ getCurrentWindow }) => getCurrentWindow().close())
+          .catch(() => {});
+      }, 900);
+    },
+    (error) => toast(`更新失败：${error}（详情见顶部「任务」，也可去 release 页手动下载）`),
+  );
+  toast(accepted ? "已加入后台队列：下载并校验更新包，可继续操作" : "更新正在进行中，请勿重复点击");
+}
+
+function UpdateConfirmDialog({ info, onCancel, onConfirm }: {
+  info: UpdateInfo; onCancel: () => void; onConfirm: () => void;
+}) {
+  return (
+    <ConfirmDialog
+      title={`更新到 PilotDock v${info.latest_version}`}
+      body={<>
+        当前 v{info.current_version} → v{info.latest_version}。
+        {updateModeLabel(info.mode)}。下载后先校验 SHA256
+        （对照 release 的 SHA256SUMS.txt），校验通过才安装；
+        安装时 PilotDock 会关闭，未保存的界面状态会丢失。
+        <span className="mt-2 block whitespace-pre-wrap rounded-lg bg-[#F8F9FF] p-2 text-[12px]">
+          {updateNotesSummary(info.notes) || "（无更新说明）"}
+        </span>
+      </>}
+      confirmLabel="确认下载并静默安装"
+      onCancel={onCancel}
+      onConfirm={onConfirm} />
+  );
+}
+
+/** 顶部更新横幅：启动后台检查（24h 节流）发现新版时出现，可稍后再说。 */
+function UpdateBanner({ info, settings, onSaveSettings, toast }: {
+  info: UpdateInfo | null; settings: Settings;
+  onSaveSettings: (s: Settings) => void; toast: (m: string) => void;
+}) {
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [progress, setProgress] = useState<UpdateProgress | null>(null);
+  const tasks = useTasks();
+  if (!shouldShowUpdateBanner(info, settings.dismissed_update_version) || !info) return null;
+  const updating = tasks.running?.id === "app-update"
+    || tasks.queued.some((t) => t.id === "app-update");
+  return (
+    <div className="shrink-0 border-b border-[#C3C6D7]/60 bg-[#EFF4FF] px-4 py-2.5" role="alert">
+      <div className="flex flex-wrap items-center gap-3 text-[13px]">
+        <div className="min-w-[260px] flex-1">
+          <span className="font-semibold">PilotDock v{info.latest_version} 已发布</span>
+          <span className="text-[#434655]">（当前 v{info.current_version}）</span>
+          {progress
+            ? <span className="ml-2 text-[#434655]">{progress.message} {progress.percent}%</span>
+            : <span className="ml-2 text-[#434655]">{updateNotesSummary(info.notes, 1)}</span>}
+        </div>
+        <button className={btnPrimary} disabled={updating} onClick={() => setConfirmOpen(true)}>
+          {updating ? <><Spinner /> 更新中…</> : "立即更新"}
+        </button>
+        <button className={btnGhost} onClick={() => void openExternal(info.release_url, toast)}>
+          查看发布页
+        </button>
+        <button className={btnGhost}
+          onClick={() => onSaveSettings({ ...settings, dismissed_update_version: info.latest_version })}>
+          稍后再说
+        </button>
+      </div>
+      {progress && (
+        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white">
+          <div className="h-full rounded-full bg-[#185CE5] transition-all"
+            style={{ width: `${progress.percent}%` }} />
+        </div>
+      )}
+      {confirmOpen && (
+        <UpdateConfirmDialog info={info} onCancel={() => setConfirmOpen(false)}
+          onConfirm={() => { setConfirmOpen(false); startUpdateInstall(info, toast, setProgress); }} />
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const [page, setPage] = useState<Page>(() => {
     const h = location.hash.replace("#", "").split("&")[0] as Page;
@@ -183,6 +291,7 @@ export default function App() {
   });
   const [toast, setToast] = useState("");
   const [settings, setSettings] = useState<Settings>({ use_trash: true, confirm_uninstall: true, show_system: false });
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [maximized, setMaximized] = useState(false);
   // 总览深链：带分类筛选 / 指定应用跳到程序页
   const [appsNav, setAppsNav] = useState<{ category?: string; appId?: string; nonce: number }>({ nonce: 0 });
@@ -208,6 +317,9 @@ export default function App() {
   useEffect(() => {
     if (!isTauri) return;
     invoke<Settings>("get_settings").then(setSettings).catch(() => {});
+    // 启动后台检查更新（后端 24h 节流缓存；失败静默，不打扰）
+    invoke<UpdateInfo>("check_app_update", { force: false })
+      .then(setUpdateInfo).catch(() => {});
     (async () => {
       try {
         const { getCurrentWindow } = await import("@tauri-apps/api/window");
@@ -304,6 +416,9 @@ export default function App() {
         </div>
       )}
 
+      <UpdateBanner info={updateInfo} settings={settings}
+        onSaveSettings={saveSettings} toast={showToast} />
+
       <div className="flex min-h-0 flex-1">
         {/* 220px 左栏 */}
         <aside className="flex w-16 shrink-0 flex-col border-r border-[#C3C6D7]/60 bg-[#EFF4FF] px-2 py-4 lg:w-[220px] lg:px-3">
@@ -311,7 +426,7 @@ export default function App() {
             <img src="/logo.png" alt="PilotDock" className="h-10 w-10 shrink-0 rounded-[10px]" />
             <div className="hidden lg:block">
               <div className="text-[15px] font-bold leading-tight">PilotDock</div>
-              <div className="text-[12px] text-[#434655]">领航台 · v0.2.5</div>
+              <div className="text-[12px] text-[#434655]">领航台 · v0.2.6</div>
             </div>
           </div>
           <nav className="mt-6 flex flex-col gap-1">
@@ -368,7 +483,7 @@ export default function App() {
           )}
           {visited.has("settings") && (
             <div className={page === "settings" ? "" : "hidden"}>
-              <SettingsPage settings={settings} onSave={saveSettings} toast={showToast} />
+              <SettingsPage settings={settings} onSave={saveSettings} toast={showToast} updateInfo={updateInfo} onUpdateInfo={setUpdateInfo} />
             </div>
           )}
         </main>
@@ -2957,20 +3072,40 @@ function PathEditor({ scope, vars, toast, onClose, onSaved }: {
 }
 
 // ---------------- 系统设置 ----------------
-function SettingsPage({ settings, onSave, toast }: {
+function SettingsPage({ settings, onSave, toast, updateInfo, onUpdateInfo }: {
   settings: Settings; onSave: (s: Settings) => void; toast: (m: string) => void;
+  updateInfo: UpdateInfo | null; onUpdateInfo: (i: UpdateInfo) => void;
 }) {
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const tasks = useTasks();
+  const updating = tasks.running?.id === "app-update"
+    || tasks.queued.some((t) => t.id === "app-update");
+  const checkUpdate = () => {
+    if (!isTauri) { toast("演示模式：真实模式将向 GitHub Releases 检查更新"); return; }
+    setCheckingUpdate(true);
+    invoke<UpdateInfo>("check_app_update", { force: true })
+      .then((info) => {
+        onUpdateInfo(info);
+        toast(info.has_update
+          ? `发现新版本 v${info.latest_version}`
+          : `已是最新版 v${info.current_version}${info.error ? `（本次检查失败：${info.error}）` : ""}`);
+      })
+      .catch((e) => toast(`检查更新失败：${String(e)}`))
+      .finally(() => setCheckingUpdate(false));
+  };
   const componentsState = useSlice(componentsSlice);
   const historyState = useSlice(historySlice);
   const history = historyState.data ?? [];
   const [expanded, setExpanded] = useState<number | null>(null);
   const [rollbackTarget, setRollbackTarget] = useState<{ action: string; backup: string } | null>(null);
-  const toggle = (key: keyof Settings) => {
+  const toggle = (key: "use_trash" | "confirm_uninstall" | "show_system") => {
     const next = { ...settings, [key]: !settings[key] };
     onSave(next);
     toast("设置已保存");
   };
-  const rows: { key: keyof Settings; title: string; desc: string }[] = [
+  const rows: { key: "use_trash" | "confirm_uninstall" | "show_system"; title: string; desc: string }[] = [
     { key: "use_trash", title: "删除关联文件夹时移入回收站", desc: "默认开启，可恢复；关闭后为直接删除，不可恢复。" },
     { key: "confirm_uninstall", title: "卸载前核对确认", desc: "深度卸载预览中必须勾选「已核对」才能执行；预览本身永远不会跳过。" },
     { key: "show_system", title: "显示系统组件与更新包", desc: "注册表中 SystemComponent / 更新类条目默认隐藏。" },
@@ -2999,6 +3134,73 @@ function SettingsPage({ settings, onSave, toast }: {
         <p className="mt-2 rounded-lg bg-[#EFF4FF] p-3 text-[12px] text-[#434655]">
           硬性黑名单不可关闭：C:\Windows 及其子树、Program Files 根、ProgramData 根、用户主目录根与盘符根永不删除；所有删除必须逐项勾选确认，绝不自动删除。
         </p>
+      </section>
+
+
+      <section className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-[15px] font-bold">应用更新</h2>
+          <span className="text-[12px] text-[#434655]">
+            当前 v{updateInfo?.current_version ?? "0.2.6"}
+            {updateInfo ? ` · 上次检查 ${updateInfo.checked_at}${updateInfo.from_cache ? "（缓存）" : ""}` : ""}
+          </span>
+          <button className="ml-auto rounded-lg border border-[#C3C6D7] bg-white px-2.5 py-1 text-[12px] font-medium hover:bg-[#EFF4FF] disabled:opacity-50"
+            disabled={checkingUpdate} onClick={checkUpdate}>
+            {checkingUpdate ? <><Spinner /> 检查中…</> : "检查更新"}
+          </button>
+        </div>
+        <p className="mt-1 text-[12px] text-[#434655]">
+          更新渠道为 GitHub Releases（maxxspaceio/PilotDock），启动时后台检查（24 小时节流）；
+          下载后校验 SHA256 才静默安装，安装必须你点确认。
+          {updateInfo ? updateModeLabel(updateInfo.mode) : ""}
+        </p>
+        {updateInfo?.error && (
+          <p className="mt-2 rounded-lg bg-[#FEF3C7] p-3 text-[12px] text-[#78350F]">
+            最近一次检查失败：{updateInfo.error}（展示的是上次成功检查的结果）
+          </p>
+        )}
+        {updateInfo?.has_update ? (
+          <div className="mt-3 rounded-lg bg-[#EFF4FF] p-3 text-[13px]">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-semibold">新版本 v{updateInfo.latest_version}</span>
+              <span className="mono text-[12px] text-[#434655]">{updateInfo.asset_name}</span>
+              <span className="ml-auto flex gap-2">
+                <button className={btnPrimary} disabled={updating}
+                  onClick={() => setUpdateConfirmOpen(true)}>
+                  {updating ? <><Spinner /> 更新中…</> : "下载并静默安装"}
+                </button>
+                <button className={btnGhost}
+                  onClick={() => void openExternal(updateInfo.release_url, toast)}>
+                  查看发布页
+                </button>
+              </span>
+            </div>
+            {updateProgress && (
+              <div className="mt-2">
+                <div className="text-[12px] text-[#434655]">{updateProgress.message} {updateProgress.percent}%</div>
+                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-white">
+                  <div className="h-full rounded-full bg-[#185CE5] transition-all"
+                    style={{ width: `${updateProgress.percent}%` }} />
+                </div>
+              </div>
+            )}
+            <details className="mt-2">
+              <summary className="cursor-pointer text-[12px] font-medium text-[#185CE5]">更新说明</summary>
+              <pre className="mt-1 max-h-[240px] overflow-auto whitespace-pre-wrap rounded-lg bg-white p-2 text-[12px] text-[#434655]">{updateInfo.notes || "（无更新说明）"}</pre>
+            </details>
+          </div>
+        ) : (
+          <p className="mt-3 text-[12px] text-[#434655]">
+            {updateInfo ? `已是最新版（release 最新 v${updateInfo.latest_version}）。` : "尚未检查更新。"}
+          </p>
+        )}
+        {updateConfirmOpen && updateInfo && (
+          <UpdateConfirmDialog info={updateInfo} onCancel={() => setUpdateConfirmOpen(false)}
+            onConfirm={() => {
+              setUpdateConfirmOpen(false);
+              startUpdateInstall(updateInfo, toast, setUpdateProgress);
+            }} />
+        )}
       </section>
 
       <section className="mt-4 rounded-xl bg-white p-5 ring-1 ring-[#C3C6D7]/70">
@@ -3101,7 +3303,7 @@ function SettingsPage({ settings, onSave, toast }: {
         <img src="/logo.png" alt="PilotDock" className="h-14 w-14 rounded-[14px]" />
         <div>
           <div className="text-[15px] font-bold">PilotDock 领航台</div>
-          <div className="text-[12px] text-[#434655]">版本 v0.1.7 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
+          <div className="text-[12px] text-[#434655]">版本 v0.2.6 · 你的系统驾驶舱：应用、环境、变量，一切尽在掌握。</div>
           <div className="mono mt-1 text-[12px] text-[#434655]">Tauri 2 + React + Rust · Windows 优先</div>
         </div>
       </section>

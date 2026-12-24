@@ -6,3 +6,4 @@ pub mod ai_tools;
 pub mod ai_tools_fs;
 pub mod ports;
 pub mod ports_fs;
+pub mod update;
